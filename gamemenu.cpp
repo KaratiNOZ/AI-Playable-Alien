@@ -46,14 +46,17 @@ const std::wstring& ModBase();  // runtime.cpp
 
 namespace {
 
-namespace gva {
-constexpr addr UiManager = 0x0174a78c, FindOverlay = 0x00810420, AsMovieRootVt = 0x014872E8;
-constexpr addr ScreenClose = 0x00804f30;     // thiscall(экран): закрыть экран (запуск режима, загрузка)
-constexpr addr ScreenSetState = 0x00848ca0;  // thiscall(экран, состояние, анимация): 1 меню, 3 выбор карты, 4 выбор персонажа
-constexpr addr GameplayStart = 0x00823d50;   // thiscall(экран, id персонажа), RET 4: request_gameplay_start
-// входы загрузки, которыми пользуется меню игры («Продолжить», «Загрузить», миссии, «Новая игра», перезапуск из паузы):
-// загрузка сохранения FUN_0078c910(менеджер сохранений, имя, …), сброс игры FUN_007bcd40, queue_level, загрузка уровня меню
-constexpr addr LoadSave = 0x0078c910, GameReset = 0x007bcd40, QueueLevel = 0x0077b320, MenuLoadLevel = 0x008139c0;
+namespace gva {  // алиасы va:: — адреса резолвятся паттерн-сканированием (resolve.cpp)
+inline addr& UiManager = va::OverlayMgrPtr;
+inline addr& FindOverlay = va::FindOverlay;
+inline addr& AsMovieRootVt = va::AsMovieRootVt;
+inline addr& ScreenClose = va::ScreenClose;
+inline addr& ScreenSetState = va::ScreenSetState;
+inline addr& GameplayStart = va::GameplayStart;
+inline addr& LoadSave = va::LoadSave;
+inline addr& GameReset = va::LoadLevel1;
+inline addr& QueueLevel = va::QueueLevel;
+inline addr& MenuLoadLevel = va::MenuLoadLevel;
 }
 enum { FE_MENU = 1, FE_DLC_MAP = 3, FE_DLC_CHAR = 4 };
 
@@ -892,6 +895,8 @@ void OnLoadRequest(Invocation&) {
 }
 // портрет Чужого для экрана выбора: игра берёт картинки "DLC/<имя>" и из обычной папки DATA\UI\DLC
 void InstallPortraits() {
+  if (!ResolveNeed("Portraits", {{"AsMovieRootVt", va::AsMovieRootVt}, {"OverlayMgrPtr", va::OverlayMgrPtr}})) return;
+
   wchar_t exe[MAX_PATH];
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   std::wstring dir(exe);
@@ -939,6 +944,8 @@ void GameMenuReleaseNow(const char* why) {
 }
 
 void InstallGameMenu() {
+  if (!ResolveNeed("GameMenu", {{"ScreenClose", va::ScreenClose}, {"GameplayStart", va::GameplayStart}, {"ScreenSetState", va::ScreenSetState}, {"LoadSave", va::LoadSave}, {"OverlayMgrPtr", va::OverlayMgrPtr}, {"FindOverlay", va::FindOverlay}})) return;
+
   using Interceptor::Attach;
   addr rc = 0;
   if (HMODULE dll = GetModuleHandleA("steam_api.dll")) rc = addr(GetProcAddress(dll, "SteamAPI_RunCallbacks"));

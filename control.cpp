@@ -20,7 +20,8 @@ const std::wstring& ModBase();
 
 static const char* const kGateText[G_COUNT] = {
   "Alien Arrow control", "Alien Go Backstage", "Alien Come Frontstage", "Alien Stay Backstage", "Alien Path control",
-  "Alien Attack",        "Alien Next Target",  "Alien Arrow idle",      "Alien Gamepad control" };
+  "Alien Attack",        "Alien Next Target",  "Alien Arrow idle",      "Alien Gamepad control", "Alien Backstage Killtrap",
+  "Alien Inspect Suspicious Item", "Alien Inspect Locker" };
 
 bool Alive(addr p, addr vtVa) {
   addr v = 0;
@@ -75,6 +76,8 @@ void HardReset(const char* why) {
   lockLocoNpc = 0;
   SpawnReset();
   FindAlienReset();
+  g_apiNpc = 0; g_apiPlayer = 0; g_apiLoco = 0; g_apiHugger = 0;
+  ApiEvent(AMEVT_LEVEL_CHANGE, 0, 0, 0, 0, why);
   Log("hard reset: %s", why);
 }
 
@@ -372,6 +375,7 @@ static std::atomic<bool> s_locoTurnMode{ false };  // мы ставили L+8 = 
 static std::atomic<int> s_gameReq{ 0 };  // поток игры (OnTurnGameTick): 1 — начать разворот, 2 — перевести в «стоит»
 static float s_turnYaw = 0, s_turnFrom = 0;
 static ms_t s_turnAt = 0, s_turnEndAt = 0;
+static ms_t s_modelTurnAt = 0;  // шаг доворота модели («удобный», g_modelTurn)
 static int s_turnPrim = -1, s_turnTries = 0;
 static int PrimaryAct(bool* done = nullptr) {  // тип основного действия; done — оно закончилось (бит +8 & 4)
   int r = -1;
@@ -391,6 +395,7 @@ static void TurnEnd(const char* why) {
   if (turnFollowBody) CameraBodyTurnEnd();
   turnFollowBody = false;
   s_quickTurn = false;
+  g_lookTurn = false;  // доворот на упоре кончился (или отменён) — взгляд вернётся сам
   if (!s_turnOn) return;
   float y = 0;
   if (npc) Safe([&] { y = rf(npc + 0x174); });
@@ -402,8 +407,15 @@ static void TurnEnd(const char* why) {
 static bool TurnWanted() { return !ventCrawl.load() && (camMode == 1 ? turnInPlaceFp : camMode == 2 ? turnInPlace3p : false); }
 static void TurnTick(const Input& in) {
   const ms_t t = NowMs();
+  {
+    static bool wasMoving = false;
+    if (wasMoving && !in.rawAny) s_moveEndAt = t;
+    wasMoving = in.rawAny;
+  }
+  if (g_modelTurn.load()) return;  // доворот модели ведёт поток игры (OnTurnGameTick)
+  // из головы взгляд по камере (LOOK) разворот не запрещает: на упоре тело догоняет камеру штатным разворотом
   const bool available = npc && loco && !photo.on && !hugger && aiMode == 0 && !VentBusy() && !vent.stay && !alienBackstage &&
-                    !autoDuctPath && !alienLooking && !InspectionActive() && attack.until <= t;
+                    !autoDuctPath && (!alienLooking || camMode == 1) && !InspectionActive() && attack.until <= t;
   const bool crouch = ventCrawl.load() || ductOn;
   const bool base = available && (!crouch || (camMode == 2 && (s_quickReq || s_quickTurn)));
   // резкий разворот на 180 (клавиша): стоит — анимацией, на ходу — камера сразу назад, тело развернётся по ходу
@@ -422,19 +434,46 @@ static void TurnTick(const Input& in) {
     }
   }
   if (s_quickReq && t - s_quickReq > 1500) s_quickReq = 0;
-  {
-    static bool wasMoving = false;
-    if (wasMoving && !in.rawAny) s_moveEndAt = t;
-    wasMoving = in.rawAny;
-  }
   const bool settled = t - s_moveEndAt > 400;
-  const bool can = (TurnWanted() || s_quickTurn || s_quickReq) && base && !in.rawAny;
   bool done = false;
   const int prim = PrimaryAct(&done);
   const bool turnOver = prim == 57 && done;  // разворот доигран, действие висит в последнем кадре
   // доигранная остановка (WALK/CHARGE_TO_IDLE, 59): без «удобного Чужого» он так и стоит в её последнем кадре — в «стоит»
   // его никто не переводит, поэтому разворот можно начать и отсюда (OnTurnGameTick сначала переведёт в «стоит»)
   const bool stopOver = prim == 59 && done;
+  const bool ready = prim == 1 || turnOver || stopOver;  // из «стоит», доигранного разворота или остановки
+  // доворот на упоре из головы (LOOK по камере): осмотр выкл -> разворот -> осмотр вкл. Не зависит от turnInPlaceFp —
+  // это доворот только на пороге, а не постоянные развороты за взглядом. Пока взгляд жив, разворот не начинаем:
+  // поза LOOK держит корпус, и игра разворот не ведёт (проверено игроком).
+  if (camMode == 1 && alienLooking && !s_turnOn && !g_lookTurn.load() && available && !in.rawAny && settled && ready &&
+      t - s_turnEndAt >= 150) {
+    float b = 0;
+    if (Safe([&] { b = rf(npc + 0x174); }) && std::fabs(WrapPi(ViewYaw() - b)) >= kPi * 0.5f) {
+      g_lookTurn = true;  // LookTick отпустит взгляд; старт — когда он погаснет
+      Log("look turn: threshold reached — look off first");
+    }
+  }
+  if (g_lookTurn.load() && !s_turnOn) {
+    if (!available || in.rawAny || !ready) {
+      g_lookTurn = false;  // условия сломались — взгляд вернётся сам
+    } else if (!alienLooking) {  // осмотр выключен — теперь доворачиваем
+      float b = 0;
+      if (Safe([&] { b = rf(npc + 0x174); })) {
+        if (alienSnappy) {  // «удобный Чужой»: поворот модели напрямую, без штатного разворота
+          g_modelTurn = true;
+          s_modelTurnAt = 0;
+          g_lookTurn = false;  // взгляд держит выключенным g_modelTurn, доворот ведёт поток игры
+          Log("look turn: snappy model follow");
+        } else {
+          s_turnOn = true, s_turnYaw = ViewYaw(), s_turnFrom = b, s_turnAt = t, s_turnPrim = prim, s_turnTries = 0;
+          s_gameReq = 1;
+          Log("look turn: native start %.0f deg", WrapPi(s_turnYaw - b) * 57.3f);
+        }
+      }
+    }
+    if (!s_turnOn) return;  // ждём погасания взгляда (или отменили)
+  }
+  const bool can = (TurnWanted() || s_quickTurn || s_quickReq || (g_lookTurn.load() && s_turnOn)) && base && !in.rawAny;
   if (!can) {
     if (s_turnOn && s_gameReq.load() == 1) s_gameReq = 0;
     // не держать позу разворота; нажал движение посреди разворота — оборвать его сразу, иначе ходьба не начнётся
@@ -444,7 +483,6 @@ static void TurnTick(const Input& in) {
   float body = 0;
   if (!Safe([&] { body = rf(npc + 0x174); })) return;
   const float want = ViewYaw(), diff = WrapPi(want - body);
-  const bool ready = prim == 1 || turnOver || stopOver;  // из «стоит», доигранного разворота или остановки
   if (!s_turnOn && s_quickReq && ready && settled && t - s_turnEndAt >= 150) {  // резкий 180: цель — ровно за спиной
     s_quickReq = 0;
     s_quickTurn = true;
@@ -458,7 +496,8 @@ static void TurnTick(const Input& in) {
   if (!s_turnOn) {
     if (!TurnWanted()) return;
     // из головы — как у Аманды: тело за взглядом уже с 30°; за спиной — с 75° (иначе отворачивается, стоит повернуть камеру)
-    const float th = camMode == 1 ? 0.52f : 1.3f;
+    // со взглядом по камере (LOOK) голова следует сама — тело доворачивается только на упоре, 90°
+    const float th = camMode == 1 ? (alienLooking ? kPi * 0.5f : 0.52f) : 1.3f;
     if (std::fabs(diff) < th || t - s_turnEndAt < 150 || !ready || !settled) {
       if (turnOver && s_gameReq.load() == 0) s_gameReq = 2;
       return;
@@ -512,6 +551,8 @@ static std::atomic<ms_t> s_snapIdleUntil{ 0 };
 static void ToIdle(addr act) { Fn<PrimToIdleFn>(va::PrimToIdle)(act); }
 static void ResetTurnState() {
   g_fastTurnActor = 0;
+  g_modelTurn = false;
+  g_lookTurn = false;
   s_turnOn = false;
   s_locoTurnMode = false;
   s_gameReq = 0;
@@ -534,6 +575,8 @@ static void OnTurnLocoEnter(Invocation& inv) {
   if (begin && end >= begin && inv.arg[0] < (end - begin) / 8 &&
       rp(begin + inv.arg[0] * 8) == loco) inv.text[0] = 1;
 }
+static bool FaceByCamera();
+static ms_t s_snappyFacingAt = 0;
 // поток игры: выход собственного интегратора движения — переходы основного действия
 static void OnTurnGameTick(Invocation& inv) {
   if (!inv.text[0]) return;
@@ -543,20 +586,59 @@ static void OnTurnGameTick(Invocation& inv) {
     s_gameReq = 0;
     s_snapIdleUntil = 0;
     g_fastTurnActor = 0;
+    g_modelTurn = false;
+    g_lookTurn = false;
     return;
   }
   CameraBodyTurnTick();
+  const bool ductSettling = AutoDuctSettling();
+  if (ductSettling) s_snapIdleUntil = 0;
   const int want = s_gameReq.exchange(0);
   const ms_t snapUntil = s_snapIdleUntil.load();
-  if (!want && !snapUntil && !s_locoTurnMode.load() && !(alienSnappy && moving && req)) return;
+  if (!want && !snapUntil && !s_locoTurnMode.load() && !g_modelTurn.load() && !(alienSnappy && moving && req)) return;
   Safe([&] {
     addr act = rp(npc + 0x36c);
     if (!act) return;
     int prim = rd<uint8_t>(act + 0x1a);
     bool done = (rd<uint8_t>(act + 8) & 4) != 0;
+    if (g_modelTurn.load()) {  // «удобный»: доворот модели за взглядом из головы — курсом, без штатного разворота
+      const float d = WrapPi(ViewYaw() - rf(npc + 0x174));
+      const bool ok = alienSnappy && camMode == 1 && !hugger && aiMode == 0 && !photo.on &&
+                      prim == 1 && !moving && !VentBusy() && !vent.stay && !alienBackstage && !ductOn && !ventCrawl.load() && !autoDuctPath;
+      if (!ok || std::fabs(d) < 0.2f) {
+        g_modelTurn = false;
+        Log("turn: snappy model follow end (%.0f deg left)", d * 57.3f);
+      } else {
+        const ms_t now = NowMs();
+        const float dt = s_modelTurnAt && now - s_modelTurnAt < 100 ? float(now - s_modelTurnAt) * .001f : 1.f / 60.f;
+        s_modelTurnAt = now;
+        const float step = std::clamp(d * (1.f - std::exp(-13.f * dt)), -9.f * dt, 9.f * dt);
+        wf(npc + 0x174, WrapPi(rf(npc + 0x174) + step));
+      }
+    }
     // Skip only our direct movement's native start, never duct navigation or AI.
-    if (alienSnappy && moving && req && !VentBusy() && !autoDuctPath && !ductOn && !ventCrawl &&
-        !alienLooking && aiMode == 0 && prim == 55) {
+    const bool snappyWalk = alienSnappy && moving && req && !VentBusy() && !vent.stay && !alienBackstage &&
+        !ductSettling && !ductOn && !ventCrawl && !alienLooking && !photo.on && aiMode == 0;
+    const bool firstPerson = camMode == 1 && !hugger;
+    if (snappyWalk && (prim == 55 || prim == 56) && (firstPerson || !FaceByCamera())) {
+      // The skipped start animation normally aligns the body with the request.
+      const float targetYaw = firstPerson ? ViewYaw() : rf(req + 0x1c);
+      const float bodyYaw = rf(npc + 0x174);
+      const ms_t now = NowMs();
+      const ms_t elapsed = now - s_snappyFacingAt;
+      const float dt = s_snappyFacingAt && elapsed < 100 ? float(elapsed) * .001f : 1.f / 60.f;
+      s_snappyFacingAt = now;
+      if (std::isfinite(targetYaw) && std::isfinite(bodyYaw)) {
+        const float delta = WrapPi(targetYaw - bodyYaw);
+        const float step = std::clamp(delta * (1.f - std::exp(-13.f * dt)), -9.f * dt, 9.f * dt);
+        wf(npc + 0x174, WrapPi(bodyYaw + step));
+        // In first person L+1c is the movement heading, including sideways/backward input.
+        if (!firstPerson) wf(loco + 0x1c, WrapPi(targetYaw));
+      }
+    } else {
+      s_snappyFacingAt = 0;
+    }
+    if (snappyWalk && prim == 55) {
       Fn<void(__fastcall*)(addr)>(va::PrimToLocoCycle)(act);
       prim = 56;
       Log("snappy: native movement start skipped");
@@ -640,7 +722,7 @@ static std::atomic<ms_t> s_snapUntil{ 0 };
 static float s_snapX = 0, s_snapZ = 0;
 static void SnapHoldTick() {
   if (!s_snapHold.load(std::memory_order_relaxed)) return;
-  if (ForcedRetreatActive() || InspectionActive() || VentBusy() || autoDuctPath) {
+  if (ForcedRetreatActive() || InspectionActive() || VentBusy() || AutoDuctSettling()) {
     s_snapHold = false;
     return;
   }
@@ -825,6 +907,12 @@ static void MainTick() {
     if (fmode) Log(strafe ? "strafe resumed" : "strafe paused: %s", StrafePause());
   }
   Input in = ReadInput();
+  if (ItemInspectionActive() || LockerInspectionActive()) {
+    // While a native inspection tree owns locomotion, shut down our move node
+    // and let its normal shutdown release the manual movement request.
+    SetGate(gate, false);
+    return;
+  }
   if (testMoveForward.load(std::memory_order_relaxed)) {
     // Синтетический W: движение вперёд без клавиатуры и без фокуса окна.
     in.rawAny = in.any = true;
@@ -856,7 +944,7 @@ static void MainTick() {
       wf(req + 0x24, 10.f);
       wr<uint8_t>(req + 0x34, 1);
     }
-  } else if (alienSnappy && !ventCrawl.load()) {  // «Удобный Чужой»: сразу — запрос на месте, рубильник закрыт, узел завершается «срочно»
+  } else if (alienSnappy && !ventCrawl.load() && !AutoDuctSettling()) {  // «Удобный Чужой»: срочно завершить движение
     if (req && rf(req + 0x24) > 0.f) {
       wf(req + 0x24, 0.f);
       wr<uint8_t>(req + 0x34, 1);
@@ -883,7 +971,7 @@ static void MainTick() {
   {
     static uint32_t orig = 0;
     if (!orig) orig = rd<uint32_t>(moveNode + 4);
-    const uint32_t want = ventCrawl.load() ? 1u : alienSnappy ? 3u : (orig ? orig : 1u);
+    const uint32_t want = ventCrawl.load() || AutoDuctSettling() ? 1u : alienSnappy ? 3u : (orig ? orig : 1u);
     if (rd<uint32_t>(moveNode + 4) != want) wr<uint32_t>(moveNode + 4, want);
     for (addr m : multiMoves)
       if (m != moveNode && Alive(m, va::VT_MOVE)) Safe([&] { if (rd<uint32_t>(m + 4) != want) wr<uint32_t>(m + 4, want); });
@@ -947,7 +1035,7 @@ static bool FromPathTick(addr ra) {
 // совпадает с *(цель+0x50). PathTick читает +0x438 результата без проверки на null (краш 0x734aac).
 static bool RecordUsable(addr rec) {
   const addr target = rec ? rp(rec + 0x42c) : 0;
-  if (!target || !rd<uint8_t>(VA(0x016f0c8c))) return false;
+  if (!target || !rd<uint8_t>(VA(va::ControlBits))) return false;
   return rd<uint32_t>(rec + 0x430) == rd<uint32_t>(target + 0x50);
 }
 static bool PathTargetReady(addr ch) {
@@ -1136,11 +1224,12 @@ static int s_autoTries = 0;
 static void OnConditionEval(Invocation& inv) {
   const addr n = inv.ecx;
   if (!n) return;
+  const addr ch = inv.arg[0];
   if (n == s_watchFront.load(std::memory_order_relaxed)) {
-    s_candFront = inv.arg[0];
+    s_candFront = ch;
     s_frontAt = uint32_t(NowMs());
   } else if (n == s_watchBack.load(std::memory_order_relaxed)) {
-    s_candBack = inv.arg[0];
+    s_candBack = ch;
     s_backAt = uint32_t(NowMs());
   }
 }
@@ -1268,6 +1357,8 @@ static void OnTreeDestroy(Invocation& inv) {
 }
 
 void InstallControl() {
+  if (!ResolveNeed("Control", {{"FactoryMenuLink", va::FactoryMenuLink}, {"MoveParams", va::MoveParams}, {"MoveStart", va::MoveStart}, {"MoveShutdown", va::MoveShutdown}, {"MoveRecCreate", va::MoveRecCreate}, {"SmartPtrCopy", va::SmartPtrCopy}, {"LocoGet", va::LocoGet}, {"LocoReqStart", va::LocoReqStart}, {"LocoReqUpdate", va::LocoReqUpdate}, {"LocoUpdate", va::LocoUpdate}, {"PathTick", va::PathTick}, {"PathTarget", va::PathTarget}, {"PathMoveTo", va::PathMoveTo}, {"MenuLoadLevel", va::MenuLoadLevel}, {"LoadLevel1", va::LoadLevel1}, {"LoadLevel2", va::LoadLevel2}, {"TreeNodeDestroy", va::TreeNodeDestroy}, {"ConditionEval", va::ConditionEval}, {"GameGlobals", va::GameGlobals}, {"PauseBits", va::PauseBits}, {"ActiveChars", va::ActiveChars}})) return;
+
   InstallTurnRate();
   using Interceptor::Attach;
   Attach(VA(va::FactoryMenuLink), OnFactoryEnter, OnFactoryLeave);

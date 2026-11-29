@@ -76,9 +76,21 @@ bool Build(addr m, bool hug, Inst& I) {
     if (is(next, va::VT_NEXT_TARGET)) add(G_NEXT, next, 0);
     if (is(atk, va::VT_MELEE)) add(G_ATTACK, atk, 0);
     if (is(go, va::VT_LOCK_VENTS)) add(G_GO, go, 0), I.probes.push_back(go);  // первый в SEL_ARROWS (в мире)
+    for (int i = a - 7; i < a - 4; ++i) {
+      const addr possible = at(i);
+      if (!is(possible, 0x012b6658)) continue;  // ActionPerformRole
+      const addr node = ChildYes(possible);
+      if (rd<uint32_t>(node + 8) == 3) add(G_LOCKER_INSPECT, possible, 0);
+    }
     if (is(idle, va::VT_IDLE)) add(G_IDLE, idle, 1);                           // DefaultBehaviour="True"
     if (is(come, va::VT_LOCK_VENTS)) add(G_COME, come, 0), I.probes.push_back(come);  // первый в SEL_BACKSTAGE
     if (is(stay, va::VT_IDLE)) add(G_STAY, stay, 0);
+    else if (is(at(a + 4), va::VT_IDLE)) {
+      const addr sweep = ChildYes(stay);
+      if (VtOf(sweep) == VA(va::VT_BACKSTAGE_SWEEP) && rd<uint32_t>(sweep + 0xc) == 1)
+        add(G_AMBUSH, stay, 0);
+      add(G_STAY, at(a + 4), 0);
+    }
     I.recs.push_back({ NR_ALIEN_MOVE, m, 0 });
   }
   return true;
@@ -163,6 +175,9 @@ DWORD WINAPI ScanThread(void*) {
 }  // namespace
 
 void ScanExistingTrees() {
+  if (!ResolveNeed("treescan", {{"VT_GATE", va::VT_GATE}, {"VT_MOVE", va::VT_MOVE}, {"VT_LOCK_VENTS", va::VT_LOCK_VENTS},
+                                {"VT_MELEE", va::VT_MELEE}, {"VT_NEXT_TARGET", va::VT_NEXT_TARGET},
+                                {"VT_MOVE_SENSED", va::VT_MOVE_SENSED}, {"VT_IDLE", va::VT_IDLE}})) return;
   HANDLE t = CreateThread(nullptr, 0, ScanThread, nullptr, 0, nullptr);
   if (t) CloseHandle(t);
 }

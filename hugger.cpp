@@ -1136,7 +1136,7 @@ static void DevCmdTick() {
           if (em) Fn<FindEntityFn>(va::FindEntity)(em, &ref, key);
           if (ref) {
             entity = rp(ref + 0xc);
-            if (!strcmp(cmd, "inspectdata")) spec = Fn<addr(__cdecl*)(const addr*)>(0x008b57e0)(&ref);
+            if (!strcmp(cmd, "inspectdata")) spec = Fn<addr(__cdecl*)(const addr*)>(va::DevInspectData)(&ref);
             Log("inspectdata: %08X:%08X entity=%08X spec=%08X", id, instance, unsigned(entity), unsigned(spec));
             if (spec) for (int i = 0; i < 22; i += 2)
               Log("inspectdata: +%02X %08X %08X", i*4, rd<uint32_t>(spec+i*4), rd<uint32_t>(spec+i*4+4));
@@ -1153,6 +1153,7 @@ static void DevCmdTick() {
     else if (!strcmp(cmd, "mpself")) MpCmd(MPA_SELFTEST, 0, 0);  // мультиплеер: пакет самому себе через Steam
     else if (!strcmp(cmd, "mpcmd") && k >= 2) MpCmd(int(a), int(b), 0);  // mpcmd <MpAction> [arg] — как кнопка меню
     else if (!strcmp(cmd, "mptap") && k >= 2) MpCmd(MPA_TAP, int(a), 0);
+    else if (!strcmp(cmd, "itemlog") && k >= 2) g_itemLog = int(a) != 0, Log("itemlog %d", int(g_itemLog.load()));
     else if (!strcmp(cmd, "mpstat")) MpLogStats(k >= 2 ? int(a) : 25);
     else if (!strcmp(cmd, "mpclear")) MpCmd(MPA_CLEAR, 0, 0);
     else if (!strcmp(cmd, "mpdump")) {  // журнал выходов — в лог
@@ -1475,6 +1476,8 @@ static void HuggerTick() {  // 16 мс, под общим замком
 }
 
 void InstallHugger() {
+  if (!ResolveNeed("Hugger", {{"GateTest", va::GateTest}, {"MeleeStart", va::MeleeStart}, {"HugLeapSet", va::HugLeapSet}, {"HugLeapCheck", va::HugLeapCheck}, {"HugLeapUpdate", va::HugLeapUpdate}, {"HugLeapEnd", va::HugLeapEnd}, {"HugLeapDtor", va::HugLeapDtor}, {"HugPairOk", va::HugPairOk}, {"AndroidChooseAttack", va::AndroidChooseAttack}, {"FhDeathCmd", va::FhDeathCmd}, {"CharByHandleA", va::CharByHandleA}, {"CharByHandleB", va::CharByHandleB}, {"AttachFrameSet", va::AttachFrameSet}, {"LocoUpdate", va::LocoUpdate}, {"LocoReqStart", va::LocoReqStart}, {"LocoReqUpdate", va::LocoReqUpdate}, {"VT_HUG_LEAP", va::VT_HUG_LEAP}, {"GameTimeD", va::GameTimeD}})) return;
+
   using Interceptor::Attach;
   Attach(VA(va::GateTest), nullptr, OnGateTestLeave, false);  // горячий: без замка
   Attach(VA(va::MeleeStart), OnHugMeleeEnter, OnHugMeleeLeave);

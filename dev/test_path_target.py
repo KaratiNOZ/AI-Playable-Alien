@@ -14,6 +14,7 @@ stub = r'''
 #include <map>
 #include <cstdio>
 using addr=uint32_t;
+namespace va{constexpr addr ControlBits=0x016f0c8c;}
 std::map<addr,addr> memory;
 addr rp(addr a){auto it=memory.find(a);return it==memory.end()?0:it->second;}
 template<class T> T rd(addr a){return (T)rp(a);}

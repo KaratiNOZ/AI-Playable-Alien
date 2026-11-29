@@ -25,7 +25,7 @@ add_library(AlienMod SHARED ${MOD_SRC} standalone/standalone.cpp
   libs/minhook/src/buffer.c libs/minhook/src/hook.c libs/minhook/src/trampoline.c libs/minhook/src/hde/hde32.c)
 set_target_properties(AlienMod PROPERTIES PREFIX "" OUTPUT_NAME AlienModUI)
 target_include_directories(AlienMod PRIVATE . ${IMGUI} ${IMGUI}/backends libs/minhook/include)
-target_link_libraries(AlienMod PRIVATE winmm user32 gdi32 imm32 dwmapi advapi32)  # d3dcompiler — LoadLibrary (standalone.cpp)
+target_link_libraries(AlienMod PRIVATE winmm user32 gdi32 imm32 dwmapi advapi32 psapi ole32)  # d3dcompiler — LoadLibrary (standalone.cpp)
 
 add_executable(AlienInjector inject/main.cpp)
 target_link_libraries(AlienInjector PRIVATE shell32 user32)

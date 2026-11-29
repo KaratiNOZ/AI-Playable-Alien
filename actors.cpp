@@ -65,6 +65,12 @@ static void RestoreClass() {
   s_classPatched = 0;
 }
 static void OnMeleeStartEnter(Invocation& inv) {  // диагностика: старт атаки Чужого
+  if (inv.arg[1] && AlienIgnoresAmanda(inv.arg[0]) && TargetOf(inv.arg[0]) == player) {
+    wr<uint32_t>(inv.arg[1] + 4, 8);  // native MeleeStart: invalid target
+    inv.skip = true;
+    inv.skipPop = 0x14;  // MeleeStart takes five stack arguments, even on refusal (0x717E04).
+    return;
+  }
   if (!s_classPatched || inv.arg[0] != npc) return;
   addr lg = 0, t = 0;
   uint32_t id = 0, tid = 0, type = 0;
@@ -305,28 +311,85 @@ static void AiApply() {
     Log("AI off: gates restored");
   }
 }
-static ms_t s_aiKeyAt = 0, s_aiPulseAt = 0, s_aiLogAt = 0;
-static void AiHunt() {
-  if (!npc) return;
-  addr hiding = npc + 0x423c + 8;  // флаг логики PLAYER_HIDING: Аманда — не добыча
-  if (aiMode == 3) {
-    wr<uint8_t>(hiding, 1);
-    aiHid = true;
-    ms_t t = NowMs();
-    if (t - s_aiPulseAt > 400 && attack.nextGate && player) {
-      addr T = 0;
-      Safe([&] { T = TargetOf(npc); });
-      if (T && T == player) {
-        s_aiPulseAt = t;
-        attack.nextUntil = t + 200;  // импульс держит цикл атаки (раньше его затирало через 20 мс)
-        if (t - s_aiLogAt > 3000) s_aiLogAt = t, Log("retarget from Amanda");
-      }
-    }
-  } else if (aiHid) {  // в hot.js флаг после выхода из режима 7 оставался
-    wr<uint8_t>(hiding, 0);
-    aiHid = false;
+static ms_t s_aiKeyAt = 0;
+bool AlienIgnoresAmanda(addr actor) { return aiMode == 3 && actor && actor == npc && player; }
+
+static void OnAmandaVisualCandidate(Invocation& inv) {
+  // The same hostility predicate also serves hearing. Intercept only the
+  // candidate test in the visual scan before it allocates a sight ray.
+  if (inv.ra != VA(va::SightCandidateRet) || !AlienIgnoresAmanda(npc) ||
+      inv.ecx != npc + 0x280 || inv.arg[0] != player) return;
+  inv.replaceRet(0);
+  inv.skip = true;
+  inv.skipPop = 4;
+}
+
+static void OnAmandaAttackFlag(Invocation& inv) {
+  const addr actor = inv.arg[0];
+  if (!AlienIgnoresAmanda(actor)) return;
+  const auto flag = rd<uint32_t>(inv.ecx + 0x14);
+  if ((flag == 5 || flag == 6) && TargetOf(actor) == player)
+    inv.replaceRet(0);  // SHOULD_ATTACK / SHOULD_HIT_AND_RUN
+}
+
+static void OnAmandaAttackMotivation(Invocation& inv) {
+  const addr actor = inv.arg[0];
+  if (!inv.retval() || !AlienIgnoresAmanda(actor) || rd<uint32_t>(inv.ecx + 0x14) != 1) return;
+  const addr target = TargetOf(actor);
+  if (target && target != player) return;
+  // The attack tree plays ALIEN_CHARGE_TO_ATTACK and starts pursuit before
+  // the melee node runs. Reject that tree, leaving suspect/search intact.
+  inv.replaceRet(0);
+  static ms_t lastLog = 0;
+  const ms_t now = NowMs();
+  if (!lastLog || now - lastLog >= 3000) {
+    lastLog = now;
+    Log("search-only: native attack motivation against Amanda refused");
   }
 }
+
+static void OnAlienChargeSound(Invocation& inv) {
+  const addr actor = inv.arg[0];
+  if (!AlienIgnoresAmanda(actor) || !inv.arg[1] || rd<uint32_t>(inv.ecx + 8) != 3) return;
+  const addr target = TargetOf(actor);
+  Log("search-only: charge cue, target=%08X player=%08X", unsigned(target), unsigned(player));
+  if (target && target != player) return;
+  wr<uint32_t>(inv.arg[1] + 4, 9);  // ActionTriggerSound naturally completes with state 9.
+  inv.skip = true;
+  inv.skipPop = 0x14;
+}
+
+static void OnAmandaMeleeAvailable(Invocation& inv) {
+  // Several tree branches test attack availability directly, without
+  // consulting SHOULD_ATTACK. Refuse before they can start an attack.
+  if (inv.retval() && AlienIgnoresAmanda(inv.arg[0]) && TargetOf(inv.arg[0]) == player) {
+    inv.replaceRet(0);
+    static ms_t lastLog = 0;
+    const ms_t now = NowMs();
+    if (!lastLog || now - lastLog >= 3000) {
+      lastLog = now;
+      Log("search-only: native melee branch against Amanda refused");
+    }
+  }
+}
+
+static void OnAmandaAmbushPoint(Invocation& inv) {
+  if (inv.retval() && AlienIgnoresAmanda(npc) &&
+      inv.ecx == rp(npc + 0x34f0) && TargetOf(npc) == player) inv.replaceRet(0);
+}
+
+static void OnAmandaKill(Invocation& inv) {
+  if (!AlienIgnoresAmanda(inv.arg[0]) || inv.ecx != player) return;
+  inv.skip = true;
+  inv.skipPop = 4;  // CharKill(victim, attacker), RET 4 at 0x007D0C66
+}
+
+static void OnAmandaKilltrap(Invocation& inv) {
+  if (inv.arg[0] != player || !AlienIgnoresAmanda(rp(inv.ecx))) return;
+  inv.skip = true;
+  inv.skipPop = 4;
+}
+
 void ActSetAi(int mode) {
   if (ForcedRetreatActive()) return;
   if (mode != 0 && mode != 2 && mode != 3) return;
@@ -342,7 +405,6 @@ static void AiTick() {
     }
   }
   AiApply();
-  Safe([] { AiHunt(); });
 }
 // «ИИ для всех»: один режим Чужому и лицехватам; F4 — по кругу ручное -> не на Аманду -> полный
 void ActSetAiAll(int mode) {
@@ -359,7 +421,6 @@ void ActPanic() {
   ActVentCrawl(false);
   aiMode = 0;
   AiApply();
-  Safe([] { AiHunt(); });
   AutoDuctReset();
   vent.goUntil = vent.comeUntil = 0;
   vent.stay = false;
@@ -533,12 +594,23 @@ static void StatusTick() {
 }
 
 void InstallActors() {
+  if (!ResolveNeed("Actors", {{"CharPhysPos", va::CharPhysPos}, {"BackstageShutdown", va::BackstageShutdown}, {"LocoUpdate", va::LocoUpdate}, {"MeleeStart", va::MeleeStart}, {"CharKill", va::CharKill}, {"KilltrapCheckVictim", va::KilltrapCheckVictim}, {"CharacterHostility", va::CharacterHostility}, {"LogicFlagTest", va::LogicFlagTest}, {"HasMotivation", va::HasMotivation}, {"MeleeAvailableOrAttacking", va::MeleeAvailableOrAttacking}, {"MeleeAvailable", va::MeleeAvailable}, {"HasAmbushPoint", va::HasAmbushPoint}, {"CrtPurecall", va::CrtPurecall}, {"CrtTerminate", va::CrtTerminate}, {"VictimActStart", va::VictimActStart}, {"TriggerSound", va::TriggerSound}, {"ActiveChars", va::ActiveChars}})) return;
+
   using Interceptor::Attach;
   Attach(VA(va::CharPhysPos), nullptr, OnCharPhysLeave);
   Attach(VA(va::BackstageShutdown), OnVentShutdownPause, nullptr);
   Every(20, "attack", AttackTick);
   Attach(VA(va::LocoUpdate), nullptr, OnKillGameTick);  // удар по андроиду — в потоке игры
   Attach(VA(va::MeleeStart), OnMeleeStartEnter, OnMeleeStartLeave);
+  Attach(VA(va::CharKill), OnAmandaKill, nullptr);
+  Attach(VA(va::KilltrapCheckVictim), OnAmandaKilltrap, nullptr);
+  Attach(VA(va::CharacterHostility), OnAmandaVisualCandidate, nullptr);
+  Attach(VA(va::LogicFlagTest), nullptr, OnAmandaAttackFlag);
+  Attach(VA(va::HasMotivation), nullptr, OnAmandaAttackMotivation);
+  Attach(VA(va::TriggerSound), OnAlienChargeSound, nullptr);
+  Attach(VA(va::MeleeAvailableOrAttacking), nullptr, OnAmandaMeleeAvailable);
+  Attach(VA(va::MeleeAvailable), nullptr, OnAmandaMeleeAvailable);
+  Attach(VA(va::HasAmbushPoint), nullptr, OnAmandaAmbushPoint);
   // вылеты «abort»: кто вызвал — в лог, пока процесс ещё жив
   Attach(VA(va::CrtPurecall), [](Invocation& inv) { LogStackChain("PURE VIRTUAL CALL (a destroyed object)", inv.cpu->esp); }, nullptr, false);
   Attach(VA(va::CrtTerminate), [](Invocation& inv) { LogStackChain("TERMINATE (unhandled C++ exception)", inv.cpu->esp); }, nullptr, false);

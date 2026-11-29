@@ -14,6 +14,45 @@ bool VentBusy() {
   return vent.goUntil > t || vent.comeUntil > t;
 }
 
+static addr s_ambushActor = 0;
+static ms_t s_ambushDeadline = 0;
+static ms_t s_ambushEffectsAt = 0;
+static bool s_ambushUnloading = false, s_ambushNativeTick = false;
+static addr s_ambushManager = 0, s_ambushOwner = 0;
+static addr s_ambushSweepActor = 0, s_ambushSweepNode = 0;
+static uint32_t s_ambushHandle[2]{};
+static int s_ambushStage = -1;
+bool VentAmbushActive() { return npc && s_ambushActor == npc; }
+
+static bool AmbushGate(addr g) {
+  bool ready = false;
+  Safe([&] {
+    if (!Alive(g, va::VT_GATE)) return;
+    const addr children = rp(g + 0xc), action = children ? rp(children + 4) : 0;
+    ready = Alive(action, va::VT_BACKSTAGE_SWEEP) && rd<uint32_t>(action + 0xc) == 1;
+  });
+  return ready;
+}
+
+bool VentAmbushReady() {
+  return std::any_of(multi[G_AMBUSH].begin(), multi[G_AMBUSH].end(), AmbushGate);
+}
+
+static void SetAmbush(bool on) {
+  const addr actor = on ? npc : 0;
+  if (s_ambushActor == actor) return;
+  s_ambushActor = actor;
+  s_ambushEffectsAt = 0;
+  s_ambushNativeTick = false;
+  s_ambushStage = -1;
+  s_ambushDeadline = on ? NowMs() + 15000 : 0;
+  for (addr g : multi[G_AMBUSH]) SetGate(g, on && AmbushGate(g));
+  if (!on) Log("vent ambush: cancellation requested");
+}
+
+void VentPrepareUnload() { s_ambushUnloading = true; SetAmbush(false); }
+bool VentAmbushPending() { return s_ambushManager != 0 || s_ambushSweepActor != 0; }
+
 // менеджер вентиляций: +8 массив (шаг 0x30, +0x28 -> позиция), +0xC число
 static void NearestVent(addr mgr, addr ref, int& best, float& bd) {
   best = -1;
@@ -111,6 +150,175 @@ static bool VentMgr(addr& mgr, addr& arr, uint32_t& cnt) {
          arr && cnt <= 4096;
 }
 
+static void StartAmbush() {
+  // Never activate the old role/ambush-point BML after a DLL-only reload.
+  if (VentAmbushPending() || s_ambushUnloading) return;
+  if (!VentAmbushReady()) {
+    Log("vent ambush: ceiling killtrap BML missing; restart with the updated behaviour file");
+    return;
+  }
+  SetAmbush(true);
+  Log("vent ambush: requesting native ceiling killtrap");
+}
+
+// Vent entry +28 points into the game's registered vent list (413ed0).
+// That object owns an EntityHandle at +10/+14, also used by native 40ad00.
+// Resolve and check the exact native vent flags before calling SetVent.
+// Called ONLY from the game's killtrap update, never from a timer thread.
+static bool TrapVentUsable(const uint32_t (&handle)[2]) {
+  addr ref = 0;
+  bool usable = false;
+  const bool ok = Safe([&] {
+    const addr em = rp(VA(va::EntityManagerPtr));
+    if (!em || !handle[0] || !handle[1]) return;
+    Fn<FindEntityFn>(va::FindEntity)(em, &ref, handle);
+    if (!ref) return;
+    const addr ent = rp(ref + 0xc);
+    if (!ent) return;
+    using GetInterface = addr(__thiscall*)(addr);
+    using GetVentData = addr(__thiscall*)(addr, const addr*);
+    const addr api = reinterpret_cast<GetInterface>(rp(rp(ent) + 0x70))(ent);
+    if (!api) return;
+    const addr data = reinterpret_cast<GetVentData>(rp(rp(api) + 0x1b0))(api, &ref);
+    usable = data && rd<uint8_t>(data + 9) && !rd<uint8_t>(data + 0xb) && rd<uint8_t>(data + 0xc);
+  });
+  if (ref) Safe([&] {
+    // Same conservative MemoryPtr release as inspection.cpp: never destroy an entity.
+    auto* rc = reinterpret_cast<volatile LONG*>(ref + 4);
+    for (LONG v = *rc; v > 1; v = *rc)
+      if (InterlockedCompareExchange(rc, v - 1, v) == v) break;
+  });
+  return ok && usable;
+}
+
+static bool SelectAmbushVent(addr trap) {
+  addr mgr, arr;
+  uint32_t count;
+  if (!VentMgr(mgr, arr, count)) return false;
+  const V3 a = rv3(npc + 0x70);
+  std::vector<std::pair<float, uint32_t>> candidates;
+  for (uint32_t i = 0; i < count; ++i) {
+    V3 v{};
+    if (!VentPos(arr, i, v) || !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) continue;
+    candidates.emplace_back(std::hypot(v.x - a.x, v.z - a.z) + std::fabs(v.y - a.y) * .7f, i);
+  }
+  std::sort(candidates.begin(), candidates.end());
+  for (const auto& candidate : candidates) {
+    const addr entry = rp(arr + candidate.second * 0x30 + 0x28);
+    const uint32_t handle[2]{ rd<uint32_t>(entry + 0x10), rd<uint32_t>(entry + 0x14) };
+    if (!TrapVentUsable(handle)) continue;
+    Fn<void(__thiscall*)(addr, const uint32_t*)>(va::KilltrapSetVent)(trap, handle);
+    if (rd<uint32_t>(trap + 0x2c) != handle[0] || rd<uint32_t>(trap + 0x30) != handle[1]) continue;
+    s_ambushManager = trap;
+    s_ambushOwner = npc;
+    s_ambushHandle[0] = handle[0];
+    s_ambushHandle[1] = handle[1];
+    const V3 v = rv3(trap + 0x34);
+    Log("vent ambush: selected vent #%u entity=%08X:%08X point=(%.2f %.2f %.2f), native approach",
+        unsigned(candidate.second), unsigned(handle[0]), unsigned(handle[1]), v.x, v.y, v.z);
+    return true;
+  }
+  Log("vent ambush: no enabled killtrap among %u registered vents", unsigned(count));
+  return false;
+}
+
+static bool OwnedTrap(addr trap) {
+  return trap && trap == s_ambushManager && rp(trap) == s_ambushOwner &&
+      rd<uint32_t>(trap + 0x2c) == s_ambushHandle[0] && rd<uint32_t>(trap + 0x30) == s_ambushHandle[1];
+}
+
+bool VentAmbushCameraAnchor(V3& point) {
+  if (!VentAmbushActive() || s_ambushStage < 4 || s_ambushStage > 6 ||
+      !OwnedTrap(s_ambushManager) || !rd<uint8_t>(s_ambushManager + 0x50)) return false;
+  point = rv3(s_ambushManager + 0x34);
+  return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+}
+
+static void OnKilltrapUpdateEnter(Invocation& inv) {
+  // Cleanup stays on the same game thread as selection and native FX dispatch.
+  if (inv.ecx != s_ambushManager || !s_ambushManager) return;
+  const addr actor = rp(inv.ecx);
+  const addr backstage = actor == npc ? rp(actor + 0x34f0) : 0;
+  const bool triggered = backstage && rd<int>(backstage + 0x10) >= 3;
+  if (VentAmbushActive() && !triggered && OwnedTrap(inv.ecx)) return;
+  if (!triggered && OwnedTrap(inv.ecx)) {
+    Fn<void(__fastcall*)(addr)>(va::KilltrapClear)(inv.ecx);
+    wr<uint8_t>(inv.ecx + 0x51, 0);
+    if (backstage && rd<int>(backstage + 0x10) == 2) wr<int>(backstage + 0x10, 0);
+    Log("vent ambush: native effects cleared");
+  }
+  s_ambushManager = s_ambushOwner = 0;
+  SetAmbush(false);
+}
+
+static void OnKilltrapChooseEnter(Invocation& inv) {
+  if (!VentAmbushActive() || rp(inv.ecx) != npc ||
+      rp(rp(npc + 0x34f0) + 0x1c) != inv.ecx) return;
+  // Replace only the AI's choice/timeout. Native sweep owns approach and native
+  // KilltrapUpdate owns path queries, drool, sound, and the actual trap trigger.
+  inv.skip = true;
+  inv.skipPop = 4;
+  inv.replaceRet(0);
+  if (!s_ambushManager && !SelectAmbushVent(inv.ecx)) { SetAmbush(false); return; }
+  if (!OwnedTrap(inv.ecx)) { SetAmbush(false); return; }
+  const int stage = rd<int>(inv.ecx + 0x28);
+  if (stage == 3) {
+    // Native 40a4a0 does the same 3 -> 4 transition, but only near Amanda.
+    // A player-selected ambush must also arm when she is farther away.
+    wr<int>(inv.ecx + 0x28, 4);
+  } else if (stage >= 4 && stage <= 6 && inv.arg[0]) {
+    const V3 point = rv3(inv.ecx + 0x34), target = rv3(inv.arg[0] + 0x70);
+    const float distance = std::hypot(point.x - target.x, point.z - target.z);
+    const float limit = rf(VA(va::KilltrapMaxDistance));
+    if (stage == 6 && distance > rf(VA(va::KilltrapTriggerDistance)))
+      wr<int>(inv.ecx + 0x28, 4);  // victim moved away: keep waiting until M
+    else if (std::isfinite(distance) && distance < limit)
+      Fn<void(__thiscall*)(addr, addr, float)>(va::KilltrapAdvance)(inv.ecx, inv.arg[0], 0.f);
+  }
+  inv.replaceRet(1);
+}
+
+static void OnKilltrapUpdateLeave(Invocation& inv) {
+  if (!VentAmbushActive() || !OwnedTrap(inv.ecx)) return;
+  const int stage = rd<int>(inv.ecx + 0x28);
+  const bool fx = rd<uint8_t>(inv.ecx + 0x50) != 0;
+  if (stage != s_ambushStage) {
+    s_ambushStage = stage;
+    Log("vent ambush: native stage=%d effects=%d", stage, int(fx));
+  }
+  if (stage >= 4 && stage <= 6 && fx) {
+    if (s_ambushDeadline) Log("vent ambush: armed, native vent FX active; M cancels");
+    s_ambushDeadline = 0;
+    s_ambushEffectsAt = NowMs();
+  }
+}
+
+static void OnSweepTickEnter(Invocation& inv) {
+  if (inv.arg[0] == npc && VentAmbushActive()) {
+    s_ambushSweepActor = npc;
+    s_ambushSweepNode = inv.ecx;
+    if (!s_ambushNativeTick) {
+      s_ambushNativeTick = true;
+      Log("vent ambush: native ActionBackstageAreaSweep tick reached");
+    }
+  }
+}
+
+static void OnSweepShutdownLeave(Invocation& inv) {
+  if (s_ambushSweepActor && inv.arg[0] == s_ambushSweepActor && inv.ecx == s_ambushSweepNode) {
+    s_ambushSweepActor = s_ambushSweepNode = 0;
+    SetAmbush(false);
+    Log("vent ambush: native sweep stopped");
+  }
+}
+
+static void OnAmbushGateLeave(Invocation& inv) {
+  // Behaviour nodes are shared by actors; M belongs only to the controlled alien.
+  if (inv.retval() && inv.arg[0] != s_ambushActor &&
+      std::find(multi[G_AMBUSH].begin(), multi[G_AMBUSH].end(), inv.ecx) != multi[G_AMBUSH].end())
+    inv.replaceRet(0);
+}
+
 // ближайшая к точке вентиляция (кроме уже опробованных)
 static int NearestUntried(const V3& a, float& bd) {
   bd = 1e9f;
@@ -174,6 +382,7 @@ static void OnVentPickExitLeave(Invocation& inv) {
 
 static void ComeStart(int mode, bool retry) {
   if (ForcedRetreatActive()) return;
+  SetAmbush(false);
   const ms_t t = NowMs();
   vent.keyAt = t;
   vent.comeAt = t;
@@ -265,6 +474,10 @@ static void ExitTick() {  // 50 мс, под общим замком
 
 bool ExitBusy() { return s_exitMode != EXIT_NONE; }
 void ExitReset() {  // смена уровня / новый Чужой
+  SetAmbush(false);
+  // The old actor/level is gone. Never call engine cleanup through a stale pointer.
+  if (s_ambushOwner != npc) s_ambushManager = s_ambushOwner = 0;
+  if (s_ambushSweepActor != npc) s_ambushSweepActor = s_ambushSweepNode = 0;
   g_forcedRetreat = false;
   g_forceRetreatRequested = false;
   ExitEnd();
@@ -286,6 +499,14 @@ void ActVentSmart() {
 
 static void VentTick() {
   ms_t t = NowMs();
+  static bool ambushWasDown = false;
+  const bool ambushDown = AlienKeyK(K_AMBUSH);
+  const bool ambushPressed = ambushDown && !ambushWasDown;
+  ambushWasDown = ambushDown;
+  const bool canAmbush = !s_ambushUnloading && npc && camMode && !hugger && aiMode == 0 && vent.stay && alienBackstage &&
+      !VentBusy() && !ExitBusy() && !ForcedRetreatActive();
+  if (!canAmbush || (ambushPressed && VentAmbushActive())) SetAmbush(false);
+  else if (ambushPressed) StartAmbush();
   // E — вентиляция по ситуации, Q — вылезти у Аманды. Только по нажатию: пока клавишу держат, она больше не
   // отменяет выход и не запускает его заново (раньше удержание E гоняло «выход — отмена» по кругу)
   static bool s_e = false, s_q = false;
@@ -306,9 +527,14 @@ static void VentTick() {
   s_goWas = vent.goUntil > t;
   // первые 300 мс после нажатия ветку не включаем — сначала гаснет наш запрос движения
   bool settle = t - vent.keyAt < 300;
+  // The backstage selector can run before the entry node shuts down. Have
+  // Stay Backstage ready in every live tree before enabling the entry branch.
+  const bool holdBackstage = vent.stay || vent.goUntil > t;
+  SetGate(vent.stayG, holdBackstage);
+  for (addr stay : multi[G_STAY])
+    if (stay != vent.stayG) SetGate(stay, holdBackstage);
   SetGate(vent.go, !settle && vent.goUntil > t);
   SetGate(vent.come, !settle && vent.comeUntil > t);
-  SetGate(vent.stayG, vent.stay);
 }
 
 // ---------------- за кулисами: WASD/стрелки ведут самого Чужого по вентиляции, камера едет за ним ----------------
@@ -329,7 +555,7 @@ static float BsViewYaw() {  // куда смотрит камера: за спи
   if (player) Safe([&] { y = rf(player + 0x174); });
   return y;
 }
-static bool BackstageControl() { return npc && vent.stay && aiMode == 0 && !VentBusy() && !ForcedRetreatActive() && !photo.on && !hugger; }
+static bool BackstageControl() { return npc && vent.stay && aiMode == 0 && !VentBusy() && !VentAmbushActive() && !VentAmbushPending() && !ForcedRetreatActive() && !photo.on && !hugger; }
 
 static ms_t s_bsLast = 0, s_bsLogAt = 0;
 static int s_bsViaBody = -1;
@@ -337,6 +563,24 @@ static void BackstageMoveTick() {  // 16 мс
   ms_t t = NowMs();
   float dt = std::min(0.05f, float(t - (s_bsLast ? s_bsLast : t)) / 1000.f);
   s_bsLast = t;
+  if (VentAmbushActive()) {
+    if (photo.on || g_pausePass) {
+      if (s_ambushDeadline) s_ambushDeadline += ms_t(dt * 1000.f);
+      s_ambushEffectsAt = t;
+      return;
+    }
+    if ((s_ambushDeadline && t >= s_ambushDeadline) ||
+        (!s_ambushDeadline && t - s_ambushEffectsAt > 1500)) {
+      const addr manager = rp(npc + 0x34f0), trap = manager ? rp(manager + 0x1c) : 0;
+      Log("vent ambush: timed out/lost native trap: tick=%d kind=%d allowed=%d stage=%d fx=%d entity=%08X:%08X",
+          int(s_ambushNativeTick), manager ? rd<int>(manager + 0x10) : -1,
+          trap ? int(rd<uint8_t>(trap + 0x51)) : -1, trap ? rd<int>(trap + 0x28) : -1,
+          trap ? int(rd<uint8_t>(trap + 0x50)) : -1,
+          trap ? unsigned(rd<uint32_t>(trap + 0x2c)) : 0, trap ? unsigned(rd<uint32_t>(trap + 0x30)) : 0);
+      SetAmbush(false);
+    }
+    return;
+  }
   if (!BackstageControl() || photo.on) return;  // фоторежим: WASD — камере, Чужой стоит
   const bool cam = camMode != 0;
   bool u = Down(cam ? 'W' : VK_UP), dn = Down(cam ? 'S' : VK_DOWN), l = Down(cam ? 'A' : VK_LEFT), r = Down(cam ? 'D' : VK_RIGHT);
@@ -412,10 +656,17 @@ static void BackstageListTick() {  // 200 мс
 }
 
 void InstallVent() {
+  if (!ResolveNeed("Vent", {{"VentPickAlien", va::VentPickAlien}, {"VentPickExit", va::VentPickExit}, {"BackstageShutdown", va::BackstageShutdown}, {"BackstageSweepTick", va::BackstageSweepTick}, {"BackstageSweepShutdown", va::BackstageSweepShutdown}, {"KilltrapUpdate", va::KilltrapUpdate}, {"KilltrapChoose", va::KilltrapChoose}, {"GateTest", va::GateTest}, {"VT_LOCK_VENTS", va::VT_LOCK_VENTS}})) return;
+
   using Interceptor::Attach;
   Attach(VA(va::VentPickAlien), nullptr, OnVentPickLeave);
   Attach(VA(va::BackstageShutdown), OnBackstageShutdown, nullptr);
   Attach(VA(va::VentPickExit), nullptr, OnVentPickExitLeave);
+  Attach(VA(va::KilltrapUpdate), OnKilltrapUpdateEnter, OnKilltrapUpdateLeave);
+  Attach(VA(va::KilltrapChoose), OnKilltrapChooseEnter, nullptr);
+  Attach(VA(va::BackstageSweepTick), OnSweepTickEnter, nullptr);
+  Attach(VA(va::BackstageSweepShutdown), nullptr, OnSweepShutdownLeave);
+  Attach(VA(va::GateTest), nullptr, OnAmbushGateLeave);
   Every(10, "vent", VentTick);
   Every(50, "vent-exit", ExitTick);
   Every(16, "backstage-move", BackstageMoveTick);

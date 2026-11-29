@@ -1,19 +1,25 @@
 # package.py — сборка релиза для игроков: release\AlienPlayableMod-<версия>\ и такой же .zip рядом.
-#   python dev\package.py [версия]        (по умолчанию 0.9-beta)
+#   python dev\package.py [версия]        (по умолчанию из version.h)
 # Кладёт только то, что нужно игроку: установщик, инжектор, мод, дерево поведения мода (и оригинал игры — для
 # «Удалить из игры», если .bak нет), README, runUI.bat. Без исходников, логов, настроек и папки dev.
 # Перед упаковкой пересобирает всё (MinGW из C:\msys64\mingw32\bin) и проверяет, что мод не тянет лишних DLL.
 import argparse
-import os, shutil, subprocess, sys, zipfile
+import os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+# версия релиза — из version.h (единый источник; CLI-аргумент обязан совпадать)
+_vh = Path(ROOT, "version.h").read_text(encoding="utf-8")
+_m = re.search(r'#define\s+ALIENMOD_VERSION_STR\s+"([^"]+)"', _vh)
+DEFAULT_VERSION = _m.group(1) if _m else "0.9-beta"
 parser = argparse.ArgumentParser()
-parser.add_argument("version", nargs="?", default="0.9-beta")
+parser.add_argument("version", nargs="?", default=DEFAULT_VERSION)
 parser.add_argument("--replace", action="store_true")
 parser.add_argument("--level-packages", type=Path, help="Root containing staged <level>/COMMANDS.PAK files")
 options = parser.parse_args()
 VERSION = options.version
+if VERSION != DEFAULT_VERSION:
+    parser.error("версия %s != version.h (%s): обнови ALIENMOD_VERSION_STR в version.h перед релизом" % (VERSION, DEFAULT_VERSION))
 MINGW = r"C:\msys64\mingw32\bin"
 FILES = [
     "AlienModSetup.exe",
@@ -22,6 +28,13 @@ FILES = [
     "AlienModUI.dll",
     "runUI.bat",
     "README.md",
+    "LICENSE",
+    r"libs\imgui\LICENSE.txt",
+    r"libs\minhook\LICENSE.txt",
+    r"setup\launcher\assets\OFL.txt",
+    r"setup\launcher\assets\CREDITS.md",
+    "alienmod_api.h",
+    "API.md",
     r"data\BINARY_BEHAVIOR\_DIRECTORY_CONTENTS.BML",
     r"data\BINARY_BEHAVIOR\_DIRECTORY_CONTENTS.original.BML",
     r"data\setup-version.txt",

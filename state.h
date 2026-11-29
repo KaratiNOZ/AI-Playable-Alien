@@ -2,13 +2,15 @@
 // Всё меняется только под общим замком (JsLock): из задач планировщика или из хуков с lock = true.
 #pragma once
 #include "common.h"
+#include "alienmod_api.h"
+#include "resolve.h"
 #include <atomic>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 // ---------- рубильники дерева (узлы ConditionDebugMenuLinkTest по In_Game_Menu_Text) ----------
-enum GateKind { G_ARROW, G_GO, G_COME, G_STAY, G_PATH, G_ATTACK, G_NEXT, G_IDLE, G_PAD, G_COUNT };
+enum GateKind { G_ARROW, G_GO, G_COME, G_STAY, G_PATH, G_ATTACK, G_NEXT, G_IDLE, G_PAD, G_AMBUSH, G_ITEM_INSPECT, G_LOCKER_INSPECT, G_COUNT };
 
 inline addr gate, moveNode, npc, req, loco, player;  // управляемый Чужой и всё, что к нему относится
 inline addr pathGate, pathNode;
@@ -85,11 +87,48 @@ inline bool ForcedRetreatActive() { return g_forcedRetreat.load(); }
 void InstallRetreat();
 inline std::atomic<bool> g_inspecting{ false };
 inline std::atomic<int> g_inspectionHint{ 0 };  // 0 none, 1 locker, 2 low hiding place, 3 active
+inline constexpr int kLockerApproachHint = 8;
+inline constexpr int kDeskInspectHint = 9;
+inline constexpr int kBedInspectHint = 10;
 inline std::atomic<int> g_inspectionCooldown{ 0 }; // MP: seconds until this hiding place can be inspected again
 inline bool InspectionActive() { return g_inspecting.load(); }
+bool ItemInspectionActive();
+bool LockerInspectionActive();
 inline std::atomic<bool> g_inspectionActions{ false };
 inline std::atomic<float> g_inspectionProgress{ 0 };  // 0..1 — прогресс удержания F
+// ---------- публичный API (api.cpp, alienmod_api.h) ----------
+inline std::atomic<bool> g_modActive{ false };  // хуки живы; после горячей замены старый модуль сообщает 0
+inline std::atomic<addr> g_apiNpc{ 0 }, g_apiPlayer{ 0 }, g_apiLoco{ 0 }, g_apiHugger{ 0 };  // зеркала JsLock-глобалов
+inline std::atomic<int> g_apiNetwork{ 0 };  // действующий флаг сетевой игры (override или встроенный MP)
+void ApiEvent(uint32_t type, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0, const char* text = nullptr);
+bool ApiNetworkEffective();
+void ApiGameTick();
+// Осмотр брошенных предметов (фаер/шумелка): подсказка и приблизительный источник броска.
+inline std::atomic<int> g_itemHintKind{ 0 };      // 0 нет, 1 фаер, 2 шумелка — рядом с Чужим
+inline std::atomic<int> g_itemResultKind{ 0 };    // 0 нет, 1 фаер, 2 шумелка — результат осмотра
+inline std::atomic<int> g_itemResultBand{ -1 };   // нижняя граница диапазона дистанции (м, шаг 5); -1 — источник неизвестен
+inline std::atomic<float> g_itemResultBearing{ 0 };  // мировой азимут от предмета к месту броска
+inline std::atomic<ms_t> g_itemResultUntil{ 0 };  // до когда показывать результат
 void InstallInspection(bool actions=false);
+void InstallItems();
+extern std::atomic<bool> g_itemLog;
+struct NativeItemInspection {
+  addr stage=0, item=0;
+  V3 position{}, origin{};
+  bool originKnown=false;
+  int kind=0;
+  uint32_t progress=0;
+};
+bool ReadNativeItemInspection(addr actor, NativeItemInspection& out);
+bool FindNativeThrownItem(addr actor, NativeItemInspection& out);
+void ItemEstimate(const V3& item, const V3& origin, int& band, float& bearing);
+int ItemDirectionSector(float bearing, float cameraYaw);
+void ItemsGameTick();
+void ItemsReset();
+void ItemsDebugLog(const V3& pos);
+// осмотр предмета: пока активен, Чужой смотрит на предмет (а не на камеру) — переопределение цели LOOK
+inline std::atomic<bool> g_itemLookActive{ false };
+inline V3 g_itemLookPos{};
 void InspectionSetActions(bool on);
 void InspectionReset();
 void InspectionPrepareUnload();
@@ -123,7 +162,8 @@ inline ms_t amandaPauseUntil;
 
 // ---------- режимы ИИ ----------
 inline int aiMode;  // 0 ручное, 2 полный ИИ (9), 3 охотится, но не на Аманду (7)
-inline bool aiZeroed, aiHid;
+inline bool aiZeroed;
+bool AlienIgnoresAmanda(addr actor);
 inline std::unordered_map<addr, uint8_t> aiInit;  // исходные значения всех рубильников
 
 inline bool menuOpen;
@@ -139,6 +179,11 @@ struct PhotoState {
   float timeScale = 1.f;      // слоу-мо (1 — норма)
 };
 inline PhotoState photo;
+inline bool photoLocked = false;
+void ActPhotoLock(bool locked);
+void PhotoResetCameraMotion();
+float PhotoTargetFov();
+float PhotoTargetRoll();
 // клавиша «за Чужого»: только пока камера у Чужого — тогда ввод до Аманды не доходит (input_block.cpp) и с клавишами игры
 // ничего не пересекается (E, Q, R, F, C свободны); в фоторежиме молчит — там WASD/Q/E/C/R у свободной камеры
 inline bool AlienKey(int vk) { return camMode != 0 && !photo.on && !hugger && Hot(vk); }
@@ -225,6 +270,7 @@ inline std::atomic<addr> devPartsOf{ 0 };       // отладка: подмод�
 inline std::atomic<int> devAmandaModel{ -1 };  // отладка: 0 — спрятать модель Аманды, 1 — вернуть, 2 — подмодели в лог
 inline std::atomic<int> devCamReq{ -1 }, devPhotoReq{ -1 };  // отладка: камера (ActCamera) / фоторежим
 inline std::atomic<bool> alienLooking{ false };  // держат клавишу осмотра: Чужой стоит и осматривается
+bool IsControlledLookAction(addr action);
 // осмотр: 1 — LOOK по камере (поза взгляда AUTONOMIC_LOOK_AT: голова и корпус туда, куда смотрит камера), 0 — как раньше
 // (аддитивный осмотр SecondaryActLookAround)
 inline int lookMode = 1;
@@ -249,6 +295,8 @@ void CameraBodyTurnBegin();
 void CameraBodyTurnTick();
 void CameraBodyTurnEnd();
 inline std::atomic<addr> g_fastTurnActor{ 0 };
+inline std::atomic<bool> g_modelTurn{ false };  // «удобный Чужой»: доворот модели за взглядом из головы на упоре, без штатного разворота
+inline std::atomic<bool> g_lookTurn{ false };   // доворот на упоре из головы: осмотр выключен, тело догоняет камеру, потом осмотр снова
 void InstallTurnRate();
 inline float fpYawLimit = 100.f;      // градусов: дальше этого от курса тела взгляд не повернуть — сначала довернётся тело
 inline bool fpHideHead = true;        // из головы не рисовать свою голову: череп SKULL01, купол SHELL01, crusher
@@ -283,6 +331,7 @@ void ActSwitchView();            // V: вид за спиной <-> из гол�
 void AutoDuctTick();             // game thread, checks entry intent and low opening
 void AutoDuctReset();            // clear assistance on reset/unload
 bool AutoDuctTarget(V3& target);
+bool AutoDuctSettling();
 bool AutoDuctCancelPath(addr node, addr character, addr state);  // native tick acknowledges handoff
 void AutoDuctGiveUp(const char* why);  // assistance impossible (e.g. no sensed target); cooldown before retry
 void ActSetStrafe(bool on);
@@ -321,6 +370,7 @@ struct SpawnInfo {
   std::vector<std::string> labels;  // кто появился после спавна
   std::vector<int> spawned;         // сколько раз заспавнили
   std::vector<bool> gone;           // объект исчез (уровень выгрузил сущность)
+  std::vector<bool> alive;          // копия, заспавненная из этого объекта, ещё среди активных
   std::string msg;                  // последнее сообщение (лимит, повтор...)
   bool recent;                      // только что жали F7/F8 — показать список в HUD
   std::vector<bool> hugger;         // после спавна из этой сущности появился лицехват
@@ -329,6 +379,7 @@ struct SpawnInfo {
 // куда угодно), 2 — перед тем, за кого играешь
 inline int spawnWhere = 1;
 void ActSpawnHugger();  // Ctrl+H (в фоторежиме — H): ещё один лицехват туда, куда смотрит камера
+void ActSpawnPreview();  // по одному объекту каждой неизвестной группы — авторские точки, имена всему классу
 SpawnInfo SpawnSnapshot();
 
 // ---------- control.cpp ----------
@@ -349,6 +400,11 @@ void CamRestore(const char* why);
 void CamOffsetKeys();
 // ---------- vent.cpp ----------
 bool VentBusy();
+bool VentAmbushActive();
+bool VentAmbushCameraAnchor(V3& point);
+bool VentAmbushReady();
+void VentPrepareUnload();
+bool VentAmbushPending();
 // ---------- camera.cpp: лучи для выхода из вентиляции (только поток игры) ----------
 bool RayDown(float x, float y, float z, float len, float& hitY);  // Havok-луч вниз: высота пола
 bool NavClear(const V3& from, const V3& to);                      // по навмешу Аманды путь свободен

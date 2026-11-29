@@ -41,7 +41,10 @@ namespace AlienMod
 	void DrawPanelPage(int i);
 	int MenuKey();          // клавиша меню (переназначается; Insert — всегда)
 	void DrawLogBody();
+	bool DrawPhotoGizmoBar();
+	void DrawPhotoLightGizmo();
 	void DrawPhotoBody();   // вкладка «Фоторежим»
+	void DrawReplayBody();
 	void DrawLanguage();    // выбор языка (Русский / English)
 
 	// оформление в стиле терминалов Alien: Isolation (после ImGui::CreateContext / StyleColorsDark)

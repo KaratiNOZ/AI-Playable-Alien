@@ -1,7 +1,27 @@
 # Read-only asset inspection through the user's installed OpenCAGE library.
 param([string]$Level = 'DLC\SALVAGEMODE1')
 $ErrorActionPreference = 'Stop'
-$cathode = [Reflection.Assembly]::LoadFrom('C:\Program Files (x86)\Steam\steamapps\common\OpenCAGE\CathodeLib.dll')
+$global:ocDir = 'C:\Program Files (x86)\Steam\steamapps\common\OpenCAGE'
+# CathodeLib dependencies (System.Numerics.Vectors etc.) live next to it, not in the GAC.
+# Cache by simple name: a version mismatch must not re-enter the resolver (stack overflow).
+$global:ocCache = @{}
+# Pure mscorlib calls only: cmdlets/New-Object inside the handler can load assemblies
+# and re-enter the resolver until the stack overflows.
+$resolve = [ResolveEventHandler]{
+    param($sender, $e)
+    $simple = $e.Name.Split(',')[0]
+    if ($global:ocCache.ContainsKey($simple)) { return $global:ocCache[$simple] }
+    $path = [IO.Path]::Combine($global:ocDir, $simple + '.dll')
+    if ([IO.File]::Exists($path)) {
+        $global:ocCache[$simple] = $null  # sentinel: Load must not re-enter the resolver
+        $asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($path))
+        $global:ocCache[$simple] = $asm
+        return $asm
+    }
+    return $null
+}
+[AppDomain]::CurrentDomain.add_AssemblyResolve($resolve)
+$cathode = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes("$global:ocDir\CathodeLib.dll"))
 $assetRoot = 'C:\Program Files (x86)\Steam\steamapps\common\Alien Isolation\DATA\ENV\PRODUCTION\' + $Level + '\WORLD\'
 function New-CathodeAsset($Name, $Arguments) {
     [Activator]::CreateInstance($cathode.GetType('CATHODE.' + $Name), [object[]]$Arguments)

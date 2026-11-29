@@ -37,18 +37,18 @@ Gagen's Playable Alien is a mod that lets you take control of different creature
 - Steam version recommended (`AI.exe` from `17.02.2015`)
 - No additional software required
 
-### Update — 17 November 2026
+### Update — 30 November 2026
 
-**0.22.1-beta**
+**0.23-beta**
 
-- **Horizontal ducts: crash and entry fix.** Entering a low duct no longer freezes the game when the Alien has no sensed target, and entry assistance works in that case again: a valid target record from a neighboring manager slot is borrowed for the path node's tick and restored afterwards. Verified in-game with full enter/exit cycles.
-- **F: hiding-place inspection.** Hold F near a locker to play the native inspection sequence; the progress bar shows its actual stages. Releasing F, moving, or disabling actions cancels the attempt. A catalog of 4192 inspection points across 35 levels is built in. Tall lockers are confirmed working; small lockers and tables are not detected yet.
-- **Forced flamethrower retreat.** The native retreat gauge sends the Alien backstage; movement, attacks, crawling, unstuck, teleport and character switching are locked during the retreat. In multiplayer a human player can trigger the Alien owner's retreat through the new W_RETREAT packet (host-relayed, with participant, role and level checks); all participants need updated builds.
-- The T camera follows the Alien's actual turn motion; only the initial camera/body offset eases out by cubic Bézier, and the final course aligns with the model. Turn transitions are driven only by the Alien's own locomotion, not by other NPCs.
-- First-person free view: the neck limit applies only when body turns are enabled; with turns off or in a duct the view rotates freely.
-- Hiding-place context hints are independent of the status HUD; F2 hides both.
+- **Ceiling vent ambush.** Press M while in the overhead ducts to set up an ambush, then press M again to leave it.
+- **Suspicious items.** Hold F to inspect a flare or noisemaker. The result shows an approximate throw direction and distance relative to the current camera view.
+- **Suspicious places.** Hold F to inspect tall and low lockers, or look under supported tables, beds and examination couches. The furniture inspection data is supplied with the installer.
+- **Replays.** Record and save a scene, then switch between Amanda, the Alien and a free camera during playback. Set the recording length in minutes and seconds and choose a save folder.
+- **Photo mode.** Lock the camera, adjust camera smoothing, select the Alien’s animation and frame, and place lights and moving haze in 3D.
+- **Menus and installer.** Resize the in-game menu, reorder and hide sections, and save your theme. The installer has six languages and a diagnostics page with log locations.
 
-**Known Issues:** The Alien model can jitter during T turns (cause not yet proven). Small lockers/tables are not inspected. Multiplayer retreat has not been tested in a live two-player session. Duct visibility and lighting remain experimental. The stereo listener, audio and NPC reactions are still in development.
+**Known issues:** Blood decals from an attack can remain visible before the hit during replay. The Alien model can jitter during T turns. Duct visibility and lighting remain experimental.
 
 ### 🚀 Quick Start
 
@@ -74,7 +74,8 @@ Gagen's Playable Alien is a mod that lets you take control of different creature
 | **G** | Alien voice |
 | **H** | Switch to Facehugger / Android |
 | **F6** | Toggle floor crawling |
-| **F (hold)** | Inspect a hiding place (locker) |
+| **F (hold)** | Inspect an item or hiding place |
+| **M** | Enter or leave a ceiling vent ambush |
 | **F9** | Photo mode |
 | **Delete / Insert** | Open / Close mod menu |
 
@@ -83,7 +84,14 @@ Gagen's Playable Alien is a mod that lets you take control of different creature
 - **Facehugger:** Select nearby targets and leap to attack.
 - **Android:** Play as a Working Joe, move and attack.
 - **AI Modes:** Configure behaviors of other Facehuggers and androids.
-- **Photo Mode:** Free camera, time control and post-processing effects.
+- **Photo Mode:** Free camera, time control and post-processing, plus adjustable poses, lights and haze.
+- **Game builds:** The mod resolves addresses by signature at startup. Steam is recommended. GOG and Epic support is experimental, and feature availability depends on the signatures found in each build.
+
+### 🛠 For developers
+
+Building another mod for Alien: Isolation (e.g. multiplayer)? `AlienModUI.dll` exports a stable C ABI:
+version info, live state snapshots, an event ring, network-play override and a full takeover switch for
+the built-in multiplayer. See **[API.md](API.md)** (EN/RU) and the shipped `alienmod_api.h`.
 
 ---
 
@@ -103,18 +111,18 @@ Gagen's Playable Alien — мод, позволяющий управлять р�
 - Рекомендуется Steam-версия (`AI.exe` от `17.02.2015`)
 - Дополнительное ПО не требуется
 
-### Обновление — 17 ноября 2026
+### Обновление — 30 ноября 2026
 
-**0.22.1-beta**
+**0.23-beta**
 
-- **Исправлен вход в горизонтальные шахты.** Игра больше не виснет, когда Чужой входит в низкую шахту без «почувствованной» цели, и помощь при входе снова работает в этом случае: годная запись цели временно берётся из соседнего слота менеджера на время тика узла пути и возвращается обратно. Проверено в игре полными циклами вход/выход.
-- **F: осмотр укрытий.** Удерживайте F рядом со шкафом, чтобы прошла нативная последовательность осмотра; полоса прогресса показывает её реальные этапы. Отпускание F, движение или отключение действий отменяет попытку. Каталог из 4192 точек осмотра на 35 уровнях встроен в мод. Высокие шкафы подтверждены игроком; малые шкафы и столы пока не определяются.
-- **Неотменяемое отступление от огнемёта.** Нативная шкала отступления уводит Чужого за кулисы; на время ухода заблокированы движение, атака, ползание, unstuck, телепорт и смена персонажа. В мультиплеере человек может запросить отступление владельцу Чужого новым пакетом W_RETREAT (ретрансляция хостом, проверка участников, ролей и уровня); всем участникам нужны обновлённые сборки.
-- Камера T следует фактическому движению разворота Чужого; по Bézier сглаживается только начальное смещение камеры относительно тела, в конце курс выравнивается по модели. Переходы разворота запускаются только собственной локомоцией Чужого, а не чужими NPC.
-- Свободный вид от первого лица: предел шеи действует только при включённых разворотах тела; при выключенных разворотах или в шахте взгляд вращается свободно.
-- Контекстные подсказки укрытий независимы от статусного HUD; F2 скрывает обе.
+- **Засада в потолочной вентиляции.** В шахте нажмите M, чтобы занять засаду. Повторное нажатие выводит из засады.
+- **Подозрительные предметы.** Удерживайте F для осмотра фаера или шумелки. Подсказка показывает примерное направление и расстояние до места броска с учётом текущего ракурса камеры.
+- **Осмотр укрытий.** Удерживайте F, чтобы проверить высокий или низкий шкафчик либо заглянуть под поддерживаемый стол, койку или кушетку. Данные для осмотра мебели идут вместе с установщиком.
+- **Повторы.** Записывайте и сохраняйте сцены, переключайте виды Аманды, Чужого и свободную камеру во время просмотра. Длительность записи задаётся в минутах и секундах, папку сохранения можно выбрать.
+- **Фоторежим.** Можно зафиксировать ракурс, настроить плавность, выбрать анимацию и кадр Чужого, расставить свет и движущуюся дымку в 3D.
+- **Меню и установщик.** Размер игрового меню, порядок и видимость разделов и тема настраиваются. В установщике шесть языков и раздел диагностики с путями к логам.
 
-**Известные проблемы:** Модель Чужого может дрожать при разворотах T (причина пока не доказана). Малые шкафы/столы не осматриваются. Отступление в мультиплеере не проверено в живой игре с двумя игроками. Видимость и освещение в шахтах остаются экспериментальными. Стереослушатель, звук и реакции NPC ещё в разработке.
+**Известные проблемы:** В повторе декали крови могут оставаться видимыми до удара. Модель Чужого может дрожать при разворотах T. Видимость и освещение в шахтах остаются экспериментальными.
 
 ### 🚀 Быстрый старт
 
@@ -140,7 +148,8 @@ Gagen's Playable Alien — мод, позволяющий управлять р�
 | **G** | Голос Чужого |
 | **H** | Переключение на Лицехвата / Андроида |
 | **F6** | Включить / выключить ползание по полу |
-| **F (удерживать)** | Осмотр укрытия (шкаф) |
+| **F (удерживать)** | Осмотр предмета или укрытия |
+| **M** | Занять или покинуть засаду в потолочной шахте |
 | **F9** | Фоторежим |
 | **Delete / Insert** | Открыть / закрыть меню мода |
 
@@ -149,4 +158,11 @@ Gagen's Playable Alien — мод, позволяющий управлять р�
 - **Лицехват:** Выбор ближайших целей и прыжок для атаки.
 - **Андроид:** Управление Рабочим Джо, передвижение и атаки.
 - **Режимы ИИ:** Настройка поведения других лицехватов и андроидов.
-- **Фоторежим:** Свободная камера, управление временем и эффекты постобработки.
+- **Фоторежим:** Свободная камера, управление временем и постобработка, настраиваемые позы, свет и дымка.
+- **Версии игры:** Мод находит адреса по сигнатурам при запуске. Рекомендуется Steam. Поддержка GOG и Epic экспериментальная, доступность функций зависит от сигнатур конкретной сборки.
+
+### 🛠 Для разработчиков
+
+Делаете другой мод для Alien: Isolation (например, мультиплеер)? `AlienModUI.dll` экспортирует стабильный
+C ABI: версия, снапшоты состояния, кольцо событий, флаг сетевой игры и полное отключение встроенного
+мультиплеера. Смотрите **[API.md](API.md)** (EN/RU) и `alienmod_api.h` в архиве релиза.

@@ -125,6 +125,7 @@ bool Unload() {
   Log("unload: detaching the mod...");
   JsLock();
   InspectionPrepareUnload();
+  VentPrepareUnload();
   ActVentCrawl(false);
   JsUnlock();
   // Keep locomotion hooks alive until the game thread restores its animation state.
@@ -132,12 +133,12 @@ bool Unload() {
   for (int i = 0; i < 150 && crawlPending; ++i) {
     JsLock();
     if (GameStalled()) Safe([] { RestoreVentCrawl(); InspectionRestorePaused(); });
-    crawlPending = VentCrawlPending() || InspectionActive();
+    crawlPending = VentCrawlPending() || InspectionActive() || VentAmbushPending();
     JsUnlock();
     if (crawlPending) Sleep(10);
   }
   if (crawlPending) {
-    Log("unload: crawl restoration pending; keeping hooks alive, retry unload");
+    Log("unload: movement/inspection/ambush restoration pending; keeping hooks alive, retry unload");
     s_state = 0;
     return false;
   }
@@ -206,6 +207,8 @@ bool Unload() {
   ModReleaseOnce();
   Log("unload: the mod is detached — inject the new version (runUI.bat)");
   LogClose();
+  g_modActive = false;
+  ApiEvent(AMEVT_MOD_UNLOAD);
   s_state = 2;
   return true;
 }

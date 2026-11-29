@@ -9,10 +9,16 @@
 #include "ModApi.h"
 #include "game.h"
 #include "state.h"
+#include "photo_light.h"
+#include "pose_math.h"
+#include "photo_animation.h"
+#include "camera_smoothing.h"
+#include "replay.h"
 #include "booster_ui.h"
 #include "mp.h"
 #include "puppet.h"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -25,8 +31,11 @@ unsigned LogRingCopy(std::vector<std::string>& out, unsigned haveSeq);
 // ============================ команды ============================
 enum CmdId {
   C_CAM, C_STRAFE, C_VENT_GO, C_VENT_COME, C_VENT_CANCEL, C_VENT_CRAWL, C_ATTACK, C_NEXT, C_AI, C_PANIC,
-  C_CAMCFG, C_CAMRESET, C_TP_TO, C_TP_BRING, C_SCAN, C_SEL, C_SPAWN, C_AMANDA, C_AUTOOUT, C_SPAWN_HUG, C_SPAWN_WHERE,
+  C_CAMCFG, C_CAMRESET, C_TP_TO, C_TP_BRING, C_SCAN, C_SEL, C_SPAWN, C_AMANDA, C_AUTOOUT, C_SPAWN_HUG, C_SPAWN_WHERE, C_SPAWN_PREVIEW,
+  C_PHOTO_LOCK, C_CAMERA_SMOOTHING, C_PHOTO_FRAME, C_PHOTO_CAPTURE, C_PHOTO_GAZE, C_PHOTO_RECORD, C_PHOTO_SOURCE,
   C_VENT_EXIT, C_VENT_EXIT_AMANDA, C_PHOTO, C_PHOTO_PARAM, C_PHOTO_TO_PLAYER, C_FREEZE, C_PHOTO_VIEW, C_TIMESCALE,
+  C_OBJECT_ROTATE, C_OBJECT_SCALE, C_FOG_ADD, C_FOG_REMOVE, C_FOG_ENABLE, C_FOG_MOVE, C_FOG_STYLE,
+  C_LIGHT_ADD, C_LIGHT_MOVE, C_LIGHT_DRAG, C_LIGHT_REMOVE, C_LIGHT_ENABLE, C_LIGHT_POSE, C_LIGHT_STYLE, C_LIGHT_HIDE, C_LIGHT_RESTORE,
   C_PHOTO_POST, C_AMANDA_HIDE, C_VOICE, C_VOICE_AUTO, C_VOICE_EVERY, C_VOICE_KEY, C_HIDE_GAME_HUD, C_KILL_ANDROIDS, C_ANDROID_MODE,
   C_HUGGER, C_HUG_NEXT, C_HUG_AI, C_HUG_ATK_AMANDA, C_HUG_MOVE, C_AI_ALL, C_ANDROID_AI, C_ALIEN_SNAPPY,
   C_PHOTO_ACTOR, C_PHOTO_FOLLOW, C_PHOTO_GEAR, C_FP_FREE, C_FP_SENS, C_TURN, C_LOOK_MODE, C_CAM_COLLIDE, C_FP_OPT,
@@ -83,14 +92,40 @@ static void RunCmd(const Cmd& c) {
     case C_SPAWN: ActSpawn(c.i != 0); break;
     case C_SPAWN_HUG: ActSpawnHugger(); break;
     case C_SPAWN_WHERE: spawnWhere = std::clamp(c.i, 0, 2); break;
+    case C_SPAWN_PREVIEW: ActSpawnPreview(); break;
     case C_AMANDA: ActSetFollow(c.i != 0); break;
     case C_AUTOOUT: autoComeOut = c.i != 0; Log("auto come out %d", c.i); break;
     case C_PHOTO: ActPhoto(c.i != 0); break;
+    case C_PHOTO_LOCK: ActPhotoLock(c.i != 0); break;
+    case C_CAMERA_SMOOTHING:
+      (c.i ? replayCameraSmoothing : photoCameraSmoothing) = {c.v[0], c.v[1], c.v[2]};
+      break;
+    case C_PHOTO_FRAME: PhotoSelectFrame(c.i); break;
+    case C_PHOTO_CAPTURE: PhotoCapturePose(); break;
+    case C_PHOTO_RECORD: PhotoRecordAnimation(c.i != 0); break;
+    case C_PHOTO_SOURCE: PhotoUseReplayAnimations(); break;
+    case C_PHOTO_GAZE: PhotoSetGaze(c.v[0], c.v[1]); break;
     case C_PHOTO_PARAM: photo.speed = c.v[0], photo.sens = c.v[1]; break;
     case C_PHOTO_TO_PLAYER: ActPhotoToPlayer(); break;
     case C_FREEZE: ActFreezeTime(c.i != 0); break;
     case C_PHOTO_VIEW: ActPhotoParams(c.v[0], c.v[1]); break;
     case C_TIMESCALE: ActTimeScale(c.v[0]); break;
+    case C_OBJECT_ROTATE: PhotoLighting::Rotate(c.i, c.a != 0, {c.v[0], c.v[1], c.v[2]}); break;
+    case C_OBJECT_SCALE: PhotoLighting::Resize(c.i, c.a != 0, c.v[0]); break;
+    case C_FOG_ADD: PhotoLighting::AddFog(c.i != 0); break;
+    case C_FOG_REMOVE: PhotoLighting::RemoveFog(c.i); break;
+    case C_FOG_ENABLE: PhotoLighting::EnableFog(c.i, c.a != 0); break;
+    case C_FOG_MOVE: PhotoLighting::MoveFog(c.i, {c.v[0], c.v[1], c.v[2]}); break;
+    case C_FOG_STYLE: PhotoLighting::StyleFog(c.i, c.v); break;
+    case C_LIGHT_ADD: PhotoLighting::Add(); break;
+    case C_LIGHT_DRAG: PhotoLighting::Move(c.i, {c.v[0], c.v[1], c.v[2]}); break;
+    case C_LIGHT_MOVE: PhotoLighting::MoveToCamera(c.i); break;
+    case C_LIGHT_REMOVE: PhotoLighting::Remove(c.i); break;
+    case C_LIGHT_ENABLE: PhotoLighting::SetEnabled(c.i, c.a != 0); break;
+    case C_LIGHT_POSE: PhotoLighting::SetPose(c.i, c.v); break;
+    case C_LIGHT_STYLE: PhotoLighting::SetAppearance(c.i, c.v); break;
+    case C_LIGHT_HIDE: PhotoLighting::Hide(uint32_t(c.a), c.i != 0); break;
+    case C_LIGHT_RESTORE: PhotoLighting::RestoreScene(); break;
     case C_PHOTO_POST: ActPhotoPost(c.i, c.v[0]); break;
     case C_PHOTO_ACTOR: ActPhotoActor(c.i); break;
     case C_PHOTO_FOLLOW: ActPhotoFollow(c.i); break;
@@ -141,20 +176,26 @@ struct Snap {
   int inspectionCooldown = 0;
   bool inspectionActions = false;
   float inspectionProgress = 0;
+  int itemHintKind = 0, itemResultKind = 0, itemResultBand = -1;
+  float itemResultBearing = 0.f;
+  ms_t itemResultUntil = 0;
   bool ready = false, level = false, hasNpc = false, hasPlayer = false, hasLoco = false;
   int cam = 0, ai = 0, fmode = 3;
   bool strafe = true, follow = false, autoOut = true;
   const char* strafePause = nullptr;  // строковый литерал из control.cpp
   bool ventGo = false, ventCome = false, ventStay = false, duct = false, locked = false, f1menu = false;
+  bool ventAmbush = false, ventAmbushReady = false;
   bool ventFail = false;
   bool moving = false, attacking = false;  // для обучения
   std::string target;                      // имя цели Чужого (пусто — нет)
   float targetDist = -1;
   bool targetAmanda = false;
-  bool photoOn = false, freeze = false, freezeAvail = false;
+  bool photoOn = false, photoLock = false, freeze = false, freezeAvail = false;
+  CameraSmoothing cameraSmoothing[2];
   int photoActorSel = 1, photoActorNow = 0, photoGear = 1, photoFollow = 0;  // машинима: кого ведут стрелки
   std::string photoToast;
   V3 photoPos{};
+  float photoYawLive{}, photoPitchLive{}, photoRollLive{}, photoFovLive{};
   float photoSpeed = 4, photoSens = 1, photoFov = 0, photoRoll = 0, gameFov = 47, timeScale = 1, timeLive = 1;
   PhotoPost post{};
   // за Чужого (alien_extra.cpp)
@@ -205,6 +246,11 @@ static void SnapTick() {  // под общим замком (планировщ�
   s.inspectionCooldown = g_inspectionCooldown.load();
   s.inspectionActions = g_inspectionActions.load();
   s.inspectionProgress = g_inspectionProgress.load();
+  s.itemHintKind = g_itemHintKind.load();
+  s.itemResultKind = g_itemResultKind.load();
+  s.itemResultBand = g_itemResultBand.load();
+  s.itemResultBearing = g_itemResultBearing.load();
+  s.itemResultUntil = g_itemResultUntil.load();
   s.ready = true;
   s.level = gate != 0;
   s.hasNpc = npc != 0;
@@ -221,6 +267,8 @@ static void SnapTick() {  // под общим замком (планировщ�
   s.ventGo = vent.goUntil > now;
   s.ventCome = vent.comeUntil > now;
   s.ventStay = vent.stay || (alienBackstage && vent.comeUntil <= now);
+  s.ventAmbush = VentAmbushActive();
+  s.ventAmbushReady = VentAmbushReady();
   s.duct = ductOn;
   s.ventFail = ventComeFailedAt && now - ventComeFailedAt < 10000;
   s.moving = moving || (alienBackstage && lastInput.rawAny);
@@ -244,11 +292,18 @@ static void SnapTick() {  // под общим замком (планировщ�
   s.photoFollow = photoFollow.load();
   s.photoToast = PhotoToast();
   s.photoPos = photo.pos;
+  s.photoYawLive = photo.yaw;
+  s.photoPitchLive = photo.pitch;
+  s.photoRollLive = photo.roll;
+  s.photoFovLive = photo.fov;
   s.photoSpeed = photo.speed;
   s.photoSens = photo.sens;
   s.freeze = photo.freeze;
-  s.photoFov = photo.fov;
-  s.photoRoll = photo.roll * 180.f / kPi;
+  s.photoFov = PhotoTargetFov();
+  s.photoLock = photoLocked;
+  s.cameraSmoothing[0] = photoCameraSmoothing;
+  s.cameraSmoothing[1] = replayCameraSmoothing;
+  s.photoRoll = PhotoTargetRoll() * 180.f / kPi;
   s.gameFov = PhotoGameFov();
   s.timeScale = photo.timeScale;
   s.timeLive = s.hasPlayer ? PhotoTimeLive() : 1.f;
@@ -382,7 +437,7 @@ static void CamSet(const std::wstring& f, const wchar_t* key, float v) { FSet(f,
 // клавиши [keys]
 static const wchar_t* const kKeyIds[K_COUNT] = { L"swap", L"view", L"vent", L"vent_amanda", L"unstuck", L"strafe", L"search",
                                                  L"chars", L"hud", L"map", L"ai", L"panic", L"spawn_find", L"spawn", L"photo",
-                                                 L"look", L"sound", L"hugger", L"menu", L"turn180" };
+                                                 L"look", L"sound", L"hugger", L"menu", L"turn180", L"ambush", L"photo_lock" };
 static void SaveKeys() {
   const std::wstring f = CfgPath();
   for (int i = 0; i < K_COUNT; i++) WritePrivateProfileStringW(L"keys", kKeyIds[i], std::to_wstring(g_keys[i].load()).c_str(), f.c_str());
@@ -393,7 +448,11 @@ struct GameVal { const wchar_t* key; float v; };
 static std::vector<GameVal> GameValues(const Snap& s) {
   const PhotoPost& p = s.post;
   return { { L"strafe", float(s.fmode != 0) }, { L"amanda_follows", float(s.follow) }, { L"auto_come_out2", float(s.autoOut) },
-           { L"photo_speed", s.photoSpeed }, { L"photo_sens", s.photoSens }, { L"post_on", float(p.on) },
+           { L"photo_speed", s.photoSpeed }, { L"photo_sens", s.photoSens },
+           { L"photo_smooth_turn", s.cameraSmoothing[0].turn }, { L"photo_smooth_move", s.cameraSmoothing[0].movement },
+           { L"photo_smooth_fov", s.cameraSmoothing[0].fov }, { L"replay_smooth_turn", s.cameraSmoothing[1].turn },
+           { L"replay_smooth_move", s.cameraSmoothing[1].movement }, { L"replay_smooth_fov", s.cameraSmoothing[1].fov },
+           { L"post_on", float(p.on) },
            { L"exposure", p.exposure }, { L"brightness", p.brightness }, { L"contrast", p.contrast }, { L"saturation", p.saturation },
            { L"temperature", p.temperature }, { L"tint", p.tint }, { L"vignette", p.vignette }, { L"grain", p.grain },
            { L"aberration", p.aberration }, { L"sharpness", p.sharpness }, { L"blur", p.blur }, { L"bloom", p.bloom },
@@ -454,6 +513,14 @@ static void LoadGame(const std::wstring& f) {  // до первого уровн
   alienSnappy = g(L"alien_snappy", 0) != 0;
   alienBreath = g(L"alien_breath", 1) != 0;
   hugMoveMode = std::clamp(int(g(L"hug_move", 0)), 0, 2);
+  const auto smoothing = [&](const wchar_t* turn, const wchar_t* move, const wchar_t* fov) {
+    const CameraSmoothing defaults;
+    return CameraSmoothing{std::clamp(g(turn, defaults.turn), 0.f, 1.f),
+                           std::clamp(g(move, defaults.movement), 0.f, 1.f),
+                           std::clamp(g(fov, defaults.fov), 0.f, 1.f)};
+  };
+  photoCameraSmoothing = smoothing(L"photo_smooth_turn", L"photo_smooth_move", L"photo_smooth_fov");
+  replayCameraSmoothing = smoothing(L"replay_smooth_turn", L"replay_smooth_move", L"replay_smooth_fov");
   photo.speed = std::clamp(g(L"photo_speed", photo.speed), 0.3f, 25.f);
   photo.sens = std::clamp(g(L"photo_sens", photo.sens), 0.1f, 4.f);
   PhotoPost& p = photoPost;
@@ -563,6 +630,8 @@ static void KeyPollTick() {
 }
 
 void InstallUi() {
+  if (!ResolveNeed("Ui", {{"OverlayMgrPtr", va::OverlayMgrPtr}, {"OverlayInvoke", va::OverlayInvoke}, {"OverlayUpdate", va::OverlayUpdate}})) return;
+
   g_lang = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN ? 0 : 1;
   LoadCfg();
   Every(5, "keys", KeyPollTick);
@@ -664,6 +733,7 @@ static std::string SpawnName(const SpawnInfo& sp, size_t i) {
   if (sp.gone[i]) r += TR("  [исчез]", "  [gone]");
   else if (sp.spawned[i])
     r += std::string(TR("  [заспавнен", "  [spawned")) + (sp.spawned[i] > 1 ? " x" + std::to_string(sp.spawned[i]) : std::string()) + "]";
+  if (i < sp.alive.size() && sp.alive[i]) r += TR("  [жив]", "  [alive]");
   return r;
 }
 
@@ -824,6 +894,20 @@ void DrawCursor() {
   const float s = 1.15f;
   auto P = [&](float x, float y) { return ImVec2(p.x + x * s, p.y + y * s); };
   const ImU32 fill = IM_COL32(6, 24, 12, 235), line = IM_COL32(150, 255, 175, 255), glow = IM_COL32(120, 255, 150, 60);
+  const ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+  if (cursor == ImGuiMouseCursor_ResizeNWSE || cursor == ImGuiMouseCursor_ResizeNESW ||
+      cursor == ImGuiMouseCursor_ResizeEW || cursor == ImGuiMouseCursor_ResizeNS) {
+    const float dx = cursor == ImGuiMouseCursor_ResizeNS ? 0.f : 6.f;
+    const float dy = cursor == ImGuiMouseCursor_ResizeEW ? 0.f : cursor == ImGuiMouseCursor_ResizeNESW ? -6.f : 6.f;
+    const float ox = dy * .45f, oy = -dx * .45f;
+    const ImU32 color = BUI::P().primary;
+    dl->AddLine(P(-dx, -dy), P(dx, dy), color, 2.f);
+    for (float sign : {-1.f, 1.f}) {
+      dl->AddLine(P(sign * dx, sign * dy), P(sign * dx * .42f + ox, sign * dy * .42f + oy), color, 2.f);
+      dl->AddLine(P(sign * dx, sign * dy), P(sign * dx * .42f - ox, sign * dy * .42f - oy), color, 2.f);
+    }
+    return;
+  }
   if (ImGui::GetMouseCursor() == ImGuiMouseCursor_TextInput) {  // в поле ввода — тонкая «I»
     dl->AddLine(P(0, -8), P(0, 8), line, 2.f);
     dl->AddLine(P(-3, -8), P(3, -8), line, 2.f);
@@ -905,7 +989,10 @@ static void DrawContextHints(const Snap& s) {
       Hint(KN(K_SWAP), TR("— управлять Чужим в вентиляции", "— control the Alien in the vents"));
       return;
     }
-    Hint("WASD", TR("— ползти по вентиляции (Shift быстрее, Пробел бегом)", "— crawl through the vents (Shift faster, Space run)"));
+    if (s.ventAmbushReady)
+      Hint(KN(K_AMBUSH), s.ventAmbush ? TR("— отменить засаду", "— cancel ambush") : TR("— устроить засаду", "— set an ambush"));
+    if (!s.ventAmbush)
+      Hint("WASD", TR("— ползти по вентиляции (Shift быстрее, Пробел бегом)", "— crawl through the vents (Shift faster, Space run)"));
     Hint(KN(K_VENT), TR("— вылезти здесь", "— come out here"));
     Hint(KN(K_VENT_AMANDA), TR("— вылезти рядом с Амандой", "— come out near Amanda"));
     Hint(KN(K_MAP), s_cfg.radar ? TR("— спрятать карту", "— hide the map") : TR("— показать карту", "— show the map"));
@@ -1110,6 +1197,15 @@ void DrawHud() {
   CamSaveTick(s);
   DrawPhotoFrame(s);  // каше / сетка / отметка фокуса — и при скрытом HUD мода
   if (GameStalled()) return;  // меню паузы / загрузка: ничего поверх (тестер: статус и карта закрывали меню паузы)
+  if (ReplayRecording() && !g_uiMenuShown) {
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    const char* label = TR("Запись повтора", "Recording replay");
+    const float width = ImGui::CalcTextSize(label).x;
+    const float x = ImGui::GetIO().DisplaySize.x - width - 48.f;
+    draw->AddRectFilled(ImVec2(x, 16.f), ImVec2(x + width + 31.f, 42.f), IM_COL32(12, 16, 19, 225), 4.f);
+    draw->AddCircleFilled(ImVec2(x + 12.f, 29.f), 4.f, IM_COL32(240, 108, 95, 255));
+    draw->AddText(ImVec2(x + 23.f, 21.f), IM_COL32(239, 241, 243, 255), label);
+  }
   if (s.photoOn && !s.photoToast.empty()) {  // фоторежим: короткая подпись после Tab / PgUp / PgDn / T (1.5 с)
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -1121,24 +1217,91 @@ void DrawHud() {
   if (s_cfg.hud) DrawTutorial(s);
   const HudCfg& c = s_cfg;
   if (s.photoOn) return;  // в кадре фоторежима — ничего лишнего
-  if (c.interactions && s.inspectionHint) {
-    const std::string text = s.inspectionHint == 4 ?
-        std::string(TR("Уже осмотрено. Повтор через ", "Already inspected. Retry in ")) +
-          std::to_string(s.inspectionCooldown) + TR(" с", " s") : s.inspectionHint == 3 ?
-        std::string(TR("Осмотр укрытия", "Inspecting hiding place")) :
-        s.inspectionActions ? std::string(KN(K_SEARCH)) + "  " + (s.inspectionHint == 1 ?
-          TR("Удерживать: осмотреть шкаф", "Hold: inspect locker") : TR("Удерживать: осмотреть укрытие", "Hold: inspect hiding place")) :
-        std::string(s.inspectionHint == 1 ? TR("Шкаф рядом", "Locker nearby") : TR("Укрытие рядом", "Hiding place nearby"));
-    const ImVec2 display = ImGui::GetIO().DisplaySize, size = ImGui::CalcTextSize(text.c_str());
-    const ImVec2 pos(display.x*.5f-size.x*.5f, display.y*.72f);
+  if (c.interactions && s.inspectionHint && !g_uiMenuShown) {
+    // Стиль нативного промпта (FFDec: PICKUPOVERLAY.GFX, SetIsActive/mcSpinnerProgressMeter):
+    // тёмная плашка #1f1f1f без скругления, текст 0xFFFFFF (неактивный — 0x888888), клавиша-глиф
+    // слева от текста, прогресс удержания — кольцо-спиннер вокруг клавиши.
+    const bool approaching = s.inspectionHint == kLockerApproachHint;
+    const bool active = s.inspectionHint == 3 || s.inspectionHint == 7, cooldown = s.inspectionHint == 4;
+    std::string text;
+    if (cooldown)
+      text = std::string(TR("Уже осмотрено. Повтор через ", "Already inspected. Retry in ")) +
+          std::to_string(s.inspectionCooldown) + TR(" с", " s");
+    else if (s.inspectionHint == 7) text = TR("Осмотр предмета", "Inspecting item");
+    else if (active) text = TR("Осмотр укрытия", "Inspecting hiding place");
+    else if (approaching) text = TR("Удерживать: подход к укрытию", "Hold: approaching hiding place");
+    else if (s.inspectionHint == 5) text = s.inspectionActions ?
+        TR("Удерживать: осмотреть фаер", "Hold: inspect flare") : TR("Фаер рядом", "Flare nearby");
+    else if (s.inspectionHint == 6) text = s.inspectionActions ?
+        TR("Удерживать: осмотреть шумелку", "Hold: inspect noisemaker") : TR("Шумелка рядом", "Noisemaker nearby");
+    else if (s.inspectionHint == kDeskInspectHint) text = s.inspectionActions ?
+        TR("Удерживать: заглянуть под стол", "Hold: look under the table") : TR("Стол рядом", "Table nearby");
+    else if (s.inspectionHint == kBedInspectHint) text = s.inspectionActions ?
+        TR("Удерживать: заглянуть под кушетку", "Hold: look under the bed") : TR("Кушетка рядом", "Bed nearby");
+    else text = s.inspectionActions ? (s.inspectionHint == 1 ?
+        TR("Удерживать: осмотреть шкаф", "Hold: inspect locker") : TR("Удерживать: осмотреть укрытие", "Hold: inspect hiding place")) :
+        (s.inspectionHint == 1 ? TR("Шкаф рядом", "Locker nearby") : TR("Укрытие рядом", "Hiding place nearby"));
+    const std::string key = KN(K_SEARCH);
+    const bool showKey = !cooldown && (active || s.inspectionActions);
+    const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str()), ks = ImGui::CalcTextSize(key.c_str());
+    const float ring = std::hypot(ks.x, ks.y) * .5f + 4.f;
+    const float keyW = showKey ? 2.f * ring + 4.f : 0.f;
+    const float gap = showKey ? 8.f : 0.f, pad = 12.f;
+    const float w = pad * 2.f + keyW + gap + ts.x;
+    const float h = std::max(ts.y, showKey ? keyW : 0.f) + 10.f;
+    const ImVec2 p0(display.x * .5f - w * .5f, display.y * .78f - h * .5f);
     ImDrawList* draw = ImGui::GetForegroundDrawList();
-    draw->AddRectFilled(ImVec2(pos.x-12,pos.y-7), ImVec2(pos.x+size.x+12,pos.y+size.y+7), IM_COL32(8,15,13,210), 3.f);
-    draw->AddText(pos, IM_COL32(190,235,210,255), text.c_str());
-    if (s.inspectionHint == 3) {  // удержание F: полоса прогресса под подсказкой
-      const float w = std::max(size.x + 24, 180.f), x0 = display.x*.5f - w*.5f, y0 = pos.y + size.y + 12;
-      draw->AddRectFilled(ImVec2(x0,y0), ImVec2(x0+w,y0+6), IM_COL32(8,15,13,210), 3.f);
-      draw->AddRectFilled(ImVec2(x0,y0), ImVec2(x0+w*s.inspectionProgress,y0+6), IM_COL32(140,220,170,235), 3.f);
+    draw->AddRectFilled(p0, ImVec2(p0.x + w, p0.y + h), IM_COL32(31, 31, 31, 200));
+    const ImU32 col = cooldown ? IM_COL32(136, 136, 136, 255) : IM_COL32(255, 255, 255, 255);
+    const ImU32 shadow = IM_COL32(0, 0, 0, 180);
+    float tx = p0.x + pad;
+    if (showKey) {
+      const ImVec2 kc(tx + keyW * .5f, p0.y + h * .5f);
+      const ImVec2 kp(kc.x - ks.x * .5f, kc.y - ks.y * .5f);
+      draw->AddText(ImVec2(kp.x + 1, kp.y + 1), shadow, key.c_str());
+      draw->AddText(kp, col, key.c_str());
+      draw->AddCircle(kc, ring, IM_COL32(255, 255, 255, 40), 40, 1.5f);
+      if (active && s.inspectionProgress > 0.f) {
+        const float a0 = -3.14159265f * .5f;
+        draw->PathArcTo(kc, ring, a0, a0 + 6.2831853f * s.inspectionProgress, 40);
+        draw->PathStroke(IM_COL32(255, 255, 255, 235), false, 2.f);
+      }
+      tx += keyW + gap;
     }
+    const float ty = p0.y + (h - ts.y) * .5f;
+    draw->AddText(ImVec2(tx + 1, ty + 1), shadow, text.c_str());
+    draw->AddText(ImVec2(tx, ty), col, text.c_str());
+  }
+  if (c.interactions && s.itemResultKind && !g_uiMenuShown && NowMs() < s.itemResultUntil) {
+    // The distance band is fixed. The direction follows the rendered camera.
+    static const char* kSectorRu[] = { "впереди", "справа", "сзади", "слева" };
+    static const char* kSectorEn[] = { "ahead", "right", "behind", "left" };
+    const char* kindRu = s.itemResultKind == 1 ? "Фаер" : "Шумелка";
+    const char* kindEn = s.itemResultKind == 1 ? "Flare" : "Noisemaker";
+    std::string text;
+    if (s.itemResultBand < 0)
+      text = std::string(TR(kindRu, kindEn)) + TR(": откуда бросили — не знаю", ": throw origin unknown");
+    else {
+      V3 from{}, direction{};
+      const float yaw = ViewDir(from, direction) && std::hypot(direction.x, direction.z) > .001f
+          ? std::atan2(direction.x, direction.z) : ViewYaw();
+      const int sec = ItemDirectionSector(s.itemResultBearing, yaw);
+      constexpr int distanceStep = 10;
+      const int lower = s.itemResultBand / distanceStep * distanceStep;
+      char distance[48];
+      if (lower == 0)
+        std::snprintf(distance, sizeof distance, TR("в пределах %d м", "within %d m"), distanceStep);
+      else
+        std::snprintf(distance, sizeof distance, TR("примерно %d–%d м", "roughly %d–%d m"), lower, lower + distanceStep);
+      text = std::string(TR(kindRu, kindEn)) + TR(" · бросок ", " · thrown ") + distance + ", " + TR(kSectorRu[sec], kSectorEn[sec]);
+    }
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+    const ImVec2 p0(ds.x * .5f - ts.x * .5f - 12, ds.y * .70f), p1(ds.x * .5f + ts.x * .5f + 12, ds.y * .70f + ts.y + 10);
+    dl->AddRectFilled(p0, p1, IM_COL32(31, 31, 31, 210));
+    dl->AddText(ImVec2(p0.x + 12, p0.y + 5), IM_COL32(255, 214, 150, 235), text.c_str());
   }
   if (!c.hud) return;
   DrawAlienHud(s);        // за Чужого — свой HUD внизу по центру
@@ -1325,6 +1488,8 @@ static void DrawKeys() {
     { K_SWAP, TR("Играть за Чужого / вернуться к Аманде", "Play as the Alien / back to Amanda"), true },
     { K_VENT, TR("Вентиляция: спрятаться / вылезти здесь / отменить", "Vents: hide / come out here / cancel"), true },
     { K_VENT_AMANDA, TR("Вылезти из вентиляции рядом с Амандой", "Come out of the vents near Amanda"), true },
+    { K_PHOTO_LOCK, TR("Замок кадра в фоторежиме", "Photo mode camera lock"), false },
+    { K_AMBUSH, TR("Устроить или отменить засаду в вентиляции", "Set or cancel a vent ambush"), true },
     { K_VIEW, TR("Вид: из-за спины / из головы", "View: from behind / from the head"), true },
     { K_SEARCH, TR("Осмотреть шкаф или укрытие рядом", "Inspect a nearby locker or hiding place"), true },
     { K_UNSTUCK, TR("Застрял — встать рядом с Амандой", "Stuck — stand near Amanda"), true },
@@ -1383,9 +1548,13 @@ static void PageMain(const Snap& s) {
   const BUI::Palette& pal = BUI::P();
   const bool busy = s.ventGo || s.ventCome;
   (void)lvl, (void)alien, (void)pal, (void)busy;
-  if (g_wrongGame)
-    BUI::TextWrappedCol(pal.warning, "%s", TR("Не Steam-версия игры: мод сделан под Steam-сборку от 17.02.2015 — часть функций или весь мод может не работать.",
-                                              "Not the Steam build: the mod is made for the Steam build of 17 Feb 2015 — some features or the whole mod may not work."));
+  {
+    const ResolveStats& rs = ResolveReport();
+    if (rs.failed || g_wrongGame)
+      BUI::TextWrappedCol(pal.warning, TR("Сборка игры отличается от Steam: резолв адресов %d/%d (T1:%d T2:%d T3:%d), отключено: %s",
+                                          "Game build differs from Steam: address resolution %d/%d (T1:%d T2:%d T3:%d), skipped: %s"),
+                          rs.total - rs.failed, rs.total, rs.t1, rs.t2, rs.t3, rs.skipped[0] ? rs.skipped : "-");
+  }
   DrawLanguage();
   BUI::SameLine(14.f);
   ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.f);  // по центру таблетки языка
@@ -1785,9 +1954,9 @@ static void PageHuggers(const Snap& s) {
   BUI::Separator(TR("ИИ остальных лицехватов", "AI of the other facehuggers"));
   int ha = s.hugAi;
   if (AiSegmented("##hai", &ha, "Не на Аманду", "Not Amanda")) Push(C_HUG_AI, ha);
-  Tip(TR("Как у Чужого. «Не на Аманду» — кто нацелился на неё, замирает и ищет другую цель. Лицехват, которого ты отпустил, "
+  Tip(TR("«Не на Аманду» — кто нацелился на неё, замирает и ищет другую цель. Лицехват, которого ты отпустил, "
          "тоже переходит в этот режим. На того, за кого играешь, не влияет",
-         "Like the Alien's. «Not Amanda» — whoever targets her freezes and looks for another target. The facehugger you "
+         "«Not Amanda» — whoever targets her freezes and looks for another target. The facehugger you "
          "let go switches to this mode too. Does not affect the one you play"));
   if (s.hugCtl && s.hugAi == 2) BUI::Hint("%s", TR("пока играешь за лицехвата, остальные к Рипли не лезут (полный = не на Аманду)",
                                                      "while you play a facehugger the others leave Ripley alone (full = not Amanda)"));
@@ -1896,7 +2065,8 @@ static void PageAi(const Snap& s) {
   {
     int ai = s.ai;
     if (AiSegmented("##ai", &ai, "Не на Аманду", "Not Amanda") && alien) Push(C_AI, ai);
-    Tip(TR("«Не на Аманду» — охотится сам, но на Аманду не нападает", "«Not Amanda» — hunts by himself but never attacks Amanda"));
+    Tip(TR("«Не на Аманду» — Чужой слышит её шум и ищет её, но не нападает на неё.",
+           "«Not Amanda» — the Alien hears Amanda's noise and searches for her without attacking her."));
   }
   BUI::Space(4.f);
   if (BUI::Button(Lbl(TR("Аварийный сброс", "Panic reset"), K_PANIC, "pn"), BUI::BtnDanger, lvl)) Push(C_PANIC);
@@ -1937,11 +2107,39 @@ static void PageSpawn(const Snap& s) {
     BUI::Hint("%s %d%%", TR("сканирую память...", "scanning memory..."), sp.pct);
   } else if (sp.done) {
     BUI::Row(TR("найдено", "found"), std::to_string(sp.found.size()).c_str());
+    char pool[24];
+    std::snprintf(pool, sizeof pool, "%u/16", act);
+    BUI::Row(TR("пул персонажей", "character pool"), pool);
   }
-  BUI::Hint("%s", TR("Имя становится известно после первого спавна объекта.", "A name becomes known after the object's first spawn."));
-  for (size_t i = 0; i < sp.found.size(); i++) {
-    std::string line = SpawnName(sp, i) + "###sp" + std::to_string(i);
-    if (BUI::ToggleButton(line.c_str(), int(i) == sp.sel, true, ImGui::GetContentRegionAvail().x)) Push(C_SEL, int(i));
+  BUI::Hint("%s", TR("Имя появляется после первого спавна объекта или любого персонажа того же класса — уровень спавнит сам.",
+                     "A name appears after the first spawn of this object or any character of the same class — the level spawns them itself."));
+  {
+    // один авторский спавн на неизвестную группу: мод сам поднимает по одному объекту каждого класса
+    // в точку, заданную уровнем, и именует весь класс — угадывать не нужно
+    static bool previewAsked = false;
+    if (!previewAsked && sp.done) { previewAsked = true; Push(C_SPAWN_PREVIEW); }
+  }
+  {
+    static char filter[64] = {};
+    static int sortMode = 0;
+    auto lower = [](std::string s) { for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32; return s; };
+    const std::string fl = lower(filter);
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);
+    ImGui::InputTextWithHint("##spawnfilter", TR("фильтр по имени", "filter by name"), filter, sizeof filter);
+    ImGui::SameLine();
+    static const char* kSortRu[] = { "по адресу", "по имени" };
+    static const char* kSortEn[] = { "by address", "by name" };
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+    ImGui::Combo("##spawnsort", &sortMode, g_lang ? kSortEn : kSortRu, 2);
+    std::vector<size_t> order;
+    for (size_t i = 0; i < sp.found.size(); i++)
+      if (fl.empty() || lower(SpawnName(sp, i)).find(fl) != std::string::npos) order.push_back(i);
+    if (sortMode == 1)
+      std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return SpawnName(sp, a) < SpawnName(sp, b); });
+    for (size_t i : order) {
+      std::string line = SpawnName(sp, i) + "###sp" + std::to_string(i);
+      if (BUI::ToggleButton(line.c_str(), int(i) == sp.sel, true, ImGui::GetContentRegionAvail().x)) Push(C_SEL, int(i));
+    }
   }
   {
     static const char* kSwRu[] = { "как задумано уровнем", "куда смотрит камера", "перед персонажем" };
@@ -1955,10 +2153,15 @@ static void PageSpawn(const Snap& s) {
   }
   const bool selOk = lvl && sp.sel >= 0 && size_t(sp.sel) < sp.found.size() && act < 16 && !sp.gone[size_t(sp.sel)];
   const bool again = selOk && sp.spawned[size_t(sp.sel)] > 0;
+  const bool liveCopy = selOk && size_t(sp.sel) < sp.alive.size() && sp.alive[size_t(sp.sel)];
+  const bool againOk = again && (!liveCopy || sp.hugger[size_t(sp.sel)]);
   const float w2 = RowW(2);
   if (BUI::Button(Lbl(TR("Заспавнить", "Spawn"), K_SPAWN, "sp1"), BUI::BtnSuccess, selOk && !again, w2)) Push(C_SPAWN, 0);
   BUI::SameLine();
-  if (BUI::Button(Lbl(TR("Ещё раз", "Again"), K_SPAWN, "sp2", "Shift+"), BUI::BtnDanger, again, w2)) Push(C_SPAWN, 1);
+  if (BUI::Button(Lbl(TR("Ещё раз", "Again"), K_SPAWN, "sp2", "Shift+"), BUI::BtnDanger, againOk, w2)) Push(C_SPAWN, 1);
+  if (again && !againOk)
+    Tip(TR("Копия ещё жива — повтор заблокирован, пока она не погибнет. Лицехватов можно плодить.",
+           "A copy is still alive — repeat is blocked until it dies. Facehuggers can be multiplied."));
   Tip(TR("Тот же объект — та же сущность. Повторный спавн может дать копию (два Чужих) и уронить игру",
          "Same object — same entity. Spawning it again may create a copy (two Aliens) and crash the game"));
   if (BUI::Button(TR("Лицехвата сюда  [Ctrl+H]###sphug", "A facehugger here  [Ctrl+H]###sphug"), BUI::BtnTinted, s.hasPlayer)) Push(C_SPAWN_HUG);
@@ -2408,12 +2611,51 @@ void DrawPanelBody() {
 
 // ---------------- фоторежим ----------------
 // ползунок постобработки: пока его тянут — своё значение, иначе — то, что стоит в моде
-static void PostSlider(const char* label, int field, float cur, float lo, float hi, const char* fmt, const char* tip) {
+static void PushPhotoDisabled(bool disabled) {
+  ImGui::PushItemFlag(ImGuiItemFlags_Disabled, disabled);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (disabled ? .5f : 1.f));
+  BUI::PushDisabled(disabled);
+}
+
+static void PopPhotoDisabled() {
+  BUI::PopDisabled();
+  ImGui::PopStyleVar();
+  ImGui::PopItemFlag();
+}
+
+static bool PhotoSliderF(const char* label, float* value, float lo, float hi,
+                         const char* format, float reset, bool* active = nullptr, const char* tip = nullptr) {
+  const auto& style = ImGui::GetStyle();
+  const char* resetText = TR("Сбросить", "Reset");
+  const float available = ImGui::GetContentRegionAvail().x;
+  const float resetWidth = ImGui::CalcTextSize(resetText).x + 2.f * style.FramePadding.x;
+  const float labelWidth = ImGui::CalcTextSize(label, nullptr, true).x;
+  const float controlsWidth = available - labelWidth - resetWidth - 2.f * style.ItemInnerSpacing.x;
+  const bool compact = controlsWidth < 100.f;
+  ImGui::PushID(label);
+  if (compact) ImGui::TextUnformatted(label, label + std::strcspn(label, "#"));
+  ImGui::SetNextItemWidth(std::max(52.f, compact ? available - resetWidth - style.ItemInnerSpacing.x : controlsWidth));
+  bool changed = ImGui::SliderFloat(compact ? "##value" : label, value, lo, hi, format,
+      ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat);
+  if (active) *active = ImGui::IsItemActive();
+  if (tip) Tip(tip);
+  ImGui::SameLine(0.f, style.ItemInnerSpacing.x);
+  if (ImGui::Button(resetText, ImVec2(resetWidth, 0))) {
+    *value = reset;
+    changed = true;
+  }
+  ImGui::PopID();
+  return changed;
+}
+
+static void PostSlider(const char* label, int field, float cur, float lo, float hi,
+                       const char* fmt, const char* tip, float reset = 0.f) {
   static std::unordered_map<int, float> editing;
   auto it = editing.find(field);
-  float v = it != editing.end() ? it->second : cur;
-  if (BUI::SliderF(label, &v, lo, hi, fmt, tip)) Push(C_PHOTO_POST, field, 0, &v, 1);
-  if (ImGui::IsItemActive()) editing[field] = v;
+  float value = it != editing.end() ? it->second : cur;
+  bool active = false;
+  if (PhotoSliderF(label, &value, lo, hi, fmt, reset, &active, tip)) Push(C_PHOTO_POST, field, 0, &value, 1);
+  if (active) editing[field] = value;
   else editing.erase(field);
 }
 static bool PostCheck(const char* label, int field, bool cur, const char* tip) {
@@ -2679,19 +2921,18 @@ static void DrawPhotoPost(const Snap& s) {
   }
   if (Section(TR("Цвет и свет###pph1", "Colour and light###pph1"), true, TR("экспозиция, контраст, bloom", "exposure, contrast, bloom"),
               BUI::ICO_APERTURE)) {
+    ImGui::TextDisabled("%s", TR("Ctrl + клик по ползунку: ввести число", "Ctrl + click a slider to type a value"));
     PostSlider(TR("Экспозиция, EV###ppev", "Exposure, EV###ppev"), PF_EXPOSURE, p.exposure, -4.f, 4.f, "%+.2f",
                TR("+1 — вдвое светлее, −1 — вдвое темнее", "+1 — twice as bright, −1 — half as bright"));
-    PostSlider(TR("Яркость###ppbr", "Brightness###ppbr"), PF_BRIGHTNESS, p.brightness, -1.f, 1.f, "%+.2f", nullptr);
-    PostSlider(TR("Контраст###ppco", "Contrast###ppco"), PF_CONTRAST, p.contrast, 0.f, 3.f, "x%.2f", nullptr);
+    PostSlider(TR("Яркость###ppbr", "Brightness###ppbr"), PF_BRIGHTNESS, p.brightness, -1.f, 1.f, "%+.3f", nullptr);
+    PostSlider(TR("Контраст###ppco", "Contrast###ppco"), PF_CONTRAST, p.contrast, 0.f, 3.f, "x%.3f", nullptr, 1.f);
     PostSlider(TR("Насыщенность###ppsa", "Saturation###ppsa"), PF_SATURATION, p.saturation, 0.f, 3.f, "x%.2f",
-               TR("0 — чёрно-белое", "0 — black and white"));
+               TR("0 — чёрно-белое", "0 — black and white"), 1.f);
     PostSlider(TR("Температура###ppte", "Temperature###ppte"), PF_TEMPERATURE, p.temperature, -1.f, 1.f, "%+.2f",
                TR("− холоднее (синее), + теплее (желтее)", "− colder (bluer), + warmer (yellower)"));
     PostSlider(TR("Оттенок###ppti", "Tint###ppti"), PF_TINT, p.tint, -1.f, 1.f, "%+.2f", TR("− зеленее, + пурпурнее", "− greener, + more magenta"));
     PostSlider(TR("Свечение (bloom)###ppbl", "Bloom###ppbl"), PF_BLOOM, p.bloom, 0.f, 20.f, "x%.2f",
-               TR("Сила ореола вокруг ярких мест", "Strength of the glow around bright spots"));
-    PostSlider(TR("Порог свечения###ppbt", "Bloom threshold###ppbt"), PF_BLOOM_THRESHOLD, p.bloomThreshold, 0.1f, 3.f, "x%.2f",
-               TR("Меньше — светится больше всего кадра", "Lower — more of the frame glows"));
+               TR("Сила ореола вокруг ярких мест", "Strength of the glow around bright spots"), 1.f);
     SectionEnd();
   }
   if (Section(TR("Объектив###pph2", "Lens###pph2"), true, TR("глубина резкости, искажения", "depth of field, distortion"), BUI::ICO_CAMERA)) {
@@ -2707,12 +2948,12 @@ static void DrawPhotoPost(const Snap& s) {
     if (s_clickFocus) BUI::TextCol(pal.warning, "%s", TR("кликни в кадре...", "click in the frame..."));
     else if (photoFocusHit.load() == 0.f) BUI::TextCol(pal.warning, "%s", TR("луч никуда не попал", "the ray hit nothing"));
     PostSlider(TR("Фокус, м###ppfo", "Focus, m###ppfo"), PF_FOCUS, p.focus, 0.1f, 200.f, "%.2f",
-               TR("Дистанция, на которой всё резко", "Distance that stays sharp"));
+               TR("Дистанция, на которой всё резко", "Distance that stays sharp"), 3.f);
     PostSlider(TR("Фокусное, мм###ppfl", "Focal length, mm###ppfl"), PF_FOCAL, p.focal, 10.f, 400.f, "%.0f",
-               TR("Длиннее объектив — сильнее размытие фона", "Longer lens — more background blur"));
+               TR("Длиннее объектив — сильнее размытие фона", "Longer lens — more background blur"), 50.f);
     PostSlider(TR("Диафрагма f/###ppfs", "Aperture f/###ppfs"), PF_FSTOP, p.fstop, 0.7f, 32.f, "%.1f",
                TR("Меньше число — сильнее размытие (f/1.4 — очень мягко, f/16 — почти всё резко)",
-                  "Smaller number — more blur (f/1.4 very soft, f/16 nearly all sharp)"));
+                  "Smaller number — more blur (f/1.4 very soft, f/16 nearly all sharp)"), 2.8f);
     PostSlider(TR("Искажение линзы###ppdi", "Lens distortion###ppdi"), PF_DISTORTION, p.distortion, -0.5f, 0.5f, "%+.2f",
                TR("+ бочка / «рыбий глаз», − подушка", "+ barrel / fisheye, − pincushion"));
     PostSlider(TR("Хроматическая аберрация###ppab", "Chromatic aberration###ppab"), PF_ABERRATION, p.aberration, 0.f, 5.f, "+%.2f",
@@ -2751,6 +2992,787 @@ static void DrawPhotoPost(const Snap& s) {
   }
 }
 
+static const char* ReplayActionText(uint8_t action) {
+  switch (action) {
+    case 1: return TR("стоит", "idle");
+    case 55: return TR("начинает идти", "starts moving");
+    case 56: return TR("движется", "moving");
+    case 57: return TR("разворачивается", "turning");
+    case 58: return TR("ползёт в шахте", "crawling in a duct");
+    case 59: return TR("останавливается", "stopping");
+    case 74: return TR("осматривает предмет", "inspecting an item");
+    case 75: case 76: case 77: return TR("в потолочной вентиляции", "in the overhead vents");
+    default: return nullptr;
+  }
+}
+
+static void DrawCameraSmoothing(const Snap& snap, int replay) {
+  if (!Section(TR("Плавность камеры###csm", "Camera smoothing###csm"), true, nullptr, BUI::ICO_CAMERA)) return;
+  static CameraSmoothing edit[2];
+  static bool editing[2]{};
+  auto& value = edit[replay];
+  if (!editing[replay]) value = snap.cameraSmoothing[replay];
+  const CameraSmoothing defaults;
+  bool a = false, b = false, c = false;
+  const char* tip = TR("Больше — плавнее. 0 — мгновенная реакция.", "Higher is smoother. 0 is immediate.");
+  bool changed = PhotoSliderF(TR("Поворот###smturn", "Rotation###smturn"), &value.turn, 0.f, 1.f, "%.2f s", defaults.turn, &a, tip);
+  changed |= PhotoSliderF(TR("Движение###smmove", "Movement###smmove"), &value.movement, 0.f, 1.f, "%.2f s", defaults.movement, &b, tip);
+  changed |= PhotoSliderF(TR("FOV###smfov", "FOV###smfov"), &value.fov, 0.f, 1.f, "%.2f s", defaults.fov, &c, tip);
+  editing[replay] = a || b || c;
+  if (changed) {
+    const float values[]{value.turn, value.movement, value.fov};
+    Push(C_CAMERA_SMOOTHING, replay, 0, values, 3);
+  }
+  SectionEnd();
+}
+
+void DrawReplayBody() {
+  const ReplayStatus clip = ReplaySnapshot();
+  static int fileIndex = 0;
+  static bool scanned = false;
+  if (!scanned) { ReplayRefreshFiles(); scanned = true; }
+  const bool recording = clip.mode == ReplayMode::Recording;
+  const bool viewing = clip.mode == ReplayMode::Playing || clip.mode == ReplayMode::Paused;
+  const bool paused = clip.mode == ReplayMode::Paused;
+  const bool hasClip = clip.duration > 0;
+  const bool canPlay = clip.mode == ReplayMode::Ready && clip.hasAmandaPose && clip.hasAlienPose;
+  if (ImGui::CollapsingHeader(TR("Настройки записи###replay_record_settings", "Recording settings###replay_record_settings"))) {
+    static const int initialLimit = ReplayLimitSeconds();
+    static int minutes = initialLimit / 60, seconds = initialLimit % 60;
+    static std::array<char, 4096> folder = [] {
+      std::array<char, 4096> value{};
+      const auto current = ReplayFolderText();
+      std::snprintf(value.data(), value.size(), "%s", current.c_str());
+      return value;
+    }();
+    static bool invalidFolder = false;
+    PushPhotoDisabled(recording || viewing);
+    ImGui::TextUnformatted(TR("Лимит записи", "Recording limit"));
+    const float width = ImGui::CalcTextSize("0000").x + 2.f * ImGui::GetStyle().FramePadding.x;
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputInt(TR("Минуты###replay_limit_minutes", "Minutes###replay_limit_minutes"), &minutes, 0, 0);
+    const bool minutesDone = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputInt(TR("Секунды###replay_limit_seconds", "Seconds###replay_limit_seconds"), &seconds, 0, 0);
+    if (minutesDone || ImGui::IsItemDeactivatedAfterEdit()) {
+      ReplaySetLimitSeconds(std::clamp(minutes, 0, 30) * 60 + std::clamp(seconds, 0, 59));
+      const int limit = ReplayLimitSeconds();
+      minutes = limit / 60;
+      seconds = limit % 60;
+    }
+    ImGui::InputText(TR("Папка повторов###replay_folder", "Replay folder###replay_folder"), folder.data(), folder.size());
+    if (BUI::Button(TR("Применить путь###replay_set_folder", "Apply path###replay_set_folder"), BUI::BtnGhost)) {
+      invalidFolder = !ReplaySetFolder(folder.data());
+      if (!invalidFolder) fileIndex = 0;
+    }
+    PopPhotoDisabled();
+    if (invalidFolder)
+      BUI::TextWrappedCol(BUI::P().warning, "%s",
+          TR("Укажи полный путь, например D:\\Replays.", "Enter a full path, for example D:\\Replays."));
+  }
+  BUI::TextWrappedCol(BUI::P().text, "%s", TR(
+      "Расставь Аманду и Чужого, начни запись и переключайся между ними как обычно. Повтор доступен в этой загруженной миссии.",
+      "Position Amanda and the Alien, start recording, and switch between them as usual. The take is available in this loaded mission."));
+  ImGui::Spacing();
+  if (recording) {
+    if (BUI::Button(TR("Остановить запись###rpstoprec", "Stop recording###rpstoprec"), BUI::BtnTinted))
+      ReplayRequest(ReplayCommand::Stop);
+  } else if (viewing) {
+    if (BUI::Button(TR("Вернуться в игру###rpstop", "Return to the game###rpstop"), BUI::BtnTinted))
+      ReplayRequest(ReplayCommand::Stop);
+    ImGui::SameLine();
+    if (BUI::Button(paused ? TR("Продолжить###rppause", "Resume###rppause") : TR("Пауза###rppause", "Pause###rppause"),
+                    BUI::BtnGhost)) ReplayRequest(ReplayCommand::Pause);
+  } else {
+    if (BUI::Button(hasClip ? TR("Новая запись###rprec", "New recording###rprec") :
+                    TR("Начать запись###rprec", "Start recording###rprec"), BUI::BtnTinted))
+      ReplayRequest(ReplayCommand::Record);
+    ImGui::SameLine();
+    if (BUI::Button(TR("Смотреть повтор###rpplay", "Watch replay###rpplay"), BUI::BtnGhost, canPlay))
+      ReplayRequest(ReplayCommand::Play);
+  }
+  const char* notice = nullptr;
+  switch (clip.notice) {
+    case ReplayNotice::NeedActors:
+      notice = TR("Для записи в миссии должны быть Аманда и Чужой.", "Recording requires Amanda and the Alien in the mission."); break;
+    case ReplayNotice::Multiplayer:
+      notice = TR("Повтор доступен в одиночной игре.", "Replay is available in single player."); break;
+    case ReplayNotice::CameraUnavailable:
+      notice = TR("Не удалось включить камеру повтора.", "Could not activate the replay camera."); break;
+    case ReplayNotice::Limit:
+      notice = TR("Достигнут лимит записи. Повтор готов.", "Recording limit reached. The take is ready."); break;
+    case ReplayNotice::SceneChanged:
+      notice = TR("Сцена изменилась. Начни новую запись.", "The scene changed. Start a new recording."); break;
+    case ReplayNotice::NeedPoses:
+      notice = TR("В записи нет поз обоих персонажей. Попробуй записать их в одной комнате.",
+                  "The take is missing an actor's pose. Try recording both actors in the same room."); break;
+    case ReplayNotice::Saved: notice = TR("Дубль сохранён в выбранной папке.", "Take saved to the selected folder."); break;
+    case ReplayNotice::Loaded: notice = TR("Дубль загружен.", "Take loaded."); break;
+    case ReplayNotice::FileError: notice = TR("Не удалось прочитать или записать файл повтора.", "Could not read or write the replay file."); break;
+    case ReplayNotice::RigMismatch: notice = TR("Модели в этой миссии отличаются от моделей в записи.", "The actors in this mission differ from those in the take."); break;
+    default: break;
+  }
+  if (!notice && clip.mode == ReplayMode::Ready && !canPlay)
+    notice = TR("В записи нет поз обоих персонажей. Попробуй записать их в одной комнате.",
+                "The take is missing an actor's pose. Try recording both actors in the same room.");
+  if (notice) BUI::TextWrappedCol(BUI::P().text, "%s", notice);
+  if (clip.notice == ReplayNotice::WrongLevel)
+    BUI::TextWrappedCol(BUI::P().warning,
+        TR("Локация не совпадает. В записи: %s. Сейчас: %s.", "Location mismatch. Recorded: %s. Current: %s."),
+        clip.expectedLevel.c_str(), clip.currentLevel.empty() ? TR("нет загруженной миссии", "no loaded mission") : clip.currentLevel.c_str());
+  if (!recording && !viewing) {
+    ImGui::Spacing();
+    if (BUI::Button(TR("Сохранить дубль###rpsave", "Save take###rpsave"), BUI::BtnTinted, canPlay)) ReplaySave();
+    ImGui::SameLine();
+    if (BUI::Button(TR("Обновить список###rplist", "Refresh list###rplist"), BUI::BtnGhost)) ReplayRefreshFiles();
+    if (!clip.files.empty()) {
+      fileIndex = std::clamp(fileIndex, 0, int(clip.files.size()) - 1);
+      std::vector<const char*> names;
+      for (const auto& name : clip.files) names.push_back(name.c_str());
+      BUI::Combo(TR("Сохранённый дубль###rpfile", "Saved take###rpfile"), &fileIndex, names.data(), int(names.size()));
+      if (BUI::Button(TR("Загрузить дубль###rpload", "Load take###rpload"), BUI::BtnGhost)) ReplayLoad(fileIndex);
+    }
+  }
+  if (recording) ImGui::Text(TR("Идёт запись · %.1f с", "Recording · %.1f s"), clip.duration / 1000.f);
+  DrawCameraSmoothing(GetSnap(), 1);
+  if (!hasClip || recording) return;
+
+  ImGui::Spacing();
+  static const char* const viewsRu[]{ "Свободная", "Аманда", "Чужой · глаза", "За спиной" };
+  static const char* const viewsEn[]{ "Free camera", "Amanda", "Alien POV", "Alien chase" };
+  int view = static_cast<int>(clip.view);
+  const float width = ImGui::GetContentRegionAvail().x;
+  if (BUI::Segmented("##replayview", g_lang ? viewsEn : viewsRu, 4, &view, width))
+    ReplaySetView(static_cast<ReplayView>(view));
+  if (clip.view == ReplayView::AlienFollow && !clip.hasFollow)
+    BUI::TextWrappedCol(BUI::P().textDim, "%s",
+        TR("Чтобы сохранить точный ракурс, включи вид за спиной Чужого во время записи.",
+           "Use the Alien's third-person camera while recording to capture the exact view."));
+  static const char* const rates[]{"0.25x", "0.5x", "1x", "2x"};
+  static constexpr float speeds[]{.25f, .5f, 1.f, 2.f};
+  int rate = clip.speed == .25f ? 0 : clip.speed == .5f ? 1 : clip.speed == 2.f ? 3 : 2;
+  if (BUI::Segmented("##replayrate", rates, 4, &rate, width)) ReplaySetSpeed(speeds[rate]);
+
+  float seconds = clip.time / 1000.f;
+  const float end = clip.duration / 1000.f;
+  ImGui::Text(TR("%.2f / %.2f с", "%.2f / %.2f s"), seconds, end);
+  if (viewing) {
+    ImGui::SetNextItemWidth(width);
+    if (ImGui::SliderFloat("##replayseek", &seconds, 0.f, end, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+      ReplaySeek(static_cast<int>(seconds * 1000.f));
+  } else {
+    ImGui::ProgressBar(0.f, ImVec2(width, 0.f), " ");
+  }
+  const ImVec2 min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  for (const auto& marker : clip.markers) {
+    const float x = min.x + 5.f + float(marker.time) / clip.duration * (max.x - min.x - 10.f);
+    const auto color = marker.actor == ReplayControl::Amanda ? IM_COL32(125, 207, 238, 255) :
+        marker.actor == ReplayControl::Alien ? IM_COL32(255, 183, 125, 255) : IM_COL32(150, 154, 161, 255);
+    draw->AddLine(ImVec2(x, max.y - 6.f), ImVec2(x, max.y - 2.f), color, 2.f);
+  }
+  if (viewing) {
+    if (const char* action = ReplayActionText(clip.amandaAction))
+      ImGui::Text(TR("Аманда: %s", "Amanda: %s"), action);
+    if (const char* action = ReplayActionText(clip.alienAction))
+      ImGui::Text(TR("Чужой: %s", "Alien: %s"), action);
+  }
+  BUI::TextWrappedCol(BUI::P().text, TR(
+      "Отметки — смена управления. %s — сменить персонажа, %s — свободная камера, %s — выйти из повтора. Свободная камера: WASD, Q/E и мышь.",
+      "Ticks mark control switches. %s switches characters, %s toggles the free camera, %s ends playback. Free camera: WASD, Q/E and mouse."),
+      KN(K_SWAP), KN(K_VIEW), KN(K_PHOTO));
+}
+
+static void DrawNativePhotoAnimations(bool available) {
+  static bool requested = false;
+  if (!requested) {
+    PhotoRequestCatalog();
+    requested = true;
+  }
+  const PhotoAssetStatus asset = PhotoAssetSnapshot();
+  if (!asset.ready) {
+    ImGui::TextWrapped("%s", asset.failed ?
+        TR("Каталог анимаций игры недоступен.", "The game animation catalogue is unavailable.") :
+        TR("Читается каталог анимаций игры…", "Reading the game animation catalogue…"));
+    return;
+  }
+  using namespace PhotoAnimationLibrary;
+  const auto& catalog = Catalog();
+  static int category = 0;
+  static char filter[96]{};
+  const char* const categories[]{
+    TR("Все категории", "All categories"), TR("Движение", "Movement"), TR("Вентиляция", "Vents"),
+    TR("Атаки", "Attacks"), TR("Осмотр", "Search"), TR("Реакции", "Reactions"), TR("Прыжки и препятствия", "Traversal"),
+    TR("Кат-сцены", "Cinematics"), TR("Голова и кисти", "Face and hands"), TR("На месте", "Idle"), TR("Прочее", "Other")
+  };
+  BUI::Title(TR("Анимации из игры", "Game animations"));
+  PushPhotoDisabled(!available);
+  ImGui::Combo(TR("Категория###pacl", "Category###pacl"), &category, categories, IM_ARRAYSIZE(categories));
+  ImGui::InputTextWithHint("##pafilter", TR("Поиск по имени анимации", "Search by animation name"), filter, sizeof(filter));
+  std::vector<int> shown;
+  for (int i = 0; i < int(catalog.size()); ++i) {
+    const auto& entry = catalog[i];
+    if (category && category - 1 != int(entry.category)) continue;
+    if (filter[0] && !ImStristr(entry.name.c_str(), nullptr, filter, nullptr)) continue;
+    shown.push_back(i);
+  }
+  if (ImGui::BeginCombo(TR("Анимация###paasset", "Animation###paasset"),
+                        asset.index >= 0 ? catalog[asset.index].name.c_str() : TR("Живая анимация", "Live animation"))) {
+    if (ImGui::Selectable(TR("Живая анимация###palive", "Live animation###palive"), asset.index < 0)) PhotoSelectAsset(-1);
+    if (shown.empty()) ImGui::TextDisabled("%s", TR("Ничего не найдено", "No results"));
+    ImGuiListClipper rows;
+    rows.Begin(int(shown.size()));
+    while (rows.Step()) {
+      for (int row = rows.DisplayStart; row < rows.DisplayEnd; ++row) {
+        const int index = shown[row];
+        ImGui::PushID(index);
+        if (ImGui::Selectable(catalog[index].name.c_str(), asset.index == index)) PhotoSelectAsset(index);
+        ImGui::PopID();
+      }
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::TextDisabled(TR("В категории и поиске %d из %d", "Showing %d of %d"), int(shown.size()), int(catalog.size()));
+  if (asset.frames == 1) ImGui::TextUnformatted(TR("Кадр 1 / 1", "Frame 1 / 1"));
+  if (asset.frames > 1) {
+    float frame = float(asset.frame + 1);
+    if (PhotoSliderF(TR("Кадр###paafr", "Frame###paafr"), &frame, 1.f, float(asset.frames), "%.0f", 1.f))
+      PhotoSetAssetFrame(int(std::lround(frame)) - 1);
+  }
+  if (asset.failed)
+    ImGui::TextWrapped("%s", TR("Игра не смогла прочитать выбранный кадр или позу.",
+                                 "The game could not read the selected frame or pose."));
+  const char* const hands[]{
+    TR("Как в анимации", "From animation"), TR("Нейтральная", "Neutral"), TR("Раскрытая", "Open"), TR("Сжатая", "Closed"),
+    TR("Расслабленная", "Loose"), TR("Перед захватом", "Anticipate"), TR("Указательный жест", "Point")
+  };
+  int left = asset.left, right = asset.right;
+  if (ImGui::Combo(TR("Левая кисть###pahl", "Left hand###pahl"), &left, hands, IM_ARRAYSIZE(hands))) PhotoSetHand(0, left);
+  if (ImGui::Combo(TR("Правая кисть###pahr", "Right hand###pahr"), &right, hands, IM_ARRAYSIZE(hands))) PhotoSetHand(1, right);
+  const char* const mouth[]{TR("Как в анимации", "From animation"), TR("Закрыта", "Closed"),
+                            TR("Приоткрыта", "Partly open"), TR("Открыта", "Open")};
+  int mouthPose = asset.mouth;
+  if (ImGui::Combo(TR("Пасть###pamouth", "Mouth###pamouth"), &mouthPose, mouth, IM_ARRAYSIZE(mouth)))
+    PhotoSetMouth(mouthPose);
+  const char* const pipes[]{TR("Как в анимации", "From animation"), TR("Нейтральные", "Neutral"),
+                            TR("Расправлены", "Extended"), TR("Прижаты", "Tucked")};
+  int pipesPose = asset.pipes;
+  if (ImGui::Combo(TR("Трубки на спине###papipes", "Dorsal tubes###papipes"), &pipesPose, pipes, IM_ARRAYSIZE(pipes)))
+    PhotoSetPipes(pipesPose);
+  const char* const tail[]{TR("Как в анимации", "From animation"), TR("Физика игры", "Game physics")};
+  int tailMode = asset.physicalTail ? 1 : 0;
+  if (ImGui::Combo(TR("Хвост###patail", "Tail###patail"), &tailMode, tail, IM_ARRAYSIZE(tail)))
+    PhotoSetTailPhysics(tailMode == 1);
+  Tip(TR("При заморозке времени физический хвост сохраняет последнюю позу. X возобновляет физику.",
+         "With time frozen, the physical tail holds its last pose. Press X to resume physics."));
+  PopPhotoDisabled();
+}
+
+static void DrawPhotoPose(const Snap& snap) {
+  if (!Section(TR("Поза Чужого###ppose", "Alien pose###ppose"), false, nullptr, BUI::ICO_CAMERA)) return;
+  const PhotoPoseStatus pose = PhotoPoseSnapshot();
+  const bool available = snap.photoOn && !ReplayPlaying();
+  DrawNativePhotoAnimations(available);
+  BUI::Separator(TR("Записанные позы", "Recorded poses"));
+  if (BUI::Button(pose.recording ? TR("Остановить запись###pprecord", "Stop recording###pprecord") :
+                  TR("Записать анимацию###pprecord", "Record animation###pprecord"), BUI::BtnTinted,
+                  available && !ReplayRecording())) Push(C_PHOTO_RECORD, pose.recording ? 0 : 1);
+  if (pose.recording) {
+    ImGui::TextWrapped("%s", TR("Запись до 10 секунд. Если время заморожено, включи его клавишей X.",
+                                 "Recording up to 10 seconds. Press X to resume time if it is frozen."));
+    SectionEnd();
+    return;
+  }
+  if (BUI::Button(pose.localTake ? TR("Кадры из повтора###ppsource", "Frames from replay###ppsource") :
+                  TR("Кадры из фоторежима###ppsource", "Frames from photo mode###ppsource"), BUI::BtnGhost, available))
+    Push(C_PHOTO_SOURCE);
+  if (BUI::Button(TR("Зафиксировать текущую позу###ppcapture", "Hold current pose###ppcapture"), BUI::BtnTinted, available))
+    Push(C_PHOTO_CAPTURE);
+  ImGui::SameLine();
+  if (BUI::Button(TR("Вернуть живую позу###pplive", "Return to live pose###pplive"), BUI::BtnGhost,
+                  available && (pose.frame >= 0 || pose.captured))) Push(C_PHOTO_FRAME, -1);
+  if (pose.captureFailed)
+    ImGui::TextWrapped("%s", TR("Поза Чужого сейчас недоступна.", "The Alien pose is unavailable right now."));
+  const PhotoAnimation* selected = nullptr;
+  for (const auto& animation : pose.animations)
+    if (pose.frame >= animation.first && pose.frame < animation.first + animation.count) selected = &animation;
+  PushPhotoDisabled(!available);
+  if (pose.animations.empty()) {
+    ImGui::TextWrapped("%s", TR("Запиши анимацию здесь или загрузи повтор с Чужим.",
+                                 "Record an animation here or load a replay with the Alien."));
+  } else {
+    auto label = [](char* text, size_t size, const PhotoAnimation& animation, int idx) {
+      if (const char* action = ReplayActionText(animation.action)) {
+        snprintf(text, size, "%s · %d", action, idx + 1);
+      } else {
+        snprintf(text, size, TR("Действие %d · фрагмент %d", "Action %d · segment %d"), int(animation.action), idx + 1);
+      }
+    };
+    char current[128];
+    if (selected) label(current, sizeof current, *selected, int(selected - pose.animations.data()));
+    else snprintf(current, sizeof current, "%s", pose.captured ? TR("Текущая поза", "Captured pose") : TR("Живая анимация", "Live animation"));
+    if (ImGui::BeginCombo(TR("Анимация###ppanim", "Animation###ppanim"), current)) {
+      ImGuiListClipper rows;
+      rows.Begin(int(pose.animations.size()));
+      while (rows.Step()) {
+        for (int i = rows.DisplayStart; i < rows.DisplayEnd; ++i) {
+          const auto& animation = pose.animations[i];
+          char entry[128];
+          label(entry, sizeof entry, animation, i);
+          if (ImGui::Selectable(entry, selected == &animation)) Push(C_PHOTO_FRAME, animation.first);
+        }
+      }
+      ImGui::EndCombo();
+    }
+    if (selected && selected->count == 1) ImGui::TextUnformatted(TR("Кадр 1 / 1", "Frame 1 / 1"));
+    if (selected && selected->count > 1) {
+      float frame = float(pose.frame - selected->first + 1);
+      if (PhotoSliderF(TR("Кадр###ppframe", "Frame###ppframe"), &frame, 1.f, float(selected->count), "%.0f", 1.f))
+        Push(C_PHOTO_FRAME, selected->first + int(std::lround(frame)) - 1);
+    }
+  }
+  static float yaw, pitch;
+  static bool editing = false;
+  if (!editing) yaw = pose.yaw, pitch = pose.pitch;
+  bool a = false, b = false;
+  bool changed = PhotoSliderF(TR("Взгляд влево / вправо###ppheady", "Look left / right###ppheady"), &yaw, -70.f, 70.f, "%+.0f°", 0.f, &a);
+  changed |= PhotoSliderF(TR("Взгляд вниз / вверх###ppheadp", "Look down / up###ppheadp"), &pitch, -40.f, 40.f, "%+.0f°", 0.f, &b);
+  editing = a || b;
+  if (changed) {
+    const float gaze[]{yaw, pitch};
+    Push(C_PHOTO_GAZE, 0, 0, gaze, 2);
+  }
+  PopPhotoDisabled();
+  SectionEnd();
+}
+
+static int s_selectedLight = 0, s_selectedFog = 0;
+static bool s_lightGizmo = false, s_fogGizmo = false;
+
+bool DrawPhotoGizmoBar() {
+  if (!g_photoPlacement || !GetSnap().photoOn || (g_photoPlacementInput.load() & PlacementReturn)) {
+    g_photoPlacementInput = 0;
+    s_lightGizmo = s_fogGizmo = false;
+    g_photoPlacement = g_photoPlacementLook = g_photoTransforming = false;
+    return false;
+  }
+  ImGui::SetNextWindowPos({16.f, 16.f}, ImGuiCond_Always);
+  ImGui::SetNextWindowBgAlpha(.90f);
+  if (ImGui::Begin("##photo-gizmo-bar", nullptr, ImGuiWindowFlags_NoDecoration |
+                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+    const char* name = s_fogGizmo ? TR("Дымка", "Haze") : TR("Прожектор", "Spotlight");
+    ImGui::TextUnformatted(name);
+    ImGui::SameLine();
+    if (ImGui::Button(TR("Вернуться в меню", "Return to menu"))) g_photoPlacement = false;
+    ImGui::TextUnformatted(TR("Удерживай ПКМ: мышь — обзор, WASD/QE — полёт, колесо — FOV",
+                              "Hold RMB: mouse — look, WASD/QE — fly, wheel — FOV"));
+    ImGui::TextUnformatted(TR("G — двигать   R — вращать   S — размер   X/Y/Z — ось G и R",
+                              "G — move   R — rotate   S — size   X/Y/Z — axis for G and R"));
+    if (g_photoTransforming)
+      ImGui::TextUnformatted(TR("ЛКМ / Enter — принять изменение   Esc / ПКМ — отменить изменение",
+                                "LMB / Enter — apply change   Esc / RMB — undo change"));
+    else
+      ImGui::TextDisabled("%s", TR("Enter / Esc / Del — вернуться в меню", "Enter / Esc / Del — return to menu"));
+    if (GetSnap().photoLock) ImGui::TextDisabled("%s", TR("Камера зафиксирована. L — снять замок.",
+                                                          "Camera locked. Press L to unlock."));
+  }
+  ImGui::End();
+  if (!g_photoPlacement) {
+    s_lightGizmo = s_fogGizmo = false;
+    g_photoPlacement = g_photoPlacementLook = g_photoTransforming = false;
+  }
+  return g_photoPlacement;
+}
+
+static V3 RotatePlacement(V3 angles, V3 axis, float delta) {
+  using namespace PoseMath;
+  const Q yaw{0,std::sin(angles.y*.5f),0,std::cos(angles.y*.5f)};
+  const Q pitch{-std::sin(angles.x*.5f),0,0,std::cos(angles.x*.5f)};
+  const Q roll{0,0,std::sin(angles.z*.5f),std::cos(angles.z*.5f)};
+  const float wave = std::sin(delta*.5f);
+  const Q turn{wave*axis.x,wave*axis.y,wave*axis.z,std::cos(delta*.5f)};
+  const Q result = QNorm(QMul(turn,QMul(QMul(yaw,pitch),roll)));
+  const float ahead[]{0,0,1}, lateral[]{1,0,0};
+  float forward[3], right[3];
+  QRot(result,ahead,forward);
+  QRot(result,lateral,right);
+  const float h = std::atan2(forward[0],forward[2]);
+  const float e = std::asin(std::clamp(forward[1],-1.f,1.f));
+  const V3 up = PhotoLighting::ObjectUp({e,h,0.f});
+  const float r = std::atan2(right[0]*up.x+right[1]*up.y+right[2]*up.z,
+                            right[0]*std::cos(h)-right[2]*std::sin(h));
+  return {e,h,r};
+}
+
+void DrawPhotoLightGizmo() {
+  struct Drag {
+    int id{}, axis{};
+    V3 start{}, position{};
+    ImVec2 mouse, direction;
+    float scale{};
+  };
+  static Drag drag;
+  enum class Operation { None, Move, Rotate, Scale };
+  struct Modal {
+    Operation op{};
+    int id{}, axis = -1;
+    V3 position{}, rotation{};
+    float radius{};
+    ImVec2 mouse;
+  };
+  static Modal modal;
+  const Snap snap = GetSnap();
+  const bool fog = s_fogGizmo;
+  const int selected = fog ? s_selectedFog : s_selectedLight;
+  const bool active = g_photoPlacement && snap.photoOn && (s_lightGizmo || s_fogGizmo) && selected;
+  if (!active || drag.id != selected) drag.id = 0;
+  if (!active) {
+    modal = {};
+    g_photoPlacementLook = g_photoTransforming = false;
+    return;
+  }
+  if (modal.id != selected) modal = {};
+  const auto lights = PhotoLighting::Snapshot();
+  V3 selectedPosition, selectedRotation;
+  float selectedRadius = 1.f;
+  if (fog) {
+    const auto picked = std::find_if(lights.fog.begin(), lights.fog.end(), [&](const auto& item) { return item.id == selected; });
+    if (picked == lights.fog.end()) {
+      g_photoPlacementLook = g_photoTransforming = false;
+      return;
+    }
+    selectedPosition = picked->position;
+    selectedRotation = picked->rotation;
+    selectedRadius = picked->radius;
+  } else {
+    const auto picked = std::find_if(lights.placed.begin(), lights.placed.end(), [&](const auto& item) { return item.id == selected; });
+    if (picked == lights.placed.end()) {
+      g_photoPlacementLook = g_photoTransforming = false;
+      return;
+    }
+    selectedPosition = picked->position;
+    selectedRotation = {picked->pitch, picked->yaw, picked->roll};
+    selectedRadius = picked->radius;
+  }
+
+  const auto& io = ImGui::GetIO();
+  const float cy = std::cos(snap.photoYawLive), sy = std::sin(snap.photoYawLive);
+  const float cp = std::cos(snap.photoPitchLive), sp = std::sin(snap.photoPitchLive);
+  const V3 forward{sy*cp, sp, cy*cp}, right{cy, 0.f, -sy}, up{-sy*sp, cp, -cy*sp};
+  const float cr = std::cos(snap.photoRollLive), sr = std::sin(snap.photoRollLive);
+  const float fov = snap.photoFovLive > 0 ? snap.photoFovLive : snap.gameFov;
+  const float focal = io.DisplaySize.y * .5f / std::tan(fov * kPi / 360.f);
+  const auto dot = [](V3 a, V3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; };
+  const auto project = [&](V3 point, ImVec2& screen, float& depth) {
+    const V3 d{point.x-snap.photoPos.x, point.y-snap.photoPos.y, point.z-snap.photoPos.z};
+    depth = dot(d, forward);
+    if (depth < .08f) return false;
+    const float x = dot(d, right), y = dot(d, up), k = focal / depth;
+    screen = {io.DisplaySize.x*.5f + (cr*x + sr*y)*k, io.DisplaySize.y*.5f - (cr*y - sr*x)*k};
+    return std::isfinite(screen.x) && std::isfinite(screen.y);
+  };
+  const auto displaced = [](V3 p, int axis, float amount) {
+    if (axis == 0) p.x += amount;
+    if (axis == 1) p.y += amount;
+    if (axis == 2) p.z += amount;
+    return p;
+  };
+  const bool inScene = !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow);
+  const bool commandInput = GameFocused() && !io.WantTextInput;
+  g_photoPlacementLook = commandInput && inScene && !snap.photoLock && !drag.id &&
+      modal.op == Operation::None && ImGui::IsMouseDown(1);
+  if (g_photoPlacementLook && io.MouseWheel) photoWheel += int(std::lround(io.MouseWheel*120.f));
+  const auto positionCommand = [&](V3 pos) {
+    const float values[]{pos.x,pos.y,pos.z};
+    Push(fog ? C_FOG_MOVE : C_LIGHT_DRAG, selected, 0, values, 3);
+  };
+  const auto rotationCommand = [&](V3 rot) {
+    const float values[]{rot.x,rot.y,rot.z};
+    Push(C_OBJECT_ROTATE, selected, fog, values, 3);
+  };
+  const auto scaleCommand = [&](float radius) { Push(C_OBJECT_SCALE, selected, fog, &radius, 1); };
+  if (commandInput && !g_photoPlacementLook && !drag.id && modal.op == Operation::None) {
+    const auto operation = ImGui::IsKeyPressed('G',false) ? Operation::Move :
+        ImGui::IsKeyPressed('R',false) ? Operation::Rotate : ImGui::IsKeyPressed('S',false) ? Operation::Scale : Operation::None;
+    if (operation != Operation::None) {
+      modal = {operation, selected, -1, selectedPosition, selectedRotation, selectedRadius, io.MousePos};
+      Log("photo placement: transform started (object %d, fog %d, tool %d)",
+          selected, int(fog), int(operation));
+    }
+  }
+  ImVec2 centerHint;
+  float originDepth = 0;
+  const unsigned input = g_photoPlacementInput.fetch_and(~unsigned(PlacementConfirm | PlacementCancel));
+  const bool cancelled = (input & PlacementCancel) || ImGui::IsMouseClicked(1) || !commandInput;
+  const bool confirmed = (input & PlacementConfirm) || ImGui::IsMouseClicked(0);
+  const bool hasModal = modal.op != Operation::None;
+  if (hasModal) {
+    if (cancelled) {
+      if (modal.op == Operation::Move) positionCommand(modal.position);
+      if (modal.op == Operation::Rotate) rotationCommand(modal.rotation);
+      if (modal.op == Operation::Scale) scaleCommand(modal.radius);
+    } else if (!confirmed) {
+      const int keys[]{'X','Y','Z'};
+      const V3 axes[]{{1,0,0},{0,1,0},{0,0,1}};
+      for (int axis=0; axis<3; ++axis)
+        if (modal.op != Operation::Scale && ImGui::IsKeyPressed(keys[axis],false)) modal.axis = modal.axis == axis ? -1 : axis;
+      const float precision = io.KeyShift ? .25f : 1.f;
+      const float mx = (io.MousePos.x-modal.mouse.x)*precision, my = (io.MousePos.y-modal.mouse.y)*precision;
+      if (modal.op == Operation::Move) {
+        project(modal.position, centerHint, originDepth);
+        const float units = std::max(.15f,originDepth)/std::max(1.f,focal);
+        if (modal.axis < 0) {
+          const float dx = cr*mx+sr*my, dy = sr*mx-cr*my;
+          positionCommand({modal.position.x+units*(right.x*dx+up.x*dy), modal.position.y+units*(right.y*dx+up.y*dy),
+                           modal.position.z+units*(right.z*dx+up.z*dy)});
+        } else {
+          ImVec2 end;
+          float endDepth;
+          const float step = std::max(.02f, originDepth*.08f);
+          float amount = (mx-my)*units*.7f;
+          if (originDepth >= .08f && project(displaced(modal.position,modal.axis,step),end,endDepth)) {
+            const float x = end.x-centerHint.x, y = end.y-centerHint.y, q = x*x+y*y;
+            if (q >= 4.f) amount = (mx*x+my*y)*step/q;
+          }
+          positionCommand(displaced(modal.position,modal.axis,amount));
+        }
+      } else if (modal.op == Operation::Rotate) {
+        V3 rotation = modal.rotation;
+        if (modal.axis >= 0) rotation = RotatePlacement(rotation, axes[modal.axis], (mx-my)*.008f);
+        else rotation = RotatePlacement(RotatePlacement(rotation,{0,1,0},mx*.008f),right,my*.008f);
+        rotationCommand(rotation);
+      } else {
+        scaleCommand(modal.radius*std::exp(std::clamp((mx-my)*.009f,-6.f,6.f)));
+      }
+    }
+    if (cancelled || confirmed) {
+      Log("photo placement: transform %s (object %d, fog %d)", cancelled ? "cancelled" : "confirmed",
+          selected, int(fog));
+      modal = {};
+    }
+  }
+  const bool wasDragging = drag.id != 0;
+  if (drag.id && cancelled) {
+    positionCommand(drag.start);
+    drag.id = 0;
+  } else if (drag.id && (confirmed || !ImGui::IsMouseDown(0))) {
+    drag.id = 0;
+  }
+  if (drag.id) {
+    const float delta = (io.MousePos.x - drag.mouse.x)*drag.direction.x +
+                        (io.MousePos.y - drag.mouse.y)*drag.direction.y;
+    const V3 next = displaced(drag.start, drag.axis, delta * drag.scale);
+    if (std::hypot(next.x-drag.position.x, next.y-drag.position.y, next.z-drag.position.z) > .0005f) {
+      drag.position = next;
+      const float values[]{next.x, next.y, next.z};
+      Push(fog ? C_FOG_MOVE : C_LIGHT_DRAG, drag.id, 0, values, 3);
+    }
+  }
+  g_photoTransforming = modal.op != Operation::None || drag.id;
+  const V3 origin = drag.id ? drag.position : selectedPosition;
+  ImVec2 center;
+  float depth = 0;
+  if (!project(origin, center, depth)) return;
+  ImDrawList* draw = ImGui::GetBackgroundDrawList();
+  const ImU32 colors[]{IM_COL32(255,87,77,255), IM_COL32(98,228,108,255), IM_COL32(79,163,255,255)};
+  const ImVec2 fallback[]{{1,0},{0,-1},{.707f,.707f}};
+  const char* labels[]{"X","Y","Z"};
+  draw->AddCircleFilled(center, 4.f, IM_COL32(255,255,255,235));
+  const float length = 62.f;
+  int hovered = -1;
+  float nearest = 12.f;
+  ImVec2 dirs[3];
+  float meters[3];
+  for (int axis = 0; axis < 3; ++axis) {
+    const float step = std::clamp(depth * .10f, .025f, 1.f);
+    ImVec2 projected;
+    float endDepth = 0;
+    float pixels = 0.f;
+    if (project(displaced(origin, axis, step), projected, endDepth))
+      pixels = std::hypot(projected.x-center.x, projected.y-center.y);
+    dirs[axis] = pixels >= 2.f ? ImVec2((projected.x-center.x)/pixels, (projected.y-center.y)/pixels) : fallback[axis];
+    meters[axis] = pixels >= 2.f ? step / pixels : depth / std::max(1.f, focal);
+    const float dx = io.MousePos.x-center.x, dy = io.MousePos.y-center.y;
+    const float along = std::clamp(dx*dirs[axis].x + dy*dirs[axis].y, 10.f, length+8.f);
+    const float dist = std::hypot(dx-along*dirs[axis].x, dy-along*dirs[axis].y);
+    if (dist < nearest) { nearest = dist; hovered = axis; }
+  }
+  if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow) || ImGui::IsAnyItemActive()) hovered = -1;
+  for (int axis = 0; axis < 3; ++axis) {
+    const auto d = dirs[axis];
+    const ImVec2 end{center.x+d.x*length, center.y+d.y*length};
+    const ImVec2 base{end.x-d.x*10.f, end.y-d.y*10.f};
+    const bool active = drag.id ? drag.axis == axis : hovered == axis;
+    draw->AddLine(center, base, colors[axis], active ? 4.f : 2.5f);
+    draw->AddTriangleFilled(end, {base.x-d.y*5.f,base.y+d.x*5.f}, {base.x+d.y*5.f,base.y-d.x*5.f}, colors[axis]);
+    draw->AddText({end.x+d.x*7.f+2.f,end.y+d.y*7.f-5.f}, colors[axis], labels[axis]);
+  }
+  if (!wasDragging && !hasModal && !g_photoPlacementLook && hovered >= 0 && ImGui::IsMouseClicked(0)) {
+    drag = {selected, hovered, origin, origin, io.MousePos, dirs[hovered], meters[hovered]};
+    g_photoTransforming = true;
+  }
+}
+
+static void DrawPhotoLighting(const Snap& snap) {
+  if (!Section(TR("Источники света###plights", "Lights###plights"), false,
+               TR("прожекторы и свет сцены", "spotlights and scene lights"), BUI::ICO_CAMERA)) return;
+  const auto lights = PhotoLighting::Snapshot();
+  const bool available = snap.photoOn;
+  const char* place = TR("Поставить прожектор###lightadd", "Place spotlight###lightadd");
+  if (BUI::Button(place, BUI::BtnTinted, available && lights.placed.size() < PhotoLighting::MaxLights))
+    Push(C_LIGHT_ADD);
+  Tip(TR("Прожектор ставится перед камерой и направлен туда, куда она смотрит.",
+         "Places a spotlight in front of the camera, aimed where the camera looks."));
+  if (available && lights.rendererReady && !lights.templateReady && !lights.placed.empty())
+    ImGui::TextWrapped("%s", TR("В текущем кадре нет прожектора, который можно использовать для отрисовки.",
+                                "This frame has no scene spotlight to use as a rendering template."));
+
+  if (!lights.placed.empty()) {
+    int& selected = s_selectedLight;
+    const auto it = std::find_if(lights.placed.begin(), lights.placed.end(),
+                                 [&](const PhotoLighting::Light& light) { return light.id == selected; });
+    const auto& light = it == lights.placed.end() ? lights.placed.back() : *it;
+    if (it == lights.placed.end()) selected = light.id;
+    PushPhotoDisabled(!available);
+    char label[64];
+    snprintf(label, sizeof label, TR("Прожектор %d", "Spotlight %d"), light.id);
+    if (ImGui::BeginCombo(TR("Источник###lightselect", "Light###lightselect"), label)) {
+      for (const auto& other : lights.placed) {
+        snprintf(label, sizeof label, TR("Прожектор %d", "Spotlight %d"), other.id);
+        if (ImGui::Selectable(label, other.id == selected)) selected = other.id;
+      }
+      ImGui::EndCombo();
+    }
+    if (BUI::Button(TR("Расставить в 3D###lightgizmo", "Place in 3D###lightgizmo"), BUI::BtnTinted)) {
+      s_lightGizmo = true;
+      s_fogGizmo = false;
+      g_photoPlacement = true;
+    }
+    bool enabled = light.enabled;
+    if (BUI::Toggle(TR("Включён###lighton", "Enabled###lighton"), &enabled)) Push(C_LIGHT_ENABLE, light.id, enabled);
+    if (BUI::Button(TR("Переставить к камере###lightmove", "Move to camera###lightmove"), BUI::BtnGhost))
+      Push(C_LIGHT_MOVE, light.id);
+    ImGui::SameLine();
+    if (BUI::Button(TR("Удалить###lightremove", "Remove###lightremove"), BUI::BtnGhost)) Push(C_LIGHT_REMOVE, light.id);
+
+    static int editId = 0;
+    static float transform[5]{}, appearance[5]{};
+    static bool editingPose{}, editingStyle{};
+    if (!editingPose || editId != light.id) {
+      transform[0] = light.position.x; transform[1] = light.position.y; transform[2] = light.position.z;
+      transform[3] = light.yaw * 180.f / kPi; transform[4] = light.pitch * 180.f / kPi;
+    }
+    if (!editingStyle || editId != light.id) {
+      std::copy_n(light.color, 3, appearance);
+      appearance[3] = light.intensity; appearance[4] = light.radius;
+    }
+    editId = light.id;
+    bool moved = ImGui::InputFloat3(TR("Положение XYZ###lightpos", "Position XYZ###lightpos"), transform, "%.2f");
+    const bool positionActive = ImGui::IsItemActive();
+    bool yawActive = false, pitchActive = false;
+    moved |= PhotoSliderF(TR("Поворот###lightyaw", "Yaw###lightyaw"), &transform[3], -180.f, 180.f, "%.1f°", 0.f, &yawActive);
+    moved |= PhotoSliderF(TR("Наклон###lightpitch", "Pitch###lightpitch"), &transform[4], -90.f, 90.f, "%.1f°", 0.f, &pitchActive);
+    editingPose = positionActive || yawActive || pitchActive;
+    if (moved) Push(C_LIGHT_POSE, light.id, 0, transform, 5);
+    bool styled = ImGui::ColorEdit3(TR("Цвет###lightcolor", "Color###lightcolor"), appearance);
+    const bool colorActive = ImGui::IsItemActive();
+    bool intensityActive = false, radiusActive = false;
+    styled |= PhotoSliderF(TR("Яркость###lightintensity", "Intensity###lightintensity"), &appearance[3], 0.f, 12.f,
+                           "%.2f", PhotoLighting::DefaultIntensity, &intensityActive);
+    styled |= PhotoSliderF(TR("Радиус###lightradius", "Range###lightradius"), &appearance[4], .3f, 35.f,
+                           "%.1f m", PhotoLighting::DefaultRadius, &radiusActive);
+    editingStyle = colorActive || intensityActive || radiusActive;
+    if (styled) Push(C_LIGHT_STYLE, light.id, 0, appearance, 5);
+    PopPhotoDisabled();
+  }
+
+  BUI::Separator(TR("Свет сцены###scene-light-list", "Scene lights###scene-light-list"));
+  if (BUI::Button(TR("Вернуть весь свет сцены###lightrestore", "Restore all scene lights###lightrestore"),
+                  BUI::BtnGhost, available))
+    Push(C_LIGHT_RESTORE);
+  if (available) {
+    if (lights.scene.empty())
+      ImGui::TextDisabled("%s", TR("В текущем кадре нет источников.", "No scene lights in this frame."));
+    for (int i = 0; i < int(lights.scene.size()); ++i) {
+      const auto& light = lights.scene[i];
+      bool shown = !light.hidden;
+      char label[128];
+      snprintf(label, sizeof label, TR("Источник %d · %.1f, %.1f, %.1f###scene-light",
+                                      "Light %d · %.1f, %.1f, %.1f###scene-light"),
+               i + 1, light.position.x, light.position.y, light.position.z);
+      ImGui::PushID(int(light.id));
+      if (BUI::Toggle(label, &shown)) Push(C_LIGHT_HIDE, !shown, addr(light.id));
+      ImGui::PopID();
+    }
+  }
+  SectionEnd();
+}
+
+static void DrawPhotoFog(const Snap& snap) {
+  if (!Section(TR("Дымка###pfog", "Haze###pfog"), false, nullptr, BUI::ICO_WIND)) return;
+  const auto status = PhotoLighting::Snapshot();
+  const bool canAdd = snap.photoOn && status.fog.size() < PhotoLighting::MaxFog;
+  if (BUI::Button(TR("Поставить дымку###fogadd", "Place haze###fogadd"), BUI::BtnTinted, canAdd)) Push(C_FOG_ADD);
+  if (BUI::Button(TR("Поставить пар из вентиляции###steamadd", "Place vent steam###steamadd"),
+                  BUI::BtnTinted, canAdd)) Push(C_FOG_ADD, 1);
+  static int lastAdded{};
+  const int newest = status.fog.empty() ? 0 : status.fog.back().id;
+  if (newest > lastAdded) s_selectedFog = newest;
+  lastAdded = newest;
+  if (!status.fog.empty()) {
+    const auto it = std::find_if(status.fog.begin(), status.fog.end(), [](const auto& item) { return item.id == s_selectedFog; });
+    const auto& fog = it == status.fog.end() ? status.fog.back() : *it;
+    if (it == status.fog.end()) s_selectedFog = fog.id;
+    PushPhotoDisabled(!snap.photoOn);
+    char label[64];
+    snprintf(label, sizeof label, fog.steam ? TR("Пар %d", "Steam %d") : TR("Дымка %d", "Haze %d"), fog.id);
+    if (ImGui::BeginCombo(TR("Облако###fogselect", "Volume###fogselect"), label)) {
+      for (const auto& item : status.fog) {
+        snprintf(label, sizeof label, item.steam ? TR("Пар %d", "Steam %d") : TR("Дымка %d", "Haze %d"), item.id);
+        if (ImGui::Selectable(label, item.id == s_selectedFog)) s_selectedFog = item.id;
+      }
+      ImGui::EndCombo();
+    }
+    if (BUI::Button(TR("Расставить в 3D###foggizmo", "Place in 3D###foggizmo"), BUI::BtnTinted)) {
+      s_fogGizmo = true;
+      s_lightGizmo = false;
+      g_photoPlacement = true;
+    }
+    bool enabled = fog.enabled;
+    if (BUI::Toggle(TR("Включена###fogon", "Enabled###fogon"), &enabled)) Push(C_FOG_ENABLE, fog.id, enabled);
+    if (BUI::Button(TR("Удалить###fogremove", "Remove###fogremove"), BUI::BtnGhost)) Push(C_FOG_REMOVE, fog.id);
+    float xyz[]{fog.position.x, fog.position.y, fog.position.z};
+    if (ImGui::InputFloat3(TR("Положение XYZ###fogpos", "Position XYZ###fogpos"), xyz, "%.2f"))
+      Push(C_FOG_MOVE, fog.id, 0, xyz, 3);
+    static float values[6]{};
+    static int lastId{};
+    static bool editing{};
+    if (!editing || lastId != fog.id) {
+      std::copy_n(fog.color, 3, values);
+      values[3] = fog.density;
+      values[4] = fog.radius;
+      values[5] = fog.flow;
+    }
+    lastId = fog.id;
+    bool changed = ImGui::ColorEdit3(TR("Цвет###fogcolor", "Color###fogcolor"), values);
+    const bool colorActive = ImGui::IsItemActive();
+    bool densityActive = false, radiusActive = false;
+    const auto defaults = PhotoLighting::FogDefaults(fog.steam);
+    changed |= PhotoSliderF(TR("Плотность###fogdensity", "Density###fogdensity"), &values[3], 0.f, 2.f, "%.2f",
+                           defaults.density, &densityActive);
+    changed |= PhotoSliderF(fog.steam ? TR("Масштаб###fogradius", "Scale###fogradius") : TR("Радиус###fogradius", "Radius###fogradius"),
+                           &values[4], .15f, 25.f, fog.steam ? "%.2fx" : "%.1f m", defaults.radius, &radiusActive);
+    bool flowActive = false;
+    changed |= PhotoSliderF(fog.steam ? TR("Скорость пара###fogflow", "Steam speed###fogflow") : TR("Скорость стекания###fogflow", "Flow speed###fogflow"),
+                           &values[5], 0.f, 3.f, fog.steam ? "%.2fx" : "%.2f m/s", defaults.flow, &flowActive);
+    editing = colorActive || densityActive || radiusActive || flowActive;
+    if (changed) Push(C_FOG_STYLE, fog.id, 0, values, 6);
+    PopPhotoDisabled();
+  }
+  SectionEnd();
+}
+
 void DrawPhotoBody() {
   Snap s = GetSnap();
   const BUI::Palette& pal = BUI::P();
@@ -2766,11 +3788,11 @@ void DrawPhotoBody() {
     static float speed = 4.f, sens = 1.f;
     static bool editing = false;
     if (!editing) speed = s.photoSpeed, sens = s.photoSens;
-    bool ch = BUI::SliderF(TR("Скорость, м/с###pspd", "Speed, m/s###pspd"), &speed, 0.3f, 25.f, "%.1f",
+    bool a1 = false, a2 = false;
+    bool ch = PhotoSliderF(TR("Скорость, м/с###pspd", "Speed, m/s###pspd"), &speed, 0.3f, 25.f, "%.1f", 4.f, &a1,
                            TR("Shift при перетаскивании — точнее", "Hold Shift while dragging — finer"));
-    const bool a1 = ImGui::IsItemActive();
-    ch |= BUI::SliderF(TR("Чувствительность мыши###psens", "Mouse sensitivity###psens"), &sens, 0.1f, 4.f, "%.2f");
-    editing = a1 || ImGui::IsItemActive();
+    ch |= PhotoSliderF(TR("Чувствительность мыши###psens", "Mouse sensitivity###psens"), &sens, 0.1f, 4.f, "%.2f", 1.f, &a2);
+    editing = a1 || a2;
     if (ch) {
       const float v[2] = { speed, sens };
       Push(C_PHOTO_PARAM, 0, 0, v, 2);
@@ -2778,12 +3800,13 @@ void DrawPhotoBody() {
     static float fov = 47.f, roll = 0.f;
     static bool editView = false;
     if (!editView) fov = s.photoFov > 0 ? s.photoFov : s.gameFov, roll = s.photoRoll;
-    bool chv = BUI::SliderF(TR("FOV, °###pfov", "FOV, °###pfov"), &fov, 5.f, 140.f, "%.1f",
+    PushPhotoDisabled(s.photoLock && !ReplayPlaying());
+    bool av = false, ar = false;
+    bool chv = PhotoSliderF(TR("FOV, °###pfov", "FOV, °###pfov"), &fov, 5.f, 140.f, "%.1f", s.gameFov, &av,
                             TR("Колесо в фоторежиме — плавно, Ctrl+колесо — совсем точно, Shift+колесо — крупно",
                                "Wheel in photo mode — smooth, Ctrl+wheel — very fine, Shift+wheel — coarse"));
-    const bool av = ImGui::IsItemActive();
-    chv |= BUI::SliderF(TR("Наклон по Z, °  [Z / C]###proll", "Roll (Z), °  [Z / C]###proll"), &roll, -180.f, 180.f, "%.0f");
-    editView = av || ImGui::IsItemActive();
+    chv |= PhotoSliderF(TR("Наклон по Z, °  [Z / C]###proll", "Roll (Z), °  [Z / C]###proll"), &roll, -180.f, 180.f, "%.0f", 0.f, &ar);
+    editView = av || ar;
     if (chv) {
       const float v[2] = { fov, roll };
       Push(C_PHOTO_VIEW, 0, 0, v, 2);
@@ -2801,6 +3824,14 @@ void DrawPhotoBody() {
     BUI::SameLine();
     if (BUI::Button(TR("Камеру к Аманде###pto", "Camera to Amanda###pto"), BUI::BtnTinted, s.photoOn, w3)) Push(C_PHOTO_TO_PLAYER);
     if (s.photoOn) BUI::Hint("%.1f  %.1f  %.1f", s.photoPos.x, s.photoPos.y, s.photoPos.z);
+    PopPhotoDisabled();
+    bool locked = s.photoLock;
+    PushPhotoDisabled((!on && !locked) || ReplayPlaying());
+    if (BUI::Toggle(TR("Замок кадра###plock", "Camera lock###plock"), &locked, nullptr, KN(K_PHOTO_LOCK)))
+      Push(C_PHOTO_LOCK, locked ? 1 : 0);
+    PopPhotoDisabled();
+    Tip(TR("Сохраняет положение, поворот и FOV при выходе из фоторежима.",
+           "Keeps the position, rotation and FOV when you exit photo mode."));
     SectionEnd();
   }
 
@@ -2857,19 +3888,23 @@ void DrawPhotoBody() {
     static float ts = 1.f;
     static bool editTs = false;
     if (!editTs) ts = s.timeScale;
-    if (BUI::SliderF(TR("Скорость времени###pts", "Time speed###pts"), &ts, 0.f, 2.f, "%.2f",
+    if (PhotoSliderF(TR("Скорость времени###pts", "Time speed###pts"), &ts, 0.f, 2.f, "%.2f", 1.f, &editTs,
                      TR("Слоу-мо: 1 — нормально, 0.25 — в 4 раза медленнее", "Slow motion: 1 — normal, 0.25 — 4x slower")))
       Push(C_TIMESCALE, 0, 0, &ts, 1);
-    editTs = ImGui::IsItemActive();
     SectionEnd();
   }
 
+  DrawCameraSmoothing(s, 0);
+  DrawPhotoPose(s);
+  DrawPhotoLighting(s);
+  DrawPhotoFog(s);
   DrawPhotoPost(s);
 
   // ---- клавиши ----
   if (Section(TR("Клавиши фоторежима###pkeys", "Photo mode keys###pkeys"), false, nullptr, BUI::ICO_KEY)) {
     BUI::Title(TR("Камера", "Camera"));
     KeyHint("WASD", TR("лететь", "fly"));
+    KeyHint(KN(K_PHOTO_LOCK), TR("замок кадра", "camera lock"));
     KeyHint("Q / E", TR("вниз / вверх", "down / up"));
     KeyHint(TR("мышь", "mouse"), TR("смотреть (стрелки — тоже, если они у камеры)", "look (arrows too when they drive the camera)"));
     KeyHint(TR("колесо", "wheel"), TR("FOV (зум)", "FOV (zoom)"));

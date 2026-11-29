@@ -62,4 +62,7 @@ void Tick() {
   }
 }
 }
-void InstallRetreat() { Every(50, "network-fire-retreat", Tick); }
+void InstallRetreat() {
+  if (!ResolveNeed("Retreat", {{"ActiveChars", va::ActiveChars}})) return;
+  Every(50, "network-fire-retreat", Tick);
+}

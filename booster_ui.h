@@ -7,6 +7,7 @@
 // От ImGui берём только низкий уровень: раскладку курсора, стек ID и попадание мыши
 // (InvisibleButton). Ни один стандартный виджет ImGui в меню больше не используется.
 #pragma once
+#include <string>
 
 #include <cstddef>
 
@@ -36,6 +37,7 @@ struct Palette {
   ImU32 shadow;       // #000000
 };
 const Palette& P();
+void SetTheme(int theme);
 
 // ============================ анимация ============================
 // Экспоненциальное сглаживание, как AnimateWindow в booster: v += (target - v) * speed * dt.
@@ -107,7 +109,8 @@ struct NavItem {
 };
 // Вертикальный список категорий. Индикатор выбранного плавно переезжает.
 // Возвращает true, если категорию сменили.
-bool Sidebar(const char* id, const NavItem* items, int count, int* current, float width = 186.f);
+bool Sidebar(const char* id, const NavItem* items, int count, int* current, float width = 186.f,
+             int* moveFrom = nullptr, int* moveTo = nullptr);
 
 // Область контента справа от сайдбара: свой скролл, отступы, мягкая подложка.
 bool BeginContent(const char* id);
@@ -119,6 +122,7 @@ bool BeginSection(const char* id, const char* label, const char* hint = nullptr,
                   const char* badge = nullptr, Icon ico = ICO_NONE);
 void EndSection();
 
+void SetSectionConfig(const std::wstring& path);
 void SetSectionOpen(const char* id, bool open);
 bool IsSectionOpen(const char* id);
 // Развернуть/свернуть все секции: применится к каждой BeginSection в следующем кадре.

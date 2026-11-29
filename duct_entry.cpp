@@ -81,12 +81,18 @@ bool AutoDuctTarget(V3& target) {
   return true;
 }
 
+bool AutoDuctSettling() {
+  return npc && s_entry.actor == npc &&
+      (autoDuctPath || (s_entry.exiting && NowMs() < s_entry.cooldown));
+}
+
 bool AutoDuctCancelPath(addr node, addr character, addr state) {
   if (!autoDuctPath || !s_entry.closing || character != npc || s_entry.actor != npc) return false;
   // The record is live here: this is the node's own tick, before its body executes.
   Fn<PathCancelFn>(va::PathCancel)(node, character, state);
   autoDuctPath = false;
   s_entry.closing = false;
+  if (s_entry.exiting) s_entry.cooldown = NowMs() + 1200;
   SetGate(pathGate, false);
   Log("duct-entry: native path request released; direct control restored");
   return true;

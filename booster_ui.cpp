@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <windows.h>
 
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
@@ -42,9 +43,22 @@ static Palette MakePalette() {
   return p;
 }
 
-const Palette& P() {
-  static const Palette pal = MakePalette();
-  return pal;
+static Palette s_palette = MakePalette();
+const Palette& P() { return s_palette; }
+
+void SetTheme(int theme) {
+  s_palette = MakePalette();
+  if (theme < 1 || theme > 3) return;
+  const unsigned colors[][11]{
+    {0x0A111A,0x121D2A,0x1C2D40,0x2C415B,0x8DCEFF,0x527FAB,0xE6F3FF,0x9DB8D2,0x657E99,0x30475E,0x425B75},
+    {0x151007,0x221B0F,0x31261A,0x453522,0xFFC887,0xBD8247,0xFFF0DB,0xCCAF87,0x927650,0x493923,0x655235},
+    {0x160E14,0x241924,0x362636,0x4B354B,0xF5A9D3,0xA76590,0xFFE9F6,0xCFACC6,0x927187,0x483246,0x654960}};
+  const auto& c = colors[theme - 1];
+  auto& p = s_palette;
+  p.bg = Hex(c[0]); p.surface = Hex(c[1]); p.surfaceVar = Hex(c[2]); p.surfaceHi = Hex(c[3]);
+  p.primary = p.accent = Hex(c[4]); p.primaryDark = Hex(c[5]);
+  p.text = Hex(c[6]); p.textDim = Hex(c[7]); p.textFaint = Hex(c[8]);
+  p.border = Hex(c[9]); p.borderLight = Hex(c[10]); p.onPrimary = p.bg;
 }
 
 // ============================ размеры ============================
@@ -529,6 +543,11 @@ bool BeginWindow(const char* id, const char* title, const char* subtitle, ImVec2
 
 void EndWindow() {
   if (g_win[g_winTop].visible && g_win[g_winTop].pushedAlpha) {
+    const ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    const ImVec2 corner(pos.x + size.x - 4.f, pos.y + size.y - 4.f);
+    for (float i = 5.f; i <= 13.f; i += 4.f)
+      ImGui::GetForegroundDrawList()->AddLine(ImVec2(corner.x - i, corner.y), ImVec2(corner.x, corner.y - i),
+          A(Fade(P().primary, 0.6f)), 1.4f);
     ImGui::PopStyleVar();  // Alpha
     PopAlpha();
   }
@@ -555,7 +574,7 @@ void PageTitle(const char* title, const char* subtitle, Icon ico) {
 }
 
 // ============================ сайдбар ============================
-bool Sidebar(const char* id, const NavItem* items, int count, int* current, float width) {
+bool Sidebar(const char* id, const NavItem* items, int count, int* current, float width, int* moveFrom, int* moveTo) {
   ImGui::PushID(id);
   ImDrawList* dl = ImGui::GetWindowDrawList();
   const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -565,8 +584,8 @@ bool Sidebar(const char* id, const NavItem* items, int count, int* current, floa
   dl->AddRectFilled(p0, p1, A(Fade(P().surface, 0.55f)), 0.f);
   dl->AddLine(ImVec2(p1.x, p0.y), ImVec2(p1.x, p1.y), A(Fade(P().border, 0.8f)), 1.f);
 
-  ImGui::BeginChild("##nav", ImVec2(width, avail), false,
-                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+  ImGui::BeginChild("##nav", ImVec2(width, avail), false, ImGuiWindowFlags_NoBackground);
+  dl = ImGui::GetWindowDrawList();
   // без межстрочного отступа ImGui: шаг строк — ровно itemH + 4, как у скользящей подсветки (с отступом стиля подсветка
   // отставала на 12 px на каждую строку — нажал «Лог», а подсвечено выше)
   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.f, 0.f));
@@ -577,7 +596,7 @@ bool Sidebar(const char* id, const NavItem* items, int count, int* current, floa
   const float indY = Anim(ImGui::GetID("##ind"), float(*current), 16.f);
 
   bool changed = false;
-  const float rowW = width - pad * 2.f;
+  const float rowW = ImMax(1.f, ImGui::GetContentRegionAvail().x - pad * 2.f);
   const ImVec2 listTop = ImGui::GetCursorScreenPos();
 
   // подсветка выбранного — рисуем ДО строк, чтобы текст был сверху
@@ -593,6 +612,26 @@ bool Sidebar(const char* id, const NavItem* items, int count, int* current, floa
     char sid[32];
     snprintf(sid, sizeof sid, "##nav%d", i);
     const Hit h = Slot(sid, itemH, rowW);
+    if (moveFrom && moveTo) {
+      if (ImGui::BeginDragDropSource()) {
+        ImGui::SetDragDropPayload("BUI_SECTION", &i, sizeof i);
+        ImGui::TextUnformatted(items[i].label);
+        ImGui::EndDragDropSource();
+      }
+      if (ImGui::BeginDragDropTarget()) {
+        if (const auto* payload = ImGui::AcceptDragDropPayload("BUI_SECTION", ImGuiDragDropFlags_AcceptBeforeDelivery)) {
+          if (payload->DataSize == sizeof(int)) {
+            const int from = *static_cast<const int*>(payload->Data);
+            if (from >= 0 && from < count && from != i) {
+              const float y = from < i ? h.p1.y : h.p0.y;
+              dl->AddLine(ImVec2(h.p0.x, y), ImVec2(h.p1.x, y), A(P().primary), 2.f);
+              if (payload->IsDelivery()) *moveFrom = from, *moveTo = i;
+            }
+          }
+        }
+        ImGui::EndDragDropTarget();
+      }
+    }
     const bool sel = (i == *current);
     if (!sel) RowBg(dl, h);
 
@@ -679,6 +718,15 @@ static bool CiFind(const char* hay, const char* hayEnd, const char* needle) {
   return strstr(h, n) != nullptr;
 }
 
+static std::wstring g_sectionConfig;
+void SetSectionConfig(const std::wstring& path) { g_sectionConfig = path; }
+
+static std::wstring SectionConfigKey(ImGuiID key) {
+  wchar_t text[16]{};
+  swprintf(text, IM_ARRAYSIZE(text), L"%08X", unsigned(key));
+  return text;
+}
+
 static ImGuiID SecKey(const char* id) { return ImHashStr(id, 0, 0xB0057E12u); }
 
 void SetSectionOpen(const char* id, bool open) { g_store.SetBool(SecKey(id), open); }
@@ -686,6 +734,10 @@ bool IsSectionOpen(const char* id) { return g_store.GetBool(SecKey(id), false); 
 
 bool BeginSection(const char* id, const char* label, const char* hint, bool defaultOpen, const char* badge, Icon ico) {
   const ImGuiID key = SecKey(id);
+  if (!g_sectionConfig.empty() && g_store.GetInt(key, -1) == -1) {
+    const auto name = SectionConfigKey(key);
+    defaultOpen = GetPrivateProfileIntW(L"menu_expanded", name.c_str(), defaultOpen, g_sectionConfig.c_str()) != 0;
+  }
   bool* openRef = g_store.GetBoolRef(key, defaultOpen);
 
   const bool filtering = g_filter[0] != 0;
@@ -737,7 +789,13 @@ bool BeginSection(const char* id, const char* label, const char* hint, bool defa
             M::kTextXs);
   }
 
-  if (h.clicked) *openRef = !*openRef;
+  if (h.clicked) {
+    *openRef = !*openRef;
+    if (!g_sectionConfig.empty() && !filtering) {
+      const auto name = SectionConfigKey(key);
+      WritePrivateProfileStringW(L"menu_expanded", name.c_str(), *openRef ? L"1" : L"0", g_sectionConfig.c_str());
+    }
+  }
 
   if (openT < 0.004f) {
     ImGui::PopID();

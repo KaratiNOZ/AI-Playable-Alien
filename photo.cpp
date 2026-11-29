@@ -26,6 +26,10 @@
 #include "game.h"
 #include "interceptor.h"
 #include "state.h"
+const std::wstring& ModBase();  // runtime.cpp
+#include "photo_light.h"
+#include "camera_smoothing.h"
+#include "replay.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -33,10 +37,16 @@
 #include <cstring>
 #include <string>
 
+static constexpr float kBrightnessStrength = .08f;
+static constexpr float kContrastStrength = .30f;
 static int s_prevCam = 0;
 static ms_t s_last = 0, s_keyAt = 0, s_freezeKeyAt = 0;
 static float s_gameFov = 47.f;          // FOV игры в момент входа
 static float s_fovTarget = 0;           // куда плавно едет FOV после колеса (0 — не едет)
+static PhotoState s_lockedFrame;
+static bool s_motionReady = false;
+static float s_yawTarget, s_pitchTarget, s_rollTarget;
+static V3 s_velocity{};
 static bool s_timeSaved = false, s_timeOnWas = false, s_timeFixLogged = false;
 static double s_timeScaleWas = 1.0, s_timeWant = 1.0;
 static std::atomic<bool> s_timeOn{ false };  // наш масштаб времени сейчас в игре
@@ -97,6 +107,10 @@ static void OnCamVelocityEnter(Invocation& inv) {
 // (после тряски и прочих эффектов камеры, которые игра накладывает на блок 1)
 static void FocusPick();
 static void OnCamSubmitEnter(Invocation& inv) {
+  if ((ReplayRecording() || ReplayPlaying() || PhotoAnimationRecording() || PhotoAssetPending()) && inv.ecx == CamG()) {
+    ReplayGameFrame();
+    PhotoAssetTick();
+  }
   if (!photo.on) return;
   if (photoFocusPick.load()) Safe([] { FocusPick(); });  // клик / F — навести фокус (луч — только из потока игры)
   Safe([&] {
@@ -104,7 +118,10 @@ static void OnCamSubmitEnter(Invocation& inv) {
     if (G != CamG()) return;
     addr cam = rp(G + 0x1d8);
     if (rd<uint8_t>(G + 0x221) && rp(G + 0x1f0)) cam = rp(G + 0x1f0);  // так выбирает сама игра
-    if (cam) WriteBlocks(cam, 0, 2);
+    if (cam) {
+      WriteBlocks(cam, 0, 2);
+      PhotoLighting::UpdateFogView(photo.fov > 0 ? photo.fov : s_gameFov, rf(cam + 0x4c), rf(cam + 0x50));
+    }
   });
 }
 // комната для отрисовки: игра берёт её у персонажа, за которым следит камера (Аманда), — улетел фотокамерой в другую
@@ -163,7 +180,7 @@ static void OnPostBlendLeave(Invocation& inv) {
     // Lifting only the back buffer cannot recover detail already crushed there.
     // PostBlend rebuilds this packet each frame; no saved level settings to restore.
     const addr c = inv.ecx + 0x190c;
-    for (addr o : { 0x14, 0x18, 0x1c }) wf(c + o, rf(c + o) * 2.f);
+    for (addr o : { 0x14, 0x18, 0x1c }) wf(c + o, rf(c + o) * 3.f);
     wf(inv.ecx + 0x19e0 + 0x08, 0.f);
     for (addr o : { 0x08, 0x0c, 0x10, 0x28, 0x2c, 0x30 }) wf(inv.ecx + 0x19a8 + o, 0.f);
   }
@@ -173,17 +190,16 @@ static void OnPostBlendLeave(Invocation& inv) {
   auto add = [](addr a, float v) { wf(a, rf(a) + v); };
   auto mul = [](addr a, float v) { wf(a, rf(a) * v); };
   const addr c = m + 0x190c;
-  add(c + 0x08, p.brightness);
-  mul(c + 0x0c, p.contrast);
+  add(c + 0x08, p.brightness * kBrightnessStrength);
+  mul(c + 0x0c, 1.f + (p.contrast - 1.f) * kContrastStrength);
   mul(c + 0x10, p.saturation);
   const float ev = std::exp2(p.exposure);
   mul(c + 0x14, ev * (1.f + 0.3f * p.temperature) * (1.f + 0.15f * p.tint));
   mul(c + 0x18, ev * (1.f - 0.2f * p.tint));
   mul(c + 0x1c, ev * (1.f - 0.3f * p.temperature) * (1.f + 0.15f * p.tint));
-  // свечение: проверено по кадру — сила даёт bloom_gather_scale (+0x18), порог — bloom_gather_exponent (+0x14);
-  // bloom_scale (+0x10) на картинку почти не влияет (поэтому раньше «bloom не работал»)
+  // PC bloom merge reads bloom_gather_scale. The adjacent gather exponent
+  // does not expose a verified brightness cutoff in this renderer.
   mul(m + 0x192c + 0x18, p.bloom);
-  mul(m + 0x192c + 0x14, p.bloomThreshold);
   if (p.noMotionBlur) wf(m + 0x1980 + 0x08, 0.f);
   // зерно фоторежима — целиком своё: зерно уровня выключаем, ставим то, что на ползунке (0 — чистый кадр)
   for (addr o : { 0x08, 0x0c, 0x10, 0x28, 0x2c, 0x30 }) wf(m + 0x19a8 + o, p.grain);
@@ -210,15 +226,20 @@ static void ApplyPreset(int i) {
   const PhotoPost keep = p;
   p.exposure = 0, p.brightness = 0, p.contrast = 1, p.saturation = 1, p.temperature = 0, p.tint = 0;
   p.vignette = 0, p.grain = 0, p.aberration = 0, p.bloom = 1, p.bloomThreshold = 1, p.distortion = 0;
+  // Presets specify their effective corrections independently of slider sensitivity.
+  float brightness = 0.f, contrast = 1.f;
   switch (i) {
-    case 1: p.saturation = 0, p.contrast = 1.35f, p.grain = 0.35f, p.vignette = 1.2f; break;               // нуар
-    case 2: p.temperature = 0.6f, p.saturation = 0.75f, p.contrast = 1.1f, p.grain = 0.15f; break;         // тёплый
-    case 3: p.temperature = -0.6f, p.tint = -0.15f, p.saturation = 0.8f, p.contrast = 1.1f; break;         // холодный
-    case 4: p.grain = 0.5f, p.saturation = 0.85f, p.contrast = 1.15f, p.bloom = 2.f, p.vignette = 0.8f,    // плёнка 1979
-            p.aberration = 0.6f, p.temperature = 0.15f; break;
-    case 5: p.saturation = 1.4f, p.contrast = 1.2f, p.bloom = 1.3f; break;                                 // сочно
-    case 6: p.saturation = 0.15f, p.tint = -0.5f, p.contrast = 1.25f, p.grain = 0.3f, p.vignette = 1.f; break;  // терминал
+    case 1: p.saturation = 0.f; brightness = -.012f; contrast = 1.35f; p.grain = .35f; p.vignette = 1.2f; break;
+    case 2: p.temperature = .6f; p.saturation = .75f; brightness = .012f; contrast = 1.10f; p.grain = .15f; break;
+    case 3: p.temperature = -.6f; p.tint = -.15f; p.saturation = .8f; contrast = 1.10f; break;
+    case 4: p.grain = .5f; p.saturation = .85f; brightness = .018f; contrast = 1.15f; p.bloom = 2.f;
+            p.vignette = .8f; p.aberration = .6f; p.temperature = .15f; break;
+    case 5: p.saturation = 1.4f; contrast = 1.20f; p.bloom = 1.3f; break;
+    case 6: p.saturation = .15f; p.tint = -.5f; brightness = -.008f; contrast = 1.25f;
+            p.grain = .3f; p.vignette = 1.f; break;
   }
+  p.brightness = brightness / kBrightnessStrength;
+  p.contrast = 1.f + (contrast - 1.f) / kContrastStrength;
   p.on = keep.on, p.noMotionBlur = keep.noMotionBlur, p.sharpness = keep.sharpness, p.blur = keep.blur;
   p.dof = keep.dof, p.focus = keep.focus, p.focal = keep.focal, p.fstop = keep.fstop;
   p.letterbox = keep.letterbox, p.grid = keep.grid, p.hideGameHud = keep.hideGameHud, p.showAmanda = keep.showAmanda;
@@ -346,21 +367,55 @@ float PhotoTimeLive() {  // что сейчас в игре: множитель 
   return v;
 }
 void ActFreezeTime(bool on) {
+  if (!on && ReplayPlaying()) return;
   photo.freeze = on;
   ApplyTime();
   Log("photo: time %s", on ? "frozen" : "running");
 }
 void ActTimeScale(float s) {
+  if (ReplayPlaying()) return;
   photo.timeScale = std::max(0.f, std::min(2.f, s));
   ApplyTime();
 }
+void PhotoResetCameraMotion() {
+  s_motionReady = false;
+  s_velocity = {};
+  s_fovTarget = 0;
+  photoMouseDX = photoMouseDY = photoWheel = 0;
+}
+
+float PhotoTargetFov() { return s_fovTarget > 0 ? s_fovTarget : photo.fov; }
+float PhotoTargetRoll() { return s_motionReady ? s_rollTarget : photo.roll; }
+
+void ActPhotoLock(bool locked) {
+  if (ReplayPlaying() || locked == photoLocked || (locked && !photo.on)) return;
+  photoLocked = locked;
+  if (locked) {
+    s_lockedFrame = photo;
+    if (s_lockedFrame.fov <= 0.f) s_lockedFrame.fov = s_gameFov;
+    photo.fov = s_lockedFrame.fov;
+  }
+  PhotoResetCameraMotion();
+  Log("photo: camera lock %s", locked ? "on" : "off");
+}
+
 void ActPhotoParams(float fov, float rollDeg) {
-  photo.fov = fov <= 0 ? 0 : std::max(5.f, std::min(140.f, fov));
-  s_fovTarget = 0;  // из меню — сразу, без плавного хода
-  photo.roll = rollDeg * kPi / 180.f;
+  if (photoLocked && !ReplayPlaying()) return;
+  if (fov <= 0) {
+    photo.fov = s_fovTarget = 0;
+  } else if (fov != PhotoTargetFov()) {
+    s_fovTarget = std::clamp(fov, 5.f, 140.f);
+    if (photo.fov <= 0) photo.fov = s_gameFov;
+  }
+  s_rollTarget = std::clamp(rollDeg, -180.f, 180.f) * kPi / 180.f;
+  if (!s_motionReady) photo.roll = s_rollTarget;
 }
 
 void ActPhoto(bool on) {
+  if (!on && ReplayPlaying()) {
+    ReplayRequest(ReplayCommand::Stop);
+    return;
+  }
   if (on == photo.on) return;
   if (on) {
     if (!player) FindPlayer();  // уровень без Чужого: Аманду мог ещё не найти никто
@@ -393,14 +448,22 @@ void ActPhoto(bool on) {
     // follow-камера над Амандой (она в мире — движок камеру обновляет; над Чужим за кулисами кадр чернеет)
     Fn<CamSetEntityFn>(va::CamSetEntity)(follow, player);
     if (cur != follow) Fn<CamActivateFn>(va::CamActivate)(G, follow);
+    if (photoLocked && !ReplayPlaying()) {
+      photo.pos = s_lockedFrame.pos;
+      photo.yaw = s_lockedFrame.yaw;
+      photo.pitch = s_lockedFrame.pitch;
+      photo.roll = s_lockedFrame.roll;
+      photo.fov = s_lockedFrame.fov;
+    }
     photo.on = true;
     g_photoOn = true;
     if (photoActor.load() != PA_CAMERA) photoActor = hugger ? PA_NPC : PA_ALIEN;  // стрелки — тому, за кого играешь
     photoMouseDX = photoMouseDY = photoWheel = 0;
-    s_fovTarget = 0;
+    PhotoResetCameraMotion();
     ApplyTime();
     Log("photo on at %.1f %.1f %.1f yaw %.2f pitch %.2f fov %.0f", start.x, start.y, start.z, yaw, pitch, s_gameFov);
   } else {
+    PhotoRecordAnimation(false);
     photo.on = false;
     g_photoOn = false;
     ApplyTime();  // вернуть время игры
@@ -425,6 +488,7 @@ int PhotoActorNow() {
 }
 PhotoDrive PhotoDriveFor(int kind) {
   PhotoDrive d{};
+  if (ReplayPlaying()) return d;
   if (kind == PA_CAMERA || PhotoActorNow() != kind) return d;
   d.on = true;
   d.dx = int(Down(VK_RIGHT)) - int(Down(VK_LEFT));
@@ -434,6 +498,7 @@ PhotoDrive PhotoDriveFor(int kind) {
   return d;
 }
 bool PhotoTakeAttack(int kind) {
+  if (ReplayPlaying()) return false;
   int k = kind;
   return kind != PA_CAMERA && s_attackReq.compare_exchange_strong(k, PA_CAMERA);
 }
@@ -526,6 +591,7 @@ static void ActorKeys(ms_t t) {
 }
 
 static void PhotoTick() {  // 16 мс
+  ReplayStorageTick();
   ms_t t = NowMs();
   const float dt = std::min(0.05f, float(t - (s_last ? s_last : t)) / 1000.f);
   s_last = t;
@@ -533,17 +599,31 @@ static void PhotoTick() {  // 16 мс
     s_keyAt = t;
     ActPhoto(!photo.on);
   }
+  const bool lockHit = KeyHit(K_PHOTO_LOCK);
   if (!photo.on) return;
   if (GameMenuPaused()) {  // игра на паузе (меню Esc): камера стоит, ввод — меню (тестер: камера летала на паузе)
     photoMouseDX = photoMouseDY = photoWheel = 0;
     return;
   }
-  if (Hot('X') && t - s_freezeKeyAt > 400) {
+  const bool replay = ReplayPlaying();
+  if (replay) {
+    const bool subject = KeyHit(K_SWAP), free = KeyHit(K_VIEW);
+    if (g_hotkeysOn && !g_rebinding && !g_uiKeysBlocked && GameFocused()) {
+      if (subject) ReplaySwitchSubject();
+      else if (free) ReplayToggleFreeView();
+    }
+  }
+  if (replay && !ReplayFreeView()) {
+    KeepTime();
+    photoMouseDX = photoMouseDY = photoWheel = 0;
+    return;
+  }
+  if (!replay && !g_photoPlacement && Hot('X') && t - s_freezeKeyAt > 400) {
     s_freezeKeyAt = t;
     ActFreezeTime(!photo.freeze);
   }
   static ms_t hugKeyAt = 0;  // H (своя клавиша лицехвата) — лицехват туда, куда смотрит фрикам
-  if (Hot(g_keys[K_HUGGER]) && t - hugKeyAt > 400) {
+  if (!replay && Hot(g_keys[K_HUGGER]) && t - hugKeyAt > 400) {
     hugKeyAt = t;
     ActSpawnHugger();
   }
@@ -553,17 +633,39 @@ static void PhotoTick() {  // 16 мс
     photoFocusPick = 1;
   }
   KeepTime();
-  ActorKeys(t);
-  const int follow = photoFollow.load();
+  if (!replay) {
+    ActorKeys(t);
+    if (lockHit && g_hotkeysOn && !g_rebinding && !g_uiKeysBlocked && GameFocused())
+      ActPhotoLock(!photoLocked);
+    if (photoLocked) {
+      s_followInit = false;
+      photoMouseDX = photoMouseDY = photoWheel = 0;
+      return;
+    }
+  }
+  const auto smoothing = replay ? replayCameraSmoothing : photoCameraSmoothing;
+  static int previousFollow = 0;
+  if (!s_motionReady) {
+    s_yawTarget = photo.yaw;
+    s_pitchTarget = photo.pitch;
+    s_rollTarget = photo.roll;
+    s_motionReady = true;
+  }
+  const int follow = replay || g_photoPlacement ? 0 : photoFollow.load();
   // взгляд: мышь (Raw Input перехвачен в input_block.cpp) и стрелки (если они не у персонажа). Камера смотрит на
   // персонажа — мышь сдвигает взгляд относительно него
   const int mx = photoMouseDX.exchange(0), my = photoMouseDY.exchange(0), wheel = photoWheel.exchange(0);
-  float& lookYaw = follow == 2 ? s_aimYawOff : photo.yaw;
-  float& lookPitch = follow == 2 ? s_aimPitchOff : photo.pitch;
+  if (previousFollow != follow) {
+    s_yawTarget = photo.yaw;
+    s_pitchTarget = photo.pitch;
+    previousFollow = follow;
+  }
+  float& lookYaw = follow == 2 ? s_aimYawOff : s_yawTarget;
+  float& lookPitch = follow == 2 ? s_aimPitchOff : s_pitchTarget;
   lookYaw += mx * photo.sens * 0.0025f;
   lookPitch -= my * photo.sens * 0.0025f;
   const float turn = 1.6f * dt;
-  if (PhotoActorNow() == PA_CAMERA) {
+  if (replay || PhotoActorNow() == PA_CAMERA) {
     if (Down(VK_LEFT)) lookYaw -= turn;
     if (Down(VK_RIGHT)) lookYaw += turn;
     if (Down(VK_UP)) lookPitch += turn;
@@ -572,10 +674,20 @@ static void PhotoTick() {  // 16 мс
   s_aimYawOff = WrapPi(s_aimYawOff);
   s_aimPitchOff = std::max(-1.2f, std::min(1.2f, s_aimPitchOff));
   // наклон по Z
-  if (Down('Z')) photo.roll -= 0.8f * dt;
-  if (Down('C')) photo.roll += 0.8f * dt;
-  if (Down('R')) photo.roll = 0;
-  photo.roll = std::max(-kPi, std::min(kPi, photo.roll));
+  if (!g_photoPlacement) {
+    if (Down('Z')) s_rollTarget -= 0.8f * dt;
+    if (Down('C')) s_rollTarget += 0.8f * dt;
+    if (Down('R')) s_rollTarget = 0;
+  }
+  s_rollTarget = std::clamp(s_rollTarget, -kPi, kPi);
+  const float turnGain = CameraGain(dt, smoothing.turn);
+  photo.roll += (s_rollTarget - photo.roll) * turnGain;
+  if (follow != 2) {
+    s_yawTarget = WrapPi(s_yawTarget);
+    s_pitchTarget = std::clamp(s_pitchTarget, -1.55f, 1.55f);
+    photo.yaw = CameraAngle(photo.yaw, s_yawTarget, turnGain);
+    photo.pitch += (s_pitchTarget - photo.pitch) * turnGain;
+  }
   // FOV колесом (шаг колеса 120)
   // FOV колесом: шаг — доля от текущего (на широком угле крупнее, на зуме мельче), Ctrl — совсем мелко, Shift — крупно;
   // сам FOV плавно доезжает до цели
@@ -588,16 +700,22 @@ static void PhotoTick() {  // 16 мс
   if (s_fovTarget > 0) {
     const float d = s_fovTarget - photo.fov;
     if (std::fabs(d) < 0.02f) photo.fov = s_fovTarget, s_fovTarget = 0;
-    else photo.fov += d * std::min(1.f, dt * 10.f);
+    else photo.fov += d * CameraGain(dt, smoothing.fov);
   }
   photo.yaw = WrapPi(photo.yaw);
   photo.pitch = std::max(-1.55f, std::min(1.55f, photo.pitch));
   // полёт
-  float sp = photo.speed * (Down(VK_SHIFT) ? 3.f : Down(VK_CONTROL) ? 0.25f : 1.f) * dt;
+  float sp = photo.speed * (Down(VK_SHIFT) ? 3.f : Down(VK_CONTROL) ? 0.25f : 1.f);
   const V3 f = Forward();
   const float rx = std::cos(photo.yaw), rz = -std::sin(photo.yaw);  // вправо
   float mvF = float(Down('W') - Down('S')), mvR = float(Down('D') - Down('A')), mvU = float(Down('E') - Down('Q'));
-  const V3 step{ (f.x * mvF + rx * mvR) * sp, (f.y * mvF + mvU) * sp, (f.z * mvF + rz * mvR) * sp };
+  if (g_photoTransforming || (g_photoPlacement && !g_photoPlacementLook)) mvF = mvR = mvU = 0.f;
+  const V3 velocity{ (f.x * mvF + rx * mvR) * sp, (f.y * mvF + mvU) * sp, (f.z * mvF + rz * mvR) * sp };
+  const float moveGain = CameraGain(dt, smoothing.movement);
+  s_velocity.x += (velocity.x - s_velocity.x) * moveGain;
+  s_velocity.y += (velocity.y - s_velocity.y) * moveGain;
+  s_velocity.z += (velocity.z - s_velocity.z) * moveGain;
+  const V3 step{s_velocity.x * dt, s_velocity.y * dt, s_velocity.z * dt};
   photo.pos.x += step.x, photo.pos.y += step.y, photo.pos.z += step.z;
   // слежение: камера держит смещение от персонажа (WASD его меняет), плавно; в режиме 2 ещё и смотрит на него
   if (follow) {
@@ -611,15 +729,16 @@ static void PhotoTick() {  // 16 мс
       } else {
         s_followOff.x += step.x, s_followOff.y += step.y, s_followOff.z += step.z;
       }
-      const float k = 1.f - std::exp(-dt * 6.f);
+      const float k = moveGain;
       photo.pos.x += (ap.x + s_followOff.x - photo.pos.x) * k;
       photo.pos.y += (ap.y + s_followOff.y - photo.pos.y) * k;
       photo.pos.z += (ap.z + s_followOff.z - photo.pos.z) * k;
       if (follow == 2) {
         const float dx = ap.x - photo.pos.x, dy = ap.y + aimH - photo.pos.y, dz = ap.z - photo.pos.z;
         if (dx * dx + dz * dz > 1e-4f) {
-          photo.yaw = WrapPi(std::atan2(dx, dz) + s_aimYawOff);
-          photo.pitch = std::max(-1.55f, std::min(1.55f, std::atan2(dy, std::sqrt(dx * dx + dz * dz)) + s_aimPitchOff));
+          photo.yaw = CameraAngle(photo.yaw, std::atan2(dx, dz) + s_aimYawOff, turnGain);
+          const float pitch = std::clamp(std::atan2(dy, std::sqrt(dx * dx + dz * dz)) + s_aimPitchOff, -1.55f, 1.55f);
+          photo.pitch += (pitch - photo.pitch) * turnGain;
         }
       }
     }
@@ -631,6 +750,7 @@ static void PhotoTick() {  // 16 мс
 // отцепление мода (reload.cpp): фоторежим выключить, не трогая камеры игры из чужого потока — камеру Аманде вернёт
 // CamDo в потоке игры (camWant = 3)
 void PhotoOffForUnload() {
+  ReplayReset();
   if (!photo.on) return;
   photo.on = false;
   g_photoOn = false;
@@ -640,7 +760,8 @@ void PhotoOffForUnload() {
 }
 
 void ActPhotoToPlayer() {  // вернуть камеру к Аманде
-  if (!player) return;
+  if (!player || (photoLocked && !ReplayPlaying())) return;
+  PhotoResetCameraMotion();
   photo.pos = rv3(player + 0x70);
   photo.pos.y += 1.6f;
   photo.yaw = rf(player + 0x174);
@@ -649,6 +770,10 @@ void ActPhotoToPlayer() {  // вернуть камеру к Аманде
 float PhotoGameFov() { return s_gameFov; }
 
 void PhotoReset() {  // смена уровня / Чужой уничтожен
+  PhotoLighting::Reset();
+  ReplayReset();
+  photoLocked = false;
+  PhotoResetCameraMotion();
   if (photo.on) {
     photo.on = false;
     g_photoOn = false;
@@ -659,6 +784,14 @@ void PhotoReset() {  // смена уровня / Чужой уничтожен
 }
 
 void InstallPhoto() {
+  if (!ResolveNeed("Photo", {{"CamVelocity", va::CamVelocity}, {"CamSubmit", va::CamSubmit}, {"ShaderClock", va::ShaderClock}, {"DeltaClamp", va::DeltaClamp}, {"PhysicsTask", va::PhysicsTask}, {"PhysicsStep", va::PhysicsStep}, {"PostBlend", va::PostBlend}, {"GameDeltaF", va::GameDeltaF}, {"RenderMain", va::RenderMain}, {"GatherLights", va::GatherLights}, {"DrawLight", va::DrawLight}, {"DrawVolumetric", va::DrawVolumetric}})) return;
+  // рендер-хуки чувствительны к раскладке структур: на не-Steam сборках только по явному флагу
+  if (!ResolveSteam() && !GetPrivateProfileIntW(L"resolve", L"render_features", 0, (ModBase() + L".ini").c_str())) {
+    Log("feature skipped: Photo (render hooks on non-Steam build; [resolve] render_features=1 to enable)");
+    return;
+  }
+
+  PhotoLighting::Install();
   using Interceptor::Attach;
   Attach(VA(va::CamVelocity), OnCamVelocityEnter, nullptr);
   Attach(VA(va::CamSubmit), OnCamSubmitEnter, OnCamSubmitLeave);

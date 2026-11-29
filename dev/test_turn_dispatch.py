@@ -14,6 +14,7 @@ stub = r'''
 #include <map>
 #include <cstdio>
 using addr=uint32_t;
+using ms_t=uint64_t;
 addr loco=0x5000;
 std::map<addr,addr> memory;
 addr rp(addr a){return memory.at(a);}

@@ -124,6 +124,10 @@ bool MpGameMenuOn();   // gamemenu.cpp: вставлять ли пункт в м
 bool MpAvatarLocked();
 bool MpAlienGameplay();  // active network match, local player controls the Alien
 bool MpMatchActive();
+bool MpDisabled();             // встроенный MP выключен: takeover внешним модом или [mp] enabled=0
+void MpSetDisabled(bool off);  // true: выключить (сначала graceful BYE/KICK пирам); false: включить (роль остаётся off)
+int MpRole();                  // атомик роли для снапшота публичного API (alienmod_api.h)
+int MpState();
 void MpRequestRetreat(uint64_t alienOwner);  // native retreat gauge reached on a local replica
 void MpSetSurvivorMap(const std::string& id);  // хост: карта выживания
 void MpCmd(int action, int arg, uint64_t id);

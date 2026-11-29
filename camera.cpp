@@ -5,6 +5,7 @@
 #include "interceptor.h"
 #include "puppet.h"
 #include "state.h"
+#include "replay.h"
 #include "motion_math.h"
 #include <algorithm>
 #include <cmath>
@@ -38,14 +39,14 @@ void CameraBodyTurnBegin() {
   s_turnCameraOrbit = camMode == 1 && fpHave ? fpYaw : s_turnCameraBody;
   s_turnCameraTravel = s_turnCameraApplied = 0.f;
   if (camMode == 2) if (const addr b = FollowBeh())
-    s_turnCameraOrbit = rf(b + 0x20c) + rf(b + 0x1fc) * rf(VA(0x0145b2d4));
+    s_turnCameraOrbit = rf(b + 0x20c) + rf(b + 0x1fc) * rf(VA(va::CamOrbitConst));
   s_turnCameraInitialOffset = WrapPi(s_turnCameraOrbit - s_turnCameraBody);
 }
 static void ApplyTurnOrbit(addr b) {
   // 42dd50 rebases the camera against the actor's yaw every frame. 20c is that
   // reference, 1fc is current relative yaw in degrees, 204 its smoothed target.
   // Keep both relative fields coherent; changing only the reference snaps back.
-  const float degrees = WrapPi(s_turnCameraOrbit + s_turnCameraApplied - rf(b + 0x20c)) * rf(VA(0x011c65e8));
+  const float degrees = WrapPi(s_turnCameraOrbit + s_turnCameraApplied - rf(b + 0x20c)) * rf(VA(va::CamDegConst));
   wf(b + 0x1fc, degrees);
   wf(b + 0x204, degrees);
 }
@@ -167,6 +168,7 @@ static void HeadFromCfg();
 // V — code_controlled_camera (BoneAttached Head1) на Чужого, B — player_follow_camera с целью Чужой, N — вернуть.
 // Зовётся из потока игры (хуки 0x660dc0/0x44d4f0) и запасным путём из таймера.
 void CamDo() {
+  if (ReplayPlaying()) return;
   const addr tgt = CamTarget();  // Чужой или лицехват, за которого играешь
   // вернуть камеру Аманде (3) можно и без цели: отпустил лицехвата/андроида на уровне без Чужого
   if (!camWant || !player || (!tgt && camWant != 3)) return;
@@ -181,7 +183,7 @@ void CamDo() {
   if (hugger && w == 1) w = 2;  // у лицехвата вида из головы нет — только за спиной
   camWant = 0;
   camMode = (w == 3) ? 0 : w;
-  if (camMode != 2) g_ductVisibility = false;
+  if (camMode != 1 && camMode != 2) g_ductVisibility = false;
   addr G = CamG(), cur = rp(G + 0x1d8), follow = rp(G + 0x1dc), code = rp(G + 0x1e0);
   if (!camSaved) camSaved = cur;
   if (w == 1) {
@@ -327,7 +329,7 @@ static void FpArmsTick() {  // поток игры, не чаще раза в к
   AlienHeadTick();
   if (!player || !CamEntityOk(player)) return;
   const bool want = camMode != 0 || photo.on || PupOwnsPlayer();
-  int mode = !want ? 0 : (photo.on && photoPost.showAmanda) || PupOwnsPlayer() ? 1 : 2;  // кукла другого игрока — видна, без FP-рук
+  int mode = !want ? 0 : (photo.on && (photoPost.showAmanda || ReplayPlaying())) || PupOwnsPlayer() ? 1 : 2;  // кукла другого игрока — видна, без FP-рук
   if (s_devParts >= 0) mode = s_devParts;
   if (mode == 0 && s_partOrig.empty()) {
     s_partsMode = 0;
@@ -372,11 +374,12 @@ static void DevModelTick() {
 }
 static void OnCamTick(Invocation&) {
   g_gameTickAt = NowMs();  // игра идёт (на паузе эти апдейты не зовутся — EscTick в control.cpp)
+  ReplayControlTick();
   DevModelTick();
   FpArmsTick();
   CamDo();
   KillCamTick();
-  if (camMode != 2 || photo.on || hugger || !npc || s_killCamOn) g_ductVisibility = false;
+  if ((camMode != 1 && camMode != 2) || photo.on || hugger || !npc || s_killCamOn) g_ductVisibility = false;
   if (const addr e = g_devCodeCam.exchange(0)) Safe([&] {
       const addr G = CamG(), code = rp(G + 0x1e0);
       SetBoneTarget(code, e);
@@ -385,6 +388,21 @@ static void OnCamTick(Invocation&) {
       Log("dev: code camera on %08X", unsigned(e));
     });
   PickWorld();
+}
+
+static void HoldAmandaBodyYaw(Invocation&) {
+  static addr heldPlayer = 0;
+  static float heldYaw = 0.f;
+  const addr actor = player;
+  if (!actor || !camMode || g_amandaInput || g_pausePass || !CamTarget() || CamCutsceneActive()) {
+    heldPlayer = 0;
+    return;
+  }
+  if (heldPlayer != actor) {
+    if (!SafeRead(actor + 0x174, heldYaw) || !std::isfinite(heldYaw)) return;
+    heldPlayer = actor;
+  }
+  wf(actor + 0x174, heldYaw);
 }
 
 // ---------------- настройка камеры: колесо мыши (и меню), сохраняется в .ini ----------------
@@ -492,6 +510,7 @@ float ViewYaw() {
 }
 static V3 s_fpPos{}, s_fpBone{};
 static bool s_fpPosHave = false, s_fpFrameDone = false;
+static ms_t s_fpDuctUntil = 0, s_fpPosAt = 0;
 static int s_fpWasCam = 0;
 // позиция: не сама кость Head1 (она качается при шаге, мотается при осмотре), а точка головы, привязанная к телу, — средняя
 // позиция головы в осях тела, медленно подстраивается (~1.5 с · влияние) и стоит, пока Чужой осматривается; кость
@@ -510,6 +529,7 @@ static void FpFreeUpdate(addr cam) {  // раз в кадр: мышь -> взг�
     fpHave = true;
     s_fpPosHave = false;
     s_fpLocalHave = false;
+    s_fpDuctUntil = 0;
   }
   fpYaw = WrapPi(fpYaw + mx * fpSens * 0.0022f);
   fpPitch = std::clamp(fpPitch - my * fpSens * 0.0022f, -1.35f, 1.35f);
@@ -561,9 +581,27 @@ static void FpFreeUpdate(addr cam) {  // раз в кадр: мышь -> взг�
   const float afx = std::sin(ay), afz = std::cos(ay), arx = std::cos(ay), arz = -std::sin(ay);
   const V3 anchor{ p.x + arx * s_fpLocalAvg.x + afx * s_fpLocalAvg.z, p.y + s_fpLocalAvg.y, p.z + arz * s_fpLocalAvg.x + afz * s_fpLocalAvg.z };
   // Settings use fixed character axes, never the rotating animated Head1 axes.
-  s_fpPos = { anchor.x + (b.x-anchor.x)*w + rx*camCfg.head[0] + fx*camCfg.head[2],
+  const V3 desired{ anchor.x + (b.x-anchor.x)*w + rx*camCfg.head[0] + fx*camCfg.head[2],
               anchor.y + (b.y-anchor.y)*w + camCfg.head[1],
               anchor.z + (b.z-anchor.z)*w + rz*camCfg.head[0] + fz*camCfg.head[2] };
+  const ms_t now = NowMs();
+  if (autoDuctPath) s_fpDuctUntil = now + 650;
+  if (s_fpPosHave && now < s_fpDuctUntil && now - s_fpPosAt < 100) {
+    const float dt = std::max(.001f, float(now - s_fpPosAt) * .001f);
+    const V3 delta{desired.x - s_fpPos.x, desired.y - s_fpPos.y, desired.z - s_fpPos.z};
+    const float distance = std::hypot(delta.x, delta.y, delta.z);
+    // Filter head animation through the stance change, limiting lag so the
+    // camera and sound listener stay close to the actor at the duct portal.
+    if (distance > .001f && distance < 1.2f) {
+      const float blend = std::max(1.f - std::exp(-22.f * dt), 1.f - .16f / distance);
+      s_fpPos = {s_fpPos.x + delta.x * blend, s_fpPos.y + delta.y * blend, s_fpPos.z + delta.z * blend};
+    } else {
+      s_fpPos = desired;
+    }
+  } else {
+    s_fpPos = desired;
+  }
+  s_fpPosAt = now;
   s_fpPosHave = true;
 }
 static void FpFreeWrite(addr cam, int from, int to) {
@@ -655,6 +693,7 @@ static float s_palSave[32][12];  // hkQsTransform целиком: сдвиг, п
 static int s_palIdx[32], s_palN = 0, s_headInto = -1;
 static addr s_palArr = 0;
 static void OnPaletteEnter(Invocation& inv) {
+  if (ReplayPalette(inv)) return;
   if (!fpNeckScale || !FpNearActive()) return;
   const addr ch = npc;
   const addr pose = rp(ch + 0x3f0 + va::AnimFinalPoseOff);
@@ -723,10 +762,25 @@ static void NearClipTick(addr G) {
 // Из головы (камера «из кости», у неё +0x155/+0x156 = 0) игра не берёт комнату у Чужого, а ищет зону запросом в физику от
 // позиции камеры — а камера внутри его головы. За спиной (камера следования) комната — его (+0x1b0). Из головы звук был
 // глухой (тестер): ставим ту же комнату, что за спиной, и пишем в лог, отличалась ли найденная зона.
+static void DuctUpdate();
 static void OnKcSubmitLeave(Invocation& inv) {
-  if (inv.ecx == CamG()) DuctLightTick();
+  if (inv.ecx == CamG()) {
+    const bool checkDuct = (camMode == 1 || camMode == 2) && npc && !hugger &&
+        !photo.on && !s_killCamOn && !vent.stay && !alienBackstage;
+    if (checkDuct) Safe([] { DuctUpdate(); });
+    g_ductVisibility = checkDuct && ductOn;
+    DuctLightTick();
+  }
+  static ms_t ductZoneUntil = 0;
+  if (inv.ecx == CamG()) {
+    if (npc && !hugger && autoDuctPath) ductZoneUntil = NowMs() + 750;
+    else if (!npc || hugger) ductZoneUntil = 0;
+  }
   if (photo.on || hugger || !npc || s_killCamOn || inv.ecx != CamG()) return;
-  if (camMode == 2) {
+  const uint32_t room = camMode == 1 ? rd<uint32_t>(npc + 0x1b0) : 0;
+  const bool headNeedsPositionZone = camMode == 1 &&
+      (NowMs() < ductZoneUntil || room <= 1 || room == 0xFFFFFFFFu);
+  if (camMode == 2 || headNeedsPositionZone) {
     // The follow camera can cross a duct portal before its actor. During the
     // native traversal the actor's room also temporarily becomes 0/1. Forcing
     // that room makes the level vanish while dynamic characters stay visible.
@@ -736,8 +790,6 @@ static void OnKcSubmitLeave(Invocation& inv) {
     return;
   }
   if (camMode != 1) return;
-  const uint32_t room = rd<uint32_t>(npc + 0x1b0);
-  if (!room || room == 0xFFFFFFFFu) return;
   static int s_last = -1;
   const addr mgr = rp(VA(va::PovManager)), pov = mgr ? rp(mgr + 0x8c) : 0;
   const uint32_t zone = pov ? rd<uint32_t>(pov + 0x330) : 0;
@@ -841,6 +893,19 @@ static void SmoothFollow() {  // 16 мс, из MainTick
   FollowFromCfg();
   if (camMode == 2) ApplyFollow();
 }
+static float s_ambushCameraDistance = .65f;
+static float s_ambushCameraHeight = 1.6f;
+static float s_ambushCameraSide = 0.f;
+static constexpr float kDuctCameraHeight = .56f, kDuctCameraDistance = 1.65f;
+static float s_ductCameraHeight = kDuctCameraHeight, s_ductCameraDistance = kDuctCameraDistance;
+static float s_ductCameraSide = 0.f;
+
+static void ResetAmbushCameraOffsets() {
+  s_ambushCameraDistance = .65f;
+  s_ambushCameraHeight = 1.6f;
+  s_ambushCameraSide = 0.f;
+}
+
 void CamOffsetKeys() {
   SmoothFollow();
   const int w = camWheel.exchange(0);
@@ -848,6 +913,31 @@ void CamOffsetKeys() {
   const bool mmb = Down(VK_MBUTTON), click = mmb && !mmbWas;
   mmbWas = mmb;
   if (camMode == 0 || photo.on || !g_hotkeysOn) return;
+  V3 point{};
+  if (camMode == 2 && !hugger && VentAmbushCameraAnchor(point)) {
+    const float steps = w / 120.f;
+    if (click) ResetAmbushCameraOffsets();
+    else if (Down(VK_SHIFT)) s_ambushCameraHeight = std::clamp(s_ambushCameraHeight + steps * .1f, .25f, 2.5f);
+    else if (Down(VK_CONTROL)) s_ambushCameraSide = std::clamp(s_ambushCameraSide + steps * .1f, -2.f, 2.f);
+    else s_ambushCameraDistance = std::clamp(s_ambushCameraDistance - steps * .25f, .15f, 4.f);
+    return;
+  }
+  ResetAmbushCameraOffsets();
+  if (camMode == 2 && !hugger && ductOn && !vent.stay && !alienBackstage) {
+    const float steps = w / 120.f;
+    if (click) {
+      s_ductCameraHeight = kDuctCameraHeight;
+      s_ductCameraDistance = kDuctCameraDistance;
+      s_ductCameraSide = 0.f;
+    } else if (Down(VK_SHIFT)) {
+      s_ductCameraHeight = std::clamp(s_ductCameraHeight + steps * .05f, .2f, 1.2f);
+    } else if (Down(VK_CONTROL)) {
+      s_ductCameraSide = std::clamp(s_ductCameraSide + steps * .05f, -.4f, .4f);
+    } else {
+      s_ductCameraDistance = std::clamp(s_ductCameraDistance - steps * .15f, .65f, 2.5f);
+    }
+    return;
+  }
   if (click) return ActCamReset(camMode);
   if (!w) return;
   const float steps = w / 120.f;  // один щелчок колеса = 120
@@ -977,13 +1067,25 @@ static void DuctLightRestore() {
   if (!mgr || !owner || player != owner || rp(owner + 0x1100) != mgr) return;
   Fn<TorchSwitchFn>(s_ductLightWasOn ? 0x007c3700 : 0x007c3840)(mgr);
   // The native update puts an originally enabled torch back on Amanda.
-  if (s_ductLightWasOn) Fn<TorchSwitchFn>(0x007abfb0)(mgr);
-  Log("duct light: native torch restored");
+  if (s_ductLightWasOn) Fn<TorchSwitchFn>(va::TorchOn)(mgr);
+  else Safe([&] {  // скрытый экземпляр нативный апдейт (0x7abfb0) не двигает — вернуть к Аманде самим
+    addr ref = rp(mgr + 0x156c);
+    if (!ref) return;
+    const V3 p = rv3(owner + 0x70);
+    alignas(16) float matrix[12] = { 1,0,0,p.x, 0,1,0,p.y + 1.2f, 0,0,1,p.z };
+    Fn<EntityMatrixFn>(va::EntityMatrix)(&ref, matrix);
+  });
+  Log("torch light: restored to Amanda");
 }
 
+// Мягкий ближний свет Аманды (экземпляр Player_Torch_Light, менеджер player+0x1100, ссылка +0x156c) — и на Чужого.
+// В шахте — как раньше: show + позиция камеры. Вне шахты show/hide не трогаем (луч остаётся в состоянии игрока),
+// каждый кадр двигаем только матрицу экземпляра к груди Чужого — здесь, на выходе хука камеры, уже после нативного
+// апдейта фонаря (0x7abfb0 ставит его на кость Аманды, и только в show-состоянии).
 static void DuctLightTick() {
-  const bool active = camMode == 2 && ductOn && npc && player && !hugger && !photo.on && !s_killCamOn;
-  if (!active) { DuctLightRestore(); return; }
+  const bool duct = g_ductVisibility.load();
+  const bool alien = !duct && camMode != 0 && !hugger && !photo.on && npc && !s_killCamOn && !vent.stay && !alienBackstage;
+  if ((!duct && !alien) || !player) { DuctLightRestore(); return; }
   const addr mgr = rp(player + 0x1100);
   if (!mgr || rp(mgr + 0x1528) != player || !rp(mgr + 0x156c)) { DuctLightRestore(); return; }
   if (s_ductLightManager != mgr || s_ductLightPlayer != player) {
@@ -991,20 +1093,37 @@ static void DuctLightTick() {
     s_ductLightWasOn = rd<uint8_t>(mgr + 0x1574) != 0;
     s_ductLightManager = mgr;
     s_ductLightPlayer = player;
-    Log("duct light: native torch borrowed (was on %d)", int(s_ductLightWasOn));
+    Log("torch light: borrowed for %s (was on %d)", duct ? "duct" : "alien", int(s_ductLightWasOn));
   }
-  Fn<TorchSwitchFn>(0x007c3700)(mgr);
-  const addr cam = rp(CamG() + 0x1d8);
-  if (!cam) return;
-  const float x = rf(cam + 0x2c), y = rf(cam + 0x30), z = rf(cam + 0x34), w = rf(cam + 0x38);
-  const V3 p = rv3(cam + 0x3c);
-  alignas(16) float matrix[12] = {
-    1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w), p.x,
-    2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w), p.y,
-    2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y), p.z
-  };
+  alignas(16) float matrix[12];
+  if (duct) {
+    Fn<TorchSwitchFn>(va::TorchOff)(mgr);
+    const addr cam = rp(CamG() + 0x1d8);
+    if (!cam) return;
+    const float x = rf(cam + 0x2c), y = rf(cam + 0x30), z = rf(cam + 0x34), w = rf(cam + 0x38);
+    const V3 p = rv3(cam + 0x3c);
+    matrix[0] = 1-2*(y*y+z*z); matrix[1] = 2*(x*y-z*w); matrix[2] = 2*(x*z+y*w); matrix[3] = p.x;
+    matrix[4] = 2*(x*y+z*w); matrix[5] = 1-2*(x*x+z*z); matrix[6] = 2*(y*z-x*w); matrix[7] = p.y;
+    matrix[8] = 2*(x*z-y*w); matrix[9] = 2*(y*z+x*w); matrix[10] = 1-2*(x*x+y*y); matrix[11] = p.z;
+  } else {
+    const V3 p = rv3(npc + 0x70);
+    const float yaw = rf(npc + 0x174), c = std::cos(yaw), s = std::sin(yaw);
+    matrix[0] = c; matrix[1] = 0; matrix[2] = s; matrix[3] = p.x;
+    matrix[4] = 0; matrix[5] = 1; matrix[6] = 0; matrix[7] = p.y + 1.2f;
+    matrix[8] = -s; matrix[9] = 0; matrix[10] = c; matrix[11] = p.z;
+  }
   addr ref = rp(mgr + 0x156c);
-  Fn<EntityMatrixFn>(0x008bc500)(&ref, matrix);
+  Fn<EntityMatrixFn>(va::EntityMatrix)(&ref, matrix);
+  static ms_t s_dbgAt = 0;
+  if (NowMs() - s_dbgAt > 2000) {
+    s_dbgAt = NowMs();
+    Safe([&] {
+      const addr obj = rp(ref + 0xc), comp = obj ? rp(obj + 0x20) : 0;
+      if (comp) Log("torch light: %s pos %.1f %.1f %.1f -> stored %.2f %.2f %.2f (m0 %.2f)", duct ? "duct" : "alien",
+                    matrix[3], matrix[7], matrix[11], rf(comp + 0x18), rf(comp + 0x28), rf(comp + 0x38), rf(comp + 0xc));
+      else Log("torch light: %s pos %.1f %.1f %.1f -> no comp", duct ? "duct" : "alien", matrix[3], matrix[7], matrix[11]);
+    });
+  }
 }
 
 static void DuctCameraPosition(addr b) {
@@ -1016,7 +1135,11 @@ static void DuctCameraPosition(addr b) {
   // FollowCalculate adds native posture/bob offsets after our preset. In a
   // low shaft that puts the camera above its ceiling. Use actor-relative height
   // here, after those offsets, while preserving the mouse-controlled orbit.
-  const V3 pos{a.x + dx / len * 1.65f, a.y + 0.42f, a.z + dz / len * 1.65f};
+  dx /= len;
+  dz /= len;
+  const V3 pos{a.x + dx * s_ductCameraDistance - dz * s_ductCameraSide,
+               a.y + s_ductCameraHeight,
+               a.z + dz * s_ductCameraDistance + dx * s_ductCameraSide};
   wv3(b + 0x1c, pos.x, pos.y, pos.z);
   const addr cam = rp(b + 0x34);
   if (cam) for (addr o : { 0x14, 0x3c, 0x64 }) wv3(cam + o, pos.x, pos.y, pos.z);
@@ -1115,12 +1238,35 @@ static void BackstageCamera(addr b) {
     bsViewValid = true;
   }
   float px = a.x + ox, py = a.y + oy, pz = a.z + oz;
+  V3 look{a.x, a.y + 1.3f, a.z};
+  V3 ventPoint{};
+  if (VentAmbushCameraAnchor(ventPoint)) {
+    // The trap anchor is at room level. The native sweep targets it +3 m.
+    float floorY = ventPoint.y;
+    float hitY = 0.f;
+    if (RayDown(ventPoint.x, ventPoint.y + .25f, ventPoint.z, 1.f, hitY)) floorY = hitY;
+    const float yaw = bsViewValid ? bsViewYaw : rf(npc + 0x174);
+    const float dx = std::sin(yaw), dz = std::cos(yaw);
+    const float eyeY = floorY + 1.6f;
+    const float x = -dx * s_ambushCameraDistance + dz * s_ambushCameraSide;
+    const float y = s_ambushCameraHeight - 1.6f;
+    const float z = -dz * s_ambushCameraDistance - dx * s_ambushCameraSide;
+    float fraction = 1.f;
+    if (HkRayHit(ventPoint.x, eyeY, ventPoint.z, ventPoint.x + x, eyeY + y, ventPoint.z + z)) {
+      const float hit = std::hypot(s_rPos[0] - ventPoint.x, s_rPos[1] - eyeY, s_rPos[2] - ventPoint.z);
+      fraction = std::clamp((hit - .1f) / std::hypot(x, y, z), 0.f, 1.f);
+    }
+    px = ventPoint.x + x * fraction;
+    py = eyeY + y * fraction;
+    pz = ventPoint.z + z * fraction;
+    look = {ventPoint.x + dx * .2f, ventPoint.y + 3.f, ventPoint.z + dz * .2f};
+  }
   wv3(b + 0x1c0, a.x, a.y, a.z);
   wv3(b + 0x1c, px, py, pz);
   addr cam = rp(b + 0x34);  // объект камеры: позиция +0x14/+0x3c/+0x64, точка взгляда +0x10c
   if (!cam) return;
   for (addr o : { 0x14, 0x3c, 0x64 }) wv3(cam + o, px, py, pz);
-  wv3(cam + 0x10c, a.x, a.y + 1.3f, a.z);
+  wv3(cam + 0x10c, look.x, look.y, look.z);
   wr<uint8_t>(cam + 0x153, 1);
 }
 static bool s_proxy = false;
@@ -1128,10 +1274,12 @@ static ms_t s_proxyAt = 0;
 static void OnFollowUpdateEnter(Invocation& inv) {
   const addr tgt = CamTarget();
   if (camMode != 2 || !tgt || PhotoActive()) return;
-  ms_t t = NowMs();
-  if (t - s_proxyAt < 150) return;
-  s_proxyAt = t;
   const bool back = !hugger && Backstage() && player;
+  const ms_t t = NowMs();
+  // Rebind before the same update in which we start/stop moving the proxy
+  // orbit. Throttling this edge left a few frames at Amanda's position.
+  if (back == s_proxy && t - s_proxyAt < 150) return;
+  s_proxyAt = t;
   const addr want = back ? player : tgt;
   addr follow = rp(CamG() + 0x1dc), cam = rp(inv.ecx + 0x34);
   if (rp(follow + 0x148) != want) CamSetEntity(follow, want);
@@ -1149,14 +1297,12 @@ static void OnFollowUpdateLeave(Invocation& inv) {
     if (!Safe([&] { PhotoCamera(b); })) Log("err photo cam");
     return;
   }
-  if (camMode != 2 || !CamTarget()) { g_ductVisibility = false; return; }
+  if (camMode != 2 || !CamTarget()) return;
   if (!hugger && Backstage()) {
     g_ductVisibility = false;
     if (!Safe([&] { BackstageCamera(b); })) Log("err backstage cam");
     return;
   }
-  if (!hugger && !Safe([&] { DuctUpdate(); })) Log("err duct");  // шахты — только у Чужого
-  g_ductVisibility = !hugger && ductOn && npc && !s_killCamOn;
   if (!Safe([&] { Collide(b); })) Log("err col");
   if (!hugger && !Safe([&] { DuctCameraPosition(b); })) Log("err duct position");
 }
@@ -1262,10 +1408,26 @@ static void PickWorld() {  // поток игры, раз в секунду (и 
   }
 }
 
-// звук: комнатная система берёт позицию слушателя от Чужого (подмена this у 0x689230 в вызове из 0x6be31f)
-static void OnSoundListenerEnter(Invocation& inv) {
-  const addr tgt = CamTarget();
-  if (camMode && tgt && inv.ra == VA(va::SoundListenerRet)) inv.cpu->ecx = tgt + 0x3f0;
+// Both native listener-position branches converge here. arg[0] is the
+// caller's temporary world position, also used for subsequent room mixing.
+static void OnSoundRoomQueryEnter(Invocation& inv) {
+  if (inv.ra != VA(va::SoundListenerRoomRet) || !inv.arg[0] || !camMode || !CamTarget()) return;
+  V3 pos{};
+  addr camera = 0;
+  if (!Safe([&] {
+    if (const addr manager = CamG()) camera = rp(manager + 0x1d8);
+    if (camera) pos = rv3(camera + 0x3c);
+  }) || !camera) return;
+  if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+  wv3(inv.arg[0], pos.x, pos.y, pos.z);
+}
+
+static void OnSoundCameraSubmitEnter(Invocation& inv) {
+  if (inv.ra != VA(va::SoundCameraSubmitRet) || !camMode || g_amandaInput ||
+      g_pausePass || !CamTarget() || CamCutsceneActive()) return;
+  // Position, orientation and linear velocity stay intact. The inline
+  // angular velocity vector occupies stack arguments 5 through 7.
+  inv.args[5] = inv.args[6] = inv.args[7] = 0;
 }
 
 
@@ -1308,16 +1470,20 @@ static void DtorInstallTick() {  // деструктор общий у всех 
 }
 
 void InstallCamera() {
+  if (!ResolveNeed("Camera", {{"AnimInputUpdate", va::AnimInputUpdate}, {"LocoUpdate", va::LocoUpdate}, {"FollowUpdate", va::FollowUpdate}, {"FollowCalculate", va::FollowCalculate}, {"HkWorldUse", va::HkWorldUse}, {"SoundRoomQuery", va::SoundRoomQuery}, {"SoundCameraSubmit", va::SoundCameraSubmit}, {"CamVelocity", va::CamVelocity}, {"CamSubmit", va::CamSubmit}, {"SkinPalette", va::SkinPalette}, {"CamSetEntity", va::CamSetEntity}, {"CamActivate", va::CamActivate}, {"RenderRoom", va::RenderRoom}, {"PovManager", va::PovManager}, {"CamOrbitConst", va::CamOrbitConst}, {"CamDegConst", va::CamDegConst}})) return;
+
   using Interceptor::Attach;
   Attach(VA(va::AnimInputUpdate), OnCamTick, nullptr);
-  Attach(VA(va::LocoUpdate), OnCamTick, nullptr);
+  Attach(VA(va::LocoUpdate), OnCamTick, HoldAmandaBodyYaw);
   Attach(VA(va::FollowUpdate), OnFollowUpdateEnter, OnFollowUpdateLeave);
   Attach(VA(va::FollowCalculate), OnFollowCalculateEnter, OnFollowCalculateLeave);
   Attach(VA(va::HkWorldUse), OnHkWorldEnter, nullptr, false);  // горячий: только атомики
-  Attach(VA(va::SoundListener), OnSoundListenerEnter, nullptr);
+  Attach(VA(va::SoundRoomQuery), OnSoundRoomQueryEnter, nullptr);
+  Attach(VA(va::SoundCameraSubmit), OnSoundCameraSubmitEnter, nullptr);
   Attach(VA(va::CamVelocity), OnKcVelocityEnter, nullptr);  // кадр атаки лицехвата (как фоторежим)
   Attach(VA(va::CamSubmit), OnKcSubmitEnter, OnKcSubmitLeave);
   Attach(VA(va::SkinPalette), OnPaletteEnter, OnPaletteLeave, false);  // горячая (все модели, рабочие потоки): без замка
+  InstallReplayScene();
   Every(16, "fp-keeper", FpKeeperTick);
   Every(200, "dtor-hook", DtorInstallTick);
 }

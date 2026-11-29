@@ -18,6 +18,7 @@ void InstallUi();
 
 // ---- временный probe: какие анимационные параметры и на каком объекте ставит игра ----
 // AnimSetParams thiscall(аним+0x50, &описания, n); описание 0x20 байт, имя — C-строка по +0x14.
+static bool s_dumpAnimParams = false;
 static addr FindParamValuePtr(addr desc, int n, const char* wanted, uint32_t* outValue) {
   for (int i = 0; i < n && i < 64; i++) {
     const addr d = desc + addr(i) * 0x20;
@@ -63,6 +64,7 @@ static void OnAnimSetParamsEnter(Invocation& inv) {
       Log("loco-type: ptr %08X value %08X", unsigned(locoPtr), unsigned(locoValue));
     }
   }
+  if (!s_dumpAnimParams) return;
   for (int i = 0; i < seenN; i++)
     if (seen[i] == self) return;
   if (seenN >= 48) return;
@@ -96,6 +98,8 @@ static void OnAnimSetParamsEnter(Invocation& inv) {
 }
 static void InstallAnimProbe() {
   using Interceptor::Attach;
+  const std::wstring ini = ModBase() + L".ini";
+  s_dumpAnimParams = GetPrivateProfileIntW(L"diagnostics", L"anim_params", 0, ini.c_str()) != 0;
   // Diagnostic hook only. The old auto-probe ran on the scheduler thread and dereferenced stale entity
   // wrappers; it is intentionally not scheduled. ProbeAnimSet() below is kept for manual experiments only.
   Attach(VA(va::AnimSetParams), OnAnimSetParamsEnter, nullptr);
@@ -197,16 +201,22 @@ static DWORD WINAPI InitThread(LPVOID) {
   // лечь мимо: мод всё равно включается (инжектор и установщик об этом предупреждают), а в меню — строка
   // «не Steam-версия, часть функций может не работать»
   const DWORD stamp = nt->FileHeader.TimeDateStamp, size = nt->OptionalHeader.SizeOfImage;
-  if (stamp != kGameStamp || size != kGameImageSize) {
-    Log("ВНИМАНИЕ: AI.exe другой сборки (штамп %08lX, размер %08lX; мод сделан под Steam %08lX / %08lX) — включаюсь, но часть "
-        "функций или весь мод может не работать", static_cast<unsigned long>(stamp), static_cast<unsigned long>(size),
-        static_cast<unsigned long>(kGameStamp), static_cast<unsigned long>(kGameImageSize));
+  const char* buildName = nullptr;
+  for (const auto& b : kKnownBuilds)
+    if (b.stamp == stamp && b.size == size) { buildName = b.name; break; }
+  if (buildName) {
+    Log("AI.exe: сборка %s (штамп %08lX)", buildName, static_cast<unsigned long>(stamp));
+  } else {
+    Log("AI.exe: неизвестная сборка (штамп %08lX, размер %08lX) — адреса резолвятся сигнатурами, ненайденные фичи отключатся",
+        static_cast<unsigned long>(stamp), static_cast<unsigned long>(size));
     g_wrongGame = true;
   }
   if (!RuntimeInit() || !Interceptor::Init()) {
     Log("инициализация не удалась");
     return 0;
   }
+  ResolveAll(GetPrivateProfileIntW(L"resolve", L"fuzzy", 0, (ModBase() + L".ini").c_str()) != 0);  // паттерн-сканирование адресов
+  InstallRuntimeDiagnostics();
   InstallControl();
 #ifdef ALIENMOD_DEV_TOOLS
   InstallAnimProbe();
@@ -217,6 +227,7 @@ static DWORD WINAPI InitThread(LPVOID) {
   // Main-loop, unlocked entity queries only (lock-inversion fix). Submission can
   // be toggled live with the dev command "inspectactions 0/1".
   InstallInspection(true);
+  InstallItems();
   InstallActors();
   InstallSpawn();
   InstallPhoto();
@@ -235,6 +246,7 @@ static DWORD WINAPI InitThread(LPVOID) {
   }
   StartScheduler();
   s_ready = true;
+  g_modActive = true;
   Log("Хук стоит (AI.exe base %08X). Можно внедрять и посреди уровня (Delete — меню).", unsigned(g_base));
   // прошлая версия узлы не передала — внедрили посреди уровня с нуля: найти уже созданные деревья в памяти
   // (из главного меню ничего не найдётся, узлы потом покажет фабрика при загрузке уровня)

@@ -193,6 +193,8 @@ struct Lk {
 };
 // быстрый путь хука (атомики, без замка)
 std::atomic<int> s_role{ MP_OFF }, s_state{ MPS_IDLE };
+// takeover внешним MP-модом (AlienModSetMpEnabled / [mp] enabled): хуки стоят, но вся сеть и репликация молчат
+std::atomic<bool> s_mpDisabled{ false };
 std::atomic<bool> s_tap{ false }, s_suppress{ false }, s_gameMenu{ false };
 // синхронизация выходов — только когда уровень «устоялся»: хост шлёт, клиент принимает лишь через kSettleMs после того,
 // как сам стоит на уровне (и у клиента — на том же, что хост). 02.10.2026: хост загрузился раньше и сразу слал события
@@ -341,6 +343,7 @@ void Status(const char* ru, const char* en, const char* arg = "") {  // под s
   std::snprintf(b, sizeof b, en, arg);
   s_statusEn = b;
   MpLog("%s", b);
+  ApiEvent(AMEVT_MP_STATE_CHANGE, uint32_t(s_role.load()), uint32_t(s_state.load()), 0, 0, b);
 }
 const char* RoleStr(int r) { return r == MP_HOST ? "host" : r == MP_CLIENT ? "client" : "no role"; }
 std::string IdStr(uint64_t id) {
@@ -412,6 +415,7 @@ void SaveCfg() {  // вне s_mx
   WritePrivateProfileStringW(L"mp", L"tap", s_tap ? L"1" : L"0", f.c_str());
   WritePrivateProfileStringW(L"mp", L"suppress2", s_suppress ? L"1" : L"0", f.c_str());
   WritePrivateProfileStringW(L"mp", L"game_menu", s_gameMenu ? L"1" : L"0", f.c_str());
+  WritePrivateProfileStringW(L"mp", L"enabled", s_mpDisabled.load() ? L"0" : L"1", f.c_str());
   swprintf(b, 64, L"%d", PupHumanBody());
   WritePrivateProfileStringW(L"mp", L"human_body", b, f.c_str());
 }
@@ -421,6 +425,7 @@ void LoadCfg() {
   s_tap = GetPrivateProfileIntW(L"mp", L"tap", 0, f.c_str()) != 0;
   s_suppress = GetPrivateProfileIntW(L"mp", L"suppress2", 0, f.c_str()) != 0;  // по умолчанию выкл (см. s_settled)
   s_gameMenu = GetPrivateProfileIntW(L"mp", L"game_menu", 0, f.c_str()) != 0;
+  s_mpDisabled = GetPrivateProfileIntW(L"mp", L"enabled", 1, f.c_str()) == 0;
   PupSetHumanBody(int(GetPrivateProfileIntW(L"mp", L"human_body", PB_AUTO, f.c_str())));
   wchar_t b[32] = {}, bans[2048] = {};
   GetPrivateProfileStringW(L"mp", L"peer", L"", b, 32, f.c_str());
@@ -657,6 +662,7 @@ void MyLevelTick(ms_t now) {
   });
   lvl = ShortLevel(LevelCurrentName());
   const bool inLevel = (st == 4 || st == 5) && !lvl.empty() && _stricmp(lvl.c_str(), "Frontend") != 0;
+  DiagnosticLevel(st, lvl.c_str(), inLevel);
   if (!inLevel) lvl.clear();
   Lk l;
   s_myGameState = st;
@@ -736,6 +742,7 @@ addr IfaceOf(addr ent) {  // читает память игры — под Safe 
 // ---------------- хуки (поток игры) ----------------
 void ReleaseRef(addr h);
 void OnTrigEnter(Invocation& inv) {
+  if (s_mpDisabled.load()) return;
   const addr ecx = inv.ecx, ti = rp(inv.arg[2]);
   if (ti) s_lastTI = ti, s_lastTIAt = NowMs();
   const int role = s_role;
@@ -876,6 +883,7 @@ void AvatarTick() {
 }
 
 void OnGameTick(Invocation&) {  // LocoUpdate: поток игры — персонаж клиента, повтор выходов
+  if (s_mpDisabled.load()) return;
   AvatarTick();
   if (s_replayN.load() <= 0) return;
   if (NowMs() - s_lastTIAt.load() > 500) return;  // свежего TriggerInfo нет (уровень грузится) — подождём
@@ -1107,6 +1115,7 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
   }
 }
 void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сетевой поток
+  if (s_mpDisabled.load()) return;
   if (n < sizeof(WHdr)) return;
   WHdr h;
   memcpy(&h, d, sizeof h);
@@ -1392,7 +1401,7 @@ void NetTick() {
              (role == MP_HOST ? s_lobbyOpen && !s_members.empty()
                               : role == MP_CLIENT && s_state == MPS_CONNECTED && _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0);
     myAvatar = s_avatar;  // и хост выбирает, кем играть
-    const bool ghost = onLevel && PupGhostOn();
+    const bool ghost = !s_mpDisabled.load() && onLevel && PupGhostOn();
     PupSetActive(bodies || ghost, myAvatar);
     if ((bodies || ghost) && now - s_bodyAt >= kStateEvery) body = true, s_bodyAt = now;
     lvl = PupLevelHash(s_myLevel), me = s_me;
@@ -1424,6 +1433,7 @@ void NetTick() {
     Send(k.first, W_KICK, &why, 1, P2P_RELIABLE);
   }
   if (bye) Send(bye, W_BYE, nullptr, 0, P2P_RELIABLE);
+  if (s_mpDisabled.load()) return;  // takeover: прощальные пакеты ушли — дальше сеть не ведём
   if (stateLog) LogSession(stateLog);
   bool self;
   {
@@ -1627,12 +1637,25 @@ std::string MpMapName(const std::string& id) {
   return id;
 }
 bool MpGameMenuOn() { return false; }  // parked: retain the backend, expose no multiplayer menus
+bool MpDisabled() { return s_mpDisabled.load(); }
+void MpSetDisabled(bool off) {
+  if (off) {
+    if (!s_mpDisabled.load()) MpCmd(MPA_ROLE, MP_OFF, 0);  // пока сеть жива: лобби закроется, BYE/KICK уйдут пирам
+    s_mpDisabled = true;
+  } else {
+    s_mpDisabled = false;
+  }
+}
+int MpRole() { return s_role.load(); }
+int MpState() { return s_state.load(); }
 bool MpMatchActive() {
+  if (s_mpDisabled.load()) return false;
   Lk l;
   return s_started && !s_myLevel.empty() &&
       (s_role == MP_HOST ? s_lobbyOpen.load() : s_role == MP_CLIENT && s_state == MPS_CONNECTED);
 }
 void MpRequestRetreat(uint64_t target) {
+  if (s_mpDisabled.load()) return;
   WRetreat packet{};
   uint64_t to = 0;
   {
@@ -1650,11 +1673,13 @@ void MpRequestRetreat(uint64_t target) {
   }
 }
 bool MpAlienGameplay() {
+  if (s_mpDisabled.load()) return false;
   Lk l;
   return s_avatarDone && s_started && s_avatar == AV_ALIEN && !s_myLevel.empty() &&
       (s_role == MP_HOST ? s_lobbyOpen.load() : s_role == MP_CLIENT && s_state == MPS_CONNECTED);
 }
 bool MpAvatarLocked() {
+  if (s_mpDisabled.load()) return false;
   if (!s_avatarDone || !s_started) return false;
   const int role = s_role;
   Lk l;
@@ -1705,6 +1730,7 @@ MpSnap MpSnapshot() {
 }
 
 void MpCmd(int action, int arg, uint64_t id) {
+  if (s_mpDisabled.load() && action != MPA_CLEAR) return;
   bool save = false;
   switch (action) {
     case MPA_ROLE: {
@@ -1957,11 +1983,11 @@ enum { START_DONE, START_LATER, START_NOT_IN_MENU, START_NO_SAVE };
 // персонаж, первый уровень выбранного плейлиста, закрыть экран, queue_level + request_next_level
 int StartMode(int mode, int diff, const std::string& map, int chr, int mission, bool haveMission) {  // главный поток
   if (mode == MPM_MISSION && !haveMission) return START_NO_SAVE;
-  const addr mgr = rp(VA(0x0174a78c));
+  const addr mgr = rp(VA(va::OverlayMgrPtr));
   if (!mgr) return START_LATER;
   CRITICAL_SECTION* cs = reinterpret_cast<CRITICAL_SECTION*>(mgr + 4);
   if (!TryEnterCriticalSection(cs)) return START_LATER;  // интерфейс занят — в следующем кадре
-  const addr screen = Fn<FindOverlayFn>(0x00810420)(mgr, "NEW_FRONTEND_MENU");
+  const addr screen = Fn<FindOverlayFn>(va::FindOverlay)(mgr, "NEW_FRONTEND_MENU");
   LeaveCriticalSection(cs);
   // режимы игра запускает только из главного меню: на уровне — ждём, пока игрок выйдет в меню
   if (!screen || !rd<uint8_t>(screen + 0x28)) return START_NOT_IN_MENU;
@@ -1973,16 +1999,16 @@ int StartMode(int mode, int diff, const std::string& map, int chr, int mission, 
   if (mode == MPM_MISSION) {  // миссия кампании: сохранение её начала, как «Загрузить -> миссия» в меню игры
     char nm[16];
     std::snprintf(nm, sizeof nm, "MSSV%02d", std::clamp(mission, 1, kMpMissionCount));
-    Fn<LoadSaveFn>(0x008055a0)(screen, nm);
+    Fn<LoadSaveFn>(va::ScreenLoadSave)(screen, nm);
   } else if (mode == MPM_SURVIVOR) {
     char cid[16];
     std::snprintf(cid, sizeof cid, "Character%d", std::clamp(chr, 1, kMpCharCount));
     const addr lm = rp(rp(VA(va::GameGlobals)) + 0x3c);
-    Fn<SelectPlaylistFn>(0x0078bff0)(lm, map.c_str());
-    Fn<StartWithCharFn>(0x00823d50)(screen, cid);
+    Fn<SelectPlaylistFn>(va::SelectPlaylist)(lm, map.c_str());
+    Fn<StartWithCharFn>(va::GameplayStart)(screen, cid);
   } else {
-    Fn<SetDifficultyFn>(0x00822f30)(diff);
-    Fn<StartModeFn>(0x00813ee0)(screen, mode);
+    Fn<SetDifficultyFn>(va::SetDifficulty)(diff);
+    Fn<StartModeFn>(va::StartMode)(screen, mode);
   }
   LeaveCriticalSection(cs);
   return START_DONE;
@@ -1996,7 +2022,7 @@ void OnRunCallbacks(Invocation&) {
   std::string map;
   {
     Lk l;
-    mode = s_startReq, diff = s_startDiff, map = s_startMap, chr = s_startChar, mission = s_startMission;
+    mode = s_mpDisabled.load() ? -1 : s_startReq, diff = s_startDiff, map = s_startMap, chr = s_startChar, mission = s_startMission;
     haveMission = (s_myMissions >> std::clamp(mission, 1, kMpMissionCount)) & 1;
   }
   if (mode >= 0) {
@@ -2042,6 +2068,8 @@ void OnRunCallbacks(Invocation&) {
 }  // namespace
 
 void InstallMp() {
+  if (!ResolveNeed("Mp", {{"CallTriggers", va::CallTriggers}, {"LocoUpdate", va::LocoUpdate}, {"FindOverlay", va::FindOverlay}, {"OverlayMgrPtr", va::OverlayMgrPtr}, {"EntityManagerPtr", va::EntityManagerPtr}})) return;
+
   using Interceptor::Attach;
   LoadCfg();
   if (HMODULE dll = GetModuleHandleA("steam_api.dll"))

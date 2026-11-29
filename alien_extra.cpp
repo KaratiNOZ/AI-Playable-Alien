@@ -5,6 +5,7 @@
 //   * интерфейс Рипли (патроны, фонарь, подсказки «взять») спрятан.
 // Адреса и проверки по памяти — в game.h.
 #include "game.h"
+#include "replay.h"
 #include "interceptor.h"
 #include "puppet.h"
 #include "state.h"
@@ -102,6 +103,7 @@ void ActSetAmandaHide(int mode) {
 // PERSISTENT_ACT_LOOK_AT_IDLE — голова и корпус до 180°, blend set LOOKAT по look_theta/look_phi). Объект состояния
 // (vtable 0x012af4a0, создаёт FUN_00670a50): +0x30 — точка, куда смотреть (её копия — перенос матрицы lookAtTarget +0xa0).
 // Каждый кадр ставим туда точку в 20 м по взгляду камеры (ViewDir). Номера типов — по таблице строк AT_SECONDARY_*.
+// LOOK по камере включается сам, пока стоишь (движение не нажато): в сетевой игре в любом виде, в одиночной — из головы.
 static const int kLookSlot = 2;
 static const uint16_t kLookAround = 0x13, kLookAt = 0x12;
 static addr s_lookNpc = 0, s_lookCb = 0, s_lookFlag = 0;
@@ -110,10 +112,14 @@ static uint8_t s_lookFlagWas = 0, s_lookAtFlagWas = 0;
 static uint16_t s_lookType = kLookAround;
 static ms_t s_lookDiagAt = 0;
 static bool s_lookOn = false, s_lookDiag = false;
+static bool s_lookAngHave = false;
 static ms_t s_lookAt = 0, s_lookStart = 0;
 static int s_lookRestart = 0;
 
 static std::atomic<addr> s_lookObjHook{ 0 }, s_lookNpcHook{ 0 };  // объект взгляда, которому хук синхронизации подставляет цель (0 — никому)
+bool IsControlledLookAction(addr action) {
+  return action && alienLooking.load() && action == s_lookObjHook.load();
+}
 static void LookTargetRestore();  // ниже: цель взгляда персонажа — как была
 static bool LookTargetWrite();    // ниже: цель взгляда персонажа — точка по взгляду камеры
 static void LookRestore(const char* why) {
@@ -131,15 +137,19 @@ static void LookRestore(const char* why) {
   s_lookObjHook = 0;
   if (s_lookOn) Log("look around: off (%s)", why);
   s_lookOn = false;
+  s_lookAngHave = false;
   s_lookNpc = 0;
   alienLooking = false;
 }
 static void LookTick() {  // 30 мс, под общим замком
-  const bool network = MpAlienGameplay();
+  const bool network = ApiNetworkEffective();
   const bool walk = Down('W') || Down('A') || Down('S') || Down('D') || Down(VK_UP) || Down(VK_DOWN) || Down(VK_LEFT) || Down(VK_RIGHT);
-  const bool autoLook = network && !walk && !HeldK(K_TURN180) && !turnFollowBody && !ductOn && !ventCrawl && !autoDuctPath;
-  const bool want = npc && !hugger && camMode != 0 && !photo.on && aiMode == 0 && !InspectionActive() && !alienBackstage && !vent.stay && !VentBusy() &&
-                    (!network || !walk) && (autoLook || HeldK(K_LOOK) || NowMs() < devLookUntil.load());
+  const bool standing = !walk && !HeldK(K_TURN180) && !turnFollowBody && !ductOn && !ventCrawl && !autoDuctPath;
+  const bool autoLook = standing && (network || camMode == 1);  // из головы: пока стоишь — LOOK по камере сам, без Z
+  const bool itemLook = g_itemLookActive.load();  // осмотр предмета: взгляд на предмет, даже в одиночной игре за спиной
+  const bool want = npc && !hugger && camMode != 0 && !photo.on && aiMode == 0 && (!InspectionActive() || itemLook) && !alienBackstage && !vent.stay && !VentBusy() &&
+                    !g_fastTurnActor.load() && !g_modelTurn.load() && !g_lookTurn.load() &&  // на время доворота взгляд отпускаем
+                    (!network || !walk) && (autoLook || itemLook || HeldK(K_LOOK) || NowMs() < devLookUntil.load());
   if (!want) {
     if (s_lookOn) LookRestore("key released");
     return;
@@ -158,7 +168,7 @@ static void LookTick() {  // 30 мс, под общим замком
         s_lookFlagWas = rd<uint8_t>(s_lookFlag);
         wr<uint8_t>(s_lookFlag, 1);
       }
-      s_lookType = (autoLook || lookMode == 1) ? kLookAt : kLookAround;
+      s_lookType = (autoLook || itemLook || lookMode == 1) ? kLookAt : kLookAround;
       if (s_lookType == kLookAt) {  // «смотреть можно» (его же ставит разворот на месте, FUN_00675b10)
         s_lookAtFlagWas = rd<uint8_t>(npc + 0x2c8);
         wr<uint8_t>(npc + 0x2c8, 1);
@@ -209,12 +219,18 @@ static void LookTargetRestore() {
   s_lookTgtOf = 0;
 }
 static bool LookTargetWrite() {  // точка в 20 м по взгляду камеры -> цель взгляда персонажа (+0x29c0, «есть цель» +0x29cc)
-  V3 from{}, dir{};
-  if (!npc || !ViewDir(from, dir)) return false;
+  if (!npc) return false;
   if (s_lookTgtOf != npc) {
     std::memcpy(s_lookTgtSave, reinterpret_cast<const void*>(npc + va::CharLookTarget), sizeof s_lookTgtSave);
     s_lookTgtOf = npc;
   }
+  if (g_itemLookActive.load()) {  // осмотр предмета: цель — сам предмет
+    wv3(npc + va::CharLookTarget, g_itemLookPos.x, g_itemLookPos.y, g_itemLookPos.z);
+    wr<uint8_t>(npc + va::CharLookValid, 1);
+    return true;
+  }
+  V3 from{}, dir{};
+  if (!ViewDir(from, dir)) return false;
   const float D = 20.f;
   wv3(npc + va::CharLookTarget, from.x + dir.x * D, from.y + dir.y * D, from.z + dir.z * D);
   wr<uint8_t>(npc + va::CharLookValid, 1);
@@ -240,12 +256,10 @@ static void OnLookSyncEnter(Invocation& inv) {
 // FUN_0064cc30) каждый кадр переписывает своим +0x178 — поэтому ставим углы ещё раз на выходе из неё (OnLookPhaseLeave).
 // Курс берём от мыши (ViewYaw: курс Аманды / свой взгляд из головы), а не от кадра камеры: за спиной кадр камеры сам
 // немного зависит от позы Чужого — голова двигала камеру, камера голову, и у цели голова дрожала. Углы ведём своим
-// быстрым сглаживанием (~70 мс) и не перекидываем через ±180: камера ушла за спину — голова остаётся на краю, а не
-// мечется с одного плеча на другое.
+// быстрым сглаживанием. В задней мёртвой зоне сохраняем выбранное плечо.
 static float s_lookPhi = 0.f, s_lookTheta = 0.5f;
 static float s_lookPhiAnim = 0.f, s_lookThetaAnim = 0.5f;  // оценка, где голова сейчас (анимация догоняет параметр с ~0.15 с)
 static std::atomic<float> s_lookOutPhi{ 0.f }, s_lookOutTheta{ 0.5f };  // что поставили — для OnLookPhaseLeave
-static bool s_lookAngHave = false;
 static float s_lookBody = 0.f;  // курс тела на момент нажатия: пока Чужой осматривается, он стоит, а поза взгляда сама
                                 // слегка поворачивает корпус — считать от живого курса значит голова двигает тело, тело —
                                 // голову, и у цели голова дрожит
@@ -253,7 +267,8 @@ static ms_t s_lookAngAt = 0;
 static void LookAngles(addr st, const V3& dir) {
   const ms_t now0 = NowMs();
   if (!s_lookAngHave || now0 - s_lookAngAt > 500) s_lookBody = rf(npc + 0x174);
-  float want = -WrapPi(ViewYaw() - s_lookBody) * 57.2958f;  // вправо от тела — минус (плюс у phi — влево)
+  const float yawSrc = g_itemLookActive.load() ? std::atan2(dir.x, dir.z) : ViewYaw();  // осмотр предмета — курс на предмет
+  float want = -WrapPi(yawSrc - s_lookBody) * 57.2958f;  // вправо от тела — минус (плюс у phi — влево)
   const float pitch = std::asin(std::clamp(dir.y, -1.f, 1.f));
   float wantTheta = std::clamp(0.5f + pitch / kPi, 0.15f, 0.85f);  // больше — выше (камера смотрит вниз — и он вниз)
   if (devLookTheta >= 0.f && NowMs() < devLookUntil.load()) want = devLookPhi, wantTheta = devLookTheta;  // отладка: цель из cmd.txt
@@ -265,18 +280,19 @@ static void LookAngles(addr st, const V3& dir) {
     s_lookPhiAnim = s_lookPhi, s_lookThetaAnim = s_lookTheta;
     s_lookAngHave = true;
   }
-  float d = want - s_lookPhi;  // без перескока через ±180: продолжаем с той стороны, где голова уже есть
-  while (d > 180.f) d -= 360.f;
-  while (d < -180.f) d += 360.f;
-  want = std::clamp(s_lookPhi + d, -165.f, 165.f);
+  // Head yaw is a bounded pose, not a full circle. Wrapping the error could
+  // drive the head into its limit instead of crossing to the other shoulder.
+  if (std::fabs(want) > 165.f && std::fabs(s_lookPhi) > 120.f)
+    want = std::copysign(165.f, s_lookPhi);
+  want = std::clamp(want, -165.f, 165.f);
   const float dt = std::clamp(float(now - s_lookAngAt) / 1000.f, 0.f, 0.1f);
   s_lookAngAt = now;
-  const float k = 1.f - std::exp(-dt * 25.f);  // цель — почти без задержки (~40 мс), только от рывков мыши
+  const float k = 1.f - std::exp(-dt * 60.f);
   s_lookPhi += (want - s_lookPhi) * k;
   s_lookTheta += (wantTheta - s_lookTheta) * k;
   // опережение: анимация доводит голову к параметру с запаздыванием ~0.15 с (снимки кадра), поэтому, пока голова не
   // дошла, даём параметр с запасом — голова доходит примерно в 2.5 раза быстрее; у цели параметр равен цели
-  const float G = 1.5f;  // было 2: игра перебивала phi, и без запаса голова не доходила; теперь перебивать не даём
+  const float G = 2.25f;
   const float cPhi = std::clamp(s_lookPhiAnim + (s_lookPhi - s_lookPhiAnim) * G, -175.f, 175.f);
   const float cTheta = std::clamp(s_lookThetaAnim + (s_lookTheta - s_lookThetaAnim) * G, 0.05f, 0.95f);
   const float ka = 1.f - std::exp(-dt / 0.15f);
@@ -301,9 +317,18 @@ static void LookAtFrame() {
   }
   const uint8_t validWas = rd<uint8_t>(npc + va::CharLookValid);  // что оставила игра с прошлого кадра (диагностика)
   V3 from{}, dir{};
-  if (!ViewDir(from, dir)) return;
-  const float D = 20.f;
-  s_lookTx = from.x + dir.x * D, s_lookTy = from.y + dir.y * D, s_lookTz = from.z + dir.z * D;
+  if (g_itemLookActive.load()) {  // осмотр предмета: направление и цель — на предмет
+    from = rv3(npc + 0x70);
+    dir = { g_itemLookPos.x - from.x, g_itemLookPos.y - from.y, g_itemLookPos.z - from.z };
+    const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (len < 0.01f) return;
+    dir = { dir.x / len, dir.y / len, dir.z / len };
+    s_lookTx = g_itemLookPos.x, s_lookTy = g_itemLookPos.y, s_lookTz = g_itemLookPos.z;
+  } else {
+    if (!ViewDir(from, dir)) return;
+    const float D = 20.f;
+    s_lookTx = from.x + dir.x * D, s_lookTy = from.y + dir.y * D, s_lookTz = from.z + dir.z * D;
+  }
   if (!LookTargetWrite()) return;
   const addr st = rp(npc + va::SecActOff + kLookSlot * 8);
   const bool ours = st && rd<uint16_t>(st + 0x1e) == kLookAt && rp(st) == VA(va::VT_LOOK_AT);
@@ -531,9 +556,10 @@ static bool Near(const V3& a, const V3& b, float r) {
   return dx * dx + dy * dy + dz * dz < r * r;
 }
 static void OnPdRhsLeave(Invocation& inv) {
-  if (inv.text[12] != 1 || camMode == 0 || hugger) return;
-  // из головы (голова спрятана) — наоборот, снять: они висят прямо у камеры (тестер: «слюни видно»)
-  const bool hide = camMode == 1 && fpHideHead && !photo.on;
+  const bool replay = ReplayPlaying();
+  if (inv.text[12] != 1 || (!replay && (camMode == 0 || hugger))) return;
+  // The engine's mouth ribbons are driven by the live character and time, not by recorded poses.
+  const bool hide = replay || (camMode == 1 && fpHideHead && !photo.on);
   if (!hide && !alienBreath) return;
   const addr al = npc, pl = player, m = inv.retval();
   if (!al || !pl || !m) return;
@@ -550,11 +576,13 @@ static void OnPdRhsLeave(Invocation& inv) {
   static int s_pdLastMode = -1;
   if (!s_pdLogged || s_pdLastMode != int(hide)) {
     s_pdLogged = true, s_pdLastMode = int(hide);
-    Log("breath: alien-player distance %.1f m -> %.1f m (drool and breath %s)", d, kFake, hide ? "off: head view" : "stay on");
+    Log("breath: alien-player distance %.1f m -> %.1f m (drool and breath %s)", d, kFake, hide ? (replay ? "off: replay" : "off: head view") : "stay on");
   }
 }
 
 void InstallAlienExtra() {
+  if (!ResolveNeed("AlienExtra", {{"PosDistRhs", va::PosDistRhs}, {"PosDistRhsRet", va::PosDistRhsRet}, {"LocoUpdate", va::LocoUpdate}, {"LookSyncFromChar", va::LookSyncFromChar}, {"LookPhase", va::LookPhase}, {"OverlayUpdate", va::OverlayUpdate}, {"AlienVocal", va::AlienVocal}, {"SoundMgrPtr", va::SoundMgrPtr}})) return;
+
   using Interceptor::Attach;
   s_pdRet = VA(va::PosDistRhsRet);
   Attach(VA(va::PosDistRhs), OnPdRhsEnter, OnPdRhsLeave, false);  // горячий геттер: без замка, только чтение глобалов

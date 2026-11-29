@@ -182,20 +182,21 @@ static bool GameBuildOk(HANDLE proc) {
   DWORD stamp = 0, size = 0;
   if (!ReadGameBuild(proc, stamp, size)) return true;  // не прочитали — решит сам мод (он проверяет то же самое)
   if (stamp == 0x54E3199D && size == 0x01F81000) return true;
+  if ((stamp == 0x62952F34 && size == 0x01F9D000) || (stamp == 0x5FD25676 && size == 0x01F9F000)) return true;  // GOG/Epic
   wchar_t self[MAX_PATH];
   GetModuleFileNameW(nullptr, self, MAX_PATH);
   const std::wstring ini = DirOf(self) + L"\\AlienModUI.ini";
   if (GetPrivateProfileIntW(L"setup", L"any_game_version", 0, ini.c_str())) return true;  // уже предупреждали — молча
-  printf("AI.exe другой сборки (штамп %08lX) — мод рассчитан на Steam-версию, внедряю на свой страх.\n", stamp);
+  printf("AI.exe другой сборки (штамп %08lX) — мод резолвит адреса сигнатурами; ненайденные фичи отключатся.\n", stamp);
   // предупреждаем (сразу на двух языках) и всё равно внедряем
   MessageBoxW(nullptr,
-      L"Эта Alien: Isolation — не Steam-сборка от 17.02.2015 (GOG, Epic или другое обновление).\n"
-      L"Мод сделан под Steam-версию: часть функций или весь мод может не работать, игра может вылететь.\n"
+      L"Эта Alien: Isolation — неизвестная сборка (не Steam/GOG/Epic из каталога мода).\n"
+      L"Мод найдёт адреса сигнатурами; функции, чьи сигнатуры не совпали, отключатся.\n"
       L"Мод всё равно будет запущен.\n\n"
-      L"This Alien: Isolation is not the Steam build of 17 Feb 2015 (GOG, Epic or another update).\n"
-      L"The mod is made for the Steam version: some features or the whole mod may not work, and the game may crash.\n"
+      L"This Alien: Isolation is an unknown build (not in the mod's Steam/GOG/Epic catalog).\n"
+      L"The mod will resolve addresses by signatures; features whose signatures do not match will be disabled.\n"
       L"The mod will start anyway.",
-      L"Alien Playable", MB_OK | MB_ICONWARNING);
+      L"Alien Playable", MB_OK | MB_ICONINFORMATION);
   return true;
 }
 

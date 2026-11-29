@@ -20,7 +20,7 @@ using ms_t = long long;
 
 // ---- адреса: Ghidra показывает VA с базой 0x400000, в процессе база другая (ASLR) ----
 extern addr g_base, g_modEnd;
-inline addr VA(addr va) { return g_base + (va - 0x400000); }
+inline addr VA(addr va) { return va ? g_base + (va - 0x400000) : 0; }  // 0 = адрес не резолвнут (фича отключена)
 inline addr ToVA(addr p) { return p - g_base + 0x400000; }
 inline bool InGame(addr p) { return p >= g_base && p < g_modEnd; }
 
@@ -58,6 +58,11 @@ inline float WrapPi(float a) { return std::remainder(a, 2 * kPi); }
 // g_hotkeysOn: галочка в меню — выключить горячие клавиши мода (движение WASD/стрелки остаётся).
 // g_simpleKeys: «простое управление» — работают только главные клавиши (B, WASD, мышь, E Q V, F2 F3 F9),
 // остальные (R F C, цифровой блок, F1 F4 F5, спавн F7 F8) молчат, чтобы не нажать случайно; всё это — в меню.
+inline std::atomic<bool> g_photoPlacement{false}, g_photoPlacementLook{false}, g_photoTransforming{false};
+enum PhotoPlacementInput : unsigned {
+  PlacementConfirm = 1, PlacementCancel = 2, PlacementReturn = 4,
+};
+inline std::atomic<unsigned> g_photoPlacementInput{0};
 inline std::atomic<bool> g_uiKeysBlocked{ false }, g_uiMouseBlocked{ false }, g_uiMenuShown{ false }, g_hotkeysOn{ true };
 inline std::atomic<bool> g_simpleKeys{ true };
 // Esc, пока играешь за Чужого или лицехвата: камера и управление остаются у него, но на время паузы игры ввод идёт
@@ -107,12 +112,14 @@ enum KeyAct {
   K_HUGGER,                                          // играть за лицехвата (следующего)
   K_MENU,                                            // меню мода (Insert открывает его всегда)
   K_TURN180,                                         // за Чужого: резкий разворот на 180 (анимацией, камера — вместе с телом)
+  K_AMBUSH,
+  K_PHOTO_LOCK,
   K_COUNT
 };
 inline constexpr int kKeyDefault[K_COUNT] = { 'B', 'V', 'E', 'Q', 'X', 'R', 'F',
-                                              VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F7, VK_F8, VK_F9, 'Z', 'G', 'H', VK_DELETE, 'T' };
+                                              VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F7, VK_F8, VK_F9, 'Z', 'G', 'H', VK_DELETE, 'T', 'M', 'L' };
 inline std::atomic<int> g_keys[K_COUNT] = { 'B', 'V', 'E', 'Q', 'X', 'R', 'F',
-                                            VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F7, VK_F8, VK_F9, 'Z', 'G', 'H', VK_DELETE, 'T' };
+                                            VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F7, VK_F8, VK_F9, 'Z', 'G', 'H', VK_DELETE, 'T', 'M', 'L' };
 // в меню ждём новую клавишу — горячие клавиши мода молчат, чтобы нажатие не сработало как действие
 inline std::atomic<bool> g_rebinding{ false };
 // Esc, пока играешь за Чужого: камера возвращается Аманде и ввод сразу идёт игре (меню паузы), не дожидаясь смены камеры.
@@ -144,6 +151,10 @@ inline bool HeldK(int act) { return !g_photoOn && g_hotkeysOn && !g_rebinding &&
 inline std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }  // только ASCII
 
 void Log(const char* fmt, ...);
+void DiagnosticPresentBegin();
+void DiagnosticPresentEnd();
+void DiagnosticLevel(int state, const char* name, bool inLevel);
+void InstallRuntimeDiagnostics();
 
 // ---- один общий замок: во Frida весь JS шёл под одной блокировкой (хуки в потоке игры ждали таймеры и наоборот),
 // на этом держится вся логика с общими указателями — сохраняем ту же модель ----

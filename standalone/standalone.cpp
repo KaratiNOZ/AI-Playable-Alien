@@ -7,20 +7,25 @@
 #include "game.h"
 #include "interceptor.h"
 #include "state.h"
+#include "photo_light.h"
 #include "booster_ui.h"
 #include "MinHook.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include "steam_atlas.h"
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <filesystem>
 #include <cstring>
 #include <string>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+const std::wstring& ModBase();
 
 // ============================ уровни (как GAME_LEVEL_MANAGER в DevTools) ============================
 // Менеджер: *(*(0x016f0c88) + 0x3c). +0x40 текущий уровень, +0x50 массив уровней, +0x2d0 их число;
@@ -182,6 +187,74 @@ static PresentFn s_present = nullptr;
 static IDXGISwapChain* s_sc = nullptr;
 static ID3D11Device* s_dev = nullptr;
 static ID3D11DeviceContext* s_ctx = nullptr;
+static ID3D11Texture2D* s_fogDepthCopy = nullptr;
+static ID3D11ShaderResourceView* s_fogDepthView = nullptr;
+static D3D11_TEXTURE2D_DESC s_fogDepthDesc{};
+static SRWLOCK s_fogDepthLock = SRWLOCK_INIT;
+static ms_t s_depthStamp{};
+
+void CapturePhotoFogDepth() {
+  if (!s_ctx || !s_dev) return;
+  ID3D11DepthStencilView* depth = nullptr;
+  s_ctx->OMGetRenderTargets(0, nullptr, &depth);
+  if (!depth) return;
+  D3D11_DEPTH_STENCIL_VIEW_DESC depthDesc{};
+  depth->GetDesc(&depthDesc);
+  ID3D11Resource* resource = nullptr;
+  depth->GetResource(&resource);
+  depth->Release();
+  ID3D11Texture2D* source = nullptr;
+  if (resource) {
+    resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&source));
+    resource->Release();
+  }
+  if (!source) return;
+  D3D11_TEXTURE2D_DESC desc{};
+  source->GetDesc(&desc);
+  const DXGI_FORMAT format = depthDesc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT ? DXGI_FORMAT_R24G8_TYPELESS :
+      depthDesc.Format == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_UNKNOWN;
+  if (format == DXGI_FORMAT_UNKNOWN || desc.ArraySize != 1 || desc.MipLevels != 1 ||
+      desc.SampleDesc.Count != 1 || depthDesc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D) {
+    source->Release();
+    return;
+  }
+  AcquireSRWLockExclusive(&s_fogDepthLock);
+  if (!s_fogDepthView || s_fogDepthDesc.Width != desc.Width || s_fogDepthDesc.Height != desc.Height ||
+      s_fogDepthDesc.Format != format) {
+    if (s_fogDepthView) s_fogDepthView->Release();
+    if (s_fogDepthCopy) s_fogDepthCopy->Release();
+    s_fogDepthView = nullptr;
+    s_fogDepthCopy = nullptr;
+    desc.Format = format;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.CPUAccessFlags = desc.MiscFlags = 0;
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = format == DXGI_FORMAT_R24G8_TYPELESS ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+    view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MipLevels = 1;
+    if (SUCCEEDED(s_dev->CreateTexture2D(&desc, nullptr, &s_fogDepthCopy)) &&
+        SUCCEEDED(s_dev->CreateShaderResourceView(s_fogDepthCopy, &view, &s_fogDepthView))) {
+      s_fogDepthDesc = desc;
+      Log("photo fog: depth buffer %ux%u format %d", desc.Width, desc.Height, int(depthDesc.Format));
+    }
+  }
+  if (s_fogDepthView) {
+    s_ctx->CopyResource(s_fogDepthCopy, source);
+    s_depthStamp = NowMs();
+  }
+  ReleaseSRWLockExclusive(&s_fogDepthLock);
+  source->Release();
+}
+
+static ID3D11ShaderResourceView* AcquirePhotoFogDepth() {
+  AcquireSRWLockShared(&s_fogDepthLock);
+  auto* view = NowMs() - s_depthStamp < 120 ? s_fogDepthView : nullptr;
+  if (view) view->AddRef();
+  ReleaseSRWLockShared(&s_fogDepthLock);
+  return view;
+}
+
 static HWND s_hwnd = nullptr;
 static WNDPROC s_origWndProc = nullptr;
 static bool s_show = false, s_failed = false;
@@ -218,7 +291,16 @@ static bool Swallow(UINT m, WPARAM w, LPARAM l) {
       UINT size = sizeof raw;
       if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return false;
       if (raw.header.dwType == RIM_TYPEMOUSE) {
+        if (g_photoPlacement && g_photoTransforming) {
+          const auto buttons = raw.data.mouse.usButtonFlags;
+          if (buttons & RI_MOUSE_LEFT_BUTTON_DOWN) g_photoPlacementInput.fetch_or(PlacementConfirm);
+          if (buttons & RI_MOUSE_RIGHT_BUTTON_DOWN) g_photoPlacementInput.fetch_or(PlacementCancel);
+        }
         const USHORT ups = RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP | RI_MOUSE_BUTTON_4_UP | RI_MOUSE_BUTTON_5_UP;
+        if (g_photoOn && g_photoPlacementLook && !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+          photoMouseDX += raw.data.mouse.lLastX;
+          photoMouseDY += raw.data.mouse.lLastY;
+        }
         return io.WantCaptureMouse && (raw.data.mouse.usButtonFlags & ups) == 0;
       }
       if (raw.header.dwType == RIM_TYPEKEYBOARD) {
@@ -237,10 +319,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   // клавиша меню / Insert; пока печатают в поле (поиск, имя уровня), они работают в поле, а не закрывают меню
   const bool typing = s_show && ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
   if (m == WM_KEYUP && IsMenuKey(w) && !typing) {
+    if (s_show && g_photoPlacement.exchange(false)) {
+      g_photoPlacementLook = g_photoTransforming = false;
+      return 0;
+    }
     s_show = !s_show;
     Log("меню %s", s_show ? "открыто" : "закрыто");
   }
   if (s_show && ImGui::GetCurrentContext()) {
+    if (g_photoPlacement) {
+      if ((w == VK_ESCAPE || w == VK_RETURN) && (m == WM_KEYDOWN || m == WM_KEYUP)) {
+        if (m == WM_KEYDOWN && !(l & (1L << 30))) {
+          const unsigned action = !g_photoTransforming ? PlacementReturn :
+              w == VK_ESCAPE ? PlacementCancel : PlacementConfirm;
+          g_photoPlacementInput.fetch_or(action);
+        }
+        return 0;
+      }
+      if (g_photoTransforming) {
+        if (m == WM_LBUTTONDOWN || m == WM_LBUTTONDBLCLK)
+          g_photoPlacementInput.fetch_or(PlacementConfirm);
+        if (m == WM_RBUTTONDOWN || m == WM_RBUTTONDBLCLK)
+          g_photoPlacementInput.fetch_or(PlacementCancel);
+      }
+    }
     if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
     if (Swallow(m, w, l)) return m == WM_INPUT ? DefWindowProcW(h, m, w, l) : 0;
   }
@@ -313,53 +415,202 @@ static bool InitImGui(IDXGISwapChain* sc) {
 }
 
 // ============================ меню: одно окно, слева страницы ============================
+enum { P_PHOTO = AlienMod::PP_COUNT, P_REPLAY, P_LEVELS, P_LOG, P_COUNT };
+constexpr std::array<const wchar_t*, P_COUNT> kMenuSectionKeys{
+    L"main", L"camera", L"movement", L"alien", L"attack_ai", L"facehuggers", L"vents", L"spawn",
+    L"screen", L"keys", L"mod", L"photo", L"replay", L"levels", L"log"};
+static_assert(AlienMod::PP_MOD + 1 == AlienMod::PP_COUNT);
+
+static std::wstring MenuConfig() {
+  const std::filesystem::path base(ModBase());
+  for (auto dir = base.parent_path(); !dir.empty() && dir != dir.root_path(); dir = dir.parent_path()) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(dir / L"CMakeLists.txt", ec) &&
+        std::filesystem::is_regular_file(dir / L"runUI.bat", ec))
+      return (dir / base.filename()).wstring() + L".ini";
+  }
+  return base.wstring() + L".ini";
+}
+
+static std::array<bool, P_COUNT> LoadMenuSections(const std::wstring& path) {
+  std::array<bool, P_COUNT> visible{};
+  for (int i = 0; i < P_COUNT; ++i) {
+    visible[i] = GetPrivateProfileIntW(L"menu_sections", kMenuSectionKeys[i], 1, path.c_str()) != 0;
+  }
+  return visible;
+}
+
+static void SaveMenuSection(const std::wstring& path, int page, bool visible) {
+  if (!WritePrivateProfileStringW(L"menu_sections", kMenuSectionKeys[page], visible ? L"1" : L"0", path.c_str()))
+    Log("menu: failed to save section visibility (error %lu)", GetLastError());
+}
+
+using MenuOrder = std::array<int, P_COUNT>;
+static MenuOrder LoadMenuOrder(const std::wstring& path) {
+  MenuOrder order{}, rank{};
+  for (int i = 0; i < P_COUNT; ++i) {
+    order[i] = i;
+    rank[i] = GetPrivateProfileIntW(L"menu_order", kMenuSectionKeys[i], i, path.c_str());
+  }
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank[a] < rank[b]; });
+  return order;
+}
+
+static void MoveMenuSection(MenuOrder& order, int from, int to, const std::wstring& path) {
+  const auto a = std::find(order.begin(), order.end(), from);
+  const auto b = std::find(order.begin(), order.end(), to);
+  if (a == order.end() || b == order.end() || a == b) return;
+  if (a < b) std::rotate(a, a + 1, b + 1);
+  else std::rotate(b, a, a + 1);
+  std::wstring values;
+  for (int i = 0; i < P_COUNT; ++i) {
+    values += std::wstring(kMenuSectionKeys[order[i]]) + L"=" + std::to_wstring(i);
+    values.push_back(L'\0');
+  }
+  if (!WritePrivateProfileSectionW(L"menu_order", values.c_str(), path.c_str()))
+    Log("menu: failed to save section order (error %lu)", GetLastError());
+}
+
+static void SaveMenuLayout(const std::wstring& path, const wchar_t* key, int value) {
+  if (!WritePrivateProfileStringW(L"menu_layout", key, std::to_wstring(value).c_str(), path.c_str()))
+    Log("menu: failed to save layout (error %lu)", GetLastError());
+}
+
+static bool DrawSectionSettings(const BUI::NavItem* nav, std::array<bool, P_COUNT>& visible, const std::wstring& path,
+                                int& theme) {
+  BUI::PageTitle(TR("Разделы меню", "Menu sections"), TR("выбери, что отображать слева", "choose what to show in the sidebar"),
+                 BUI::ICO_GEAR);
+  ImGui::Spacing();
+  const char* const themes[]{TR("Зелёная", "Green"), TR("Лёд", "Ice"), TR("Янтарь", "Amber"), TR("Сирень", "Lilac")};
+  const bool themeChanged = BUI::Combo(TR("Тема меню###menutheme", "Menu theme###menutheme"), &theme, themes, 4);
+  ImGui::Spacing();
+  if (BUI::Button(TR("Показать все###menuall", "Show all###menuall"), BUI::BtnGhost,
+                  std::find(visible.begin(), visible.end(), false) != visible.end())) {
+    for (int i = 0; i < P_COUNT; ++i) {
+      if (!visible[i]) SaveMenuSection(path, i, true);
+      visible[i] = true;
+    }
+  }
+  ImGui::Spacing();
+  for (int i = 0; i < P_COUNT; ++i) {
+    ImGui::PushID(i);
+    if (BUI::Toggle(nav[i].label, &visible[i])) SaveMenuSection(path, i, visible[i]);
+    ImGui::PopID();
+  }
+  return themeChanged;
+}
+
+static void DrawSectionPage(int page) {
+  if (s_devtools)
+    BUI::TextWrappedCol(BUI::P().danger, "%s",
+                        TR("Загружен старый AlienIsolation.DevTools.asi — убери его из папки игры, это второе меню.",
+                           "An old AlienIsolation.DevTools.asi is loaded — remove it from the game folder, it's a second menu."));
+  if (page < AlienMod::PP_COUNT) {
+    const AlienMod::PanelPageInfo pi = AlienMod::PanelPage(page);
+    BUI::PageTitle(pi.name, pi.sub, BUI::Icon(pi.icon));
+    AlienMod::DrawPanelPage(page);
+  } else if (page == P_PHOTO) {
+    BUI::PageTitle(TR("Фоторежим", "Photo mode"), TR("свободная камера, машинима, постобработка",
+                                                    "free camera, machinima, post-processing"), BUI::ICO_APERTURE);
+    AlienMod::DrawPhotoBody();
+  } else if (page == P_REPLAY) {
+    BUI::PageTitle(TR("Повторы", "Replay"), TR("запись сцены и просмотр с разных камер",
+                                              "record a scene and watch it from different cameras"), BUI::ICO_CAMERA);
+    AlienMod::DrawReplayBody();
+  } else if (page == P_LEVELS) {
+    BUI::PageTitle(TR("Уровни", "Levels"), TR("загрузить уровень прямо из движка", "load a level straight from the engine"),
+                   BUI::ICO_LAYERS);
+    DrawLevelsBody();
+  } else {
+    BUI::PageTitle(TR("Лог", "Log"), TR("то же, что в AlienModUI.log", "the same as in AlienModUI.log"), BUI::ICO_TERMINAL);
+    AlienMod::DrawLogBody();
+  }
+}
+
 // Оформление — booster_ui (меню друга по мотивам ZDS-Booster) в палитре терминала Seegson. Окно появляется и
 // прячется плавно, индикатор страницы скользит, разделы внутри раскрываются с анимацией
 static void DrawMain(float openT) {
-  // страницы управления (ui.cpp) + фоторежим, уровни, лог — каждая своя, чтобы не листать одну длинную простыню
-  enum { P_PHOTO = AlienMod::PP_COUNT, P_LEVELS, P_LOG, P_COUNT };
   BUI::NavItem nav[P_COUNT];
   for (int i = 0; i < AlienMod::PP_COUNT; i++) {
     const AlienMod::PanelPageInfo pi = AlienMod::PanelPage(i);
     nav[i] = { pi.name, BUI::Icon(pi.icon), pi.badge };
   }
   nav[P_PHOTO] = { TR("Фоторежим", "Photo mode"), BUI::ICO_APERTURE, photo.on ? TR("вкл", "on") : nullptr };
+  nav[P_REPLAY] = { TR("Повторы", "Replay"), BUI::ICO_CAMERA, nullptr };
   nav[P_LEVELS] = { TR("Уровни", "Levels"), BUI::ICO_LAYERS, nullptr };
   nav[P_LOG] = { TR("Лог", "Log"), BUI::ICO_TERMINAL, nullptr };
-  static int page = 0;
+  static const std::wstring config = MenuConfig();
+  static auto visible = LoadMenuSections(config);
+  static auto order = LoadMenuOrder(config);
+  static int theme = std::clamp(int(GetPrivateProfileIntW(L"menu_layout", L"theme", 0, config.c_str())), 0, 3);
+  static bool initialized = false, sizeDirty = false;
+  static ImVec2 initialSize(
+      std::clamp(int(GetPrivateProfileIntW(L"menu_layout", L"width", 900, config.c_str())), 640, 8192),
+      std::clamp(int(GetPrivateProfileIntW(L"menu_layout", L"height", 700, config.c_str())), 380, 8192));
+  static ImVec2 lastSize{};
+  if (!initialized) {
+    BUI::SetSectionConfig(config);
+    BUI::SetTheme(theme);
+    BUI::ApplyStyle();
+    initialized = true;
+  }
+  static int top = std::clamp(int(GetPrivateProfileIntW(L"menu_layout", L"tab", 0, config.c_str())), 0, 1);
+  static int page = std::clamp(int(GetPrivateProfileIntW(L"menu_layout", L"page", 0, config.c_str())), 0, P_COUNT - 1);
+  const int previousTop = top, previousPage = page;
   bool open = true;
+  bool themeChanged = false;
   char sub[128];
   snprintf(sub, sizeof sub, TR("SEEGSON TERMINAL  ·  %s / Insert — меню", "SEEGSON TERMINAL  ·  %s / Insert — menu"), MenuKeyName());
-  if (BUI::BeginWindow("###AlienPlayable", "ALIEN PLAYABLE", sub, ImVec2(900.f, 700.f), &open, openT)) {
-    BUI::Sidebar("##nav", nav, P_COUNT, &page, 190.f);
-    ImGui::PushID(page);  // independent scroll position/content history for every page
-    if (BUI::BeginContent("##page")) {
-      if (s_devtools)
-        BUI::TextWrappedCol(BUI::P().danger, "%s",
-                            TR("Загружен старый AlienIsolation.DevTools.asi — убери его из папки игры, это второе меню.",
-                               "An old AlienIsolation.DevTools.asi is loaded — remove it from the game folder, it's a second menu."));
-      if (page < AlienMod::PP_COUNT) {
-        const AlienMod::PanelPageInfo pi = AlienMod::PanelPage(page);
-        BUI::PageTitle(pi.name, pi.sub, BUI::Icon(pi.icon));
-        AlienMod::DrawPanelPage(page);
-      } else if (page == P_PHOTO) {
-        BUI::PageTitle(TR("Фоторежим", "Photo mode"), TR("свободная камера, машинима, постобработка",
-                                                        "free camera, machinima, post-processing"),
-                       BUI::ICO_APERTURE);
-        AlienMod::DrawPhotoBody();
-      } else if (page == P_LEVELS) {
-        BUI::PageTitle(TR("Уровни", "Levels"), TR("загрузить уровень прямо из движка", "load a level straight from the engine"),
-                       BUI::ICO_LAYERS);
-        DrawLevelsBody();
+  if (BUI::BeginWindow("###AlienPlayable", "ALIEN PLAYABLE", sub, initialSize, &open, openT)) {
+    const ImVec2 size = ImGui::GetWindowSize();
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && lastSize.x &&
+        (size.x != lastSize.x || size.y != lastSize.y)) sizeDirty = true;
+    if (sizeDirty && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      SaveMenuLayout(config, L"width", int(size.x));
+      SaveMenuLayout(config, L"height", int(size.y));
+      sizeDirty = false;
+    }
+    lastSize = size;
+    const char* const tabs[]{TR("Управление", "Controls"), TR("Разделы", "Sections")};
+    BUI::Segmented("##top-tabs", tabs, 2, &top, std::min(305.f, ImGui::GetContentRegionAvail().x));
+    ImGui::Spacing();
+    if (top == 1) {
+      if (ImGui::BeginChild("##section-settings", ImVec2(0.f, 0.f), false))
+        themeChanged = DrawSectionSettings(nav, visible, config, theme);
+      ImGui::EndChild();
+    } else {
+      BUI::NavItem menu[P_COUNT];
+      int pages[P_COUNT], count = 0, selected = 0;
+      for (int i : order) {
+        if (!visible[i]) continue;
+        if (i == page) selected = count;
+        pages[count] = i;
+        menu[count++] = nav[i];
+      }
+      if (!count) {
+        BUI::TextWrappedCol(BUI::P().textDim, "%s", TR("Все разделы скрыты. Их можно вернуть во вкладке «Разделы».",
+                                                    "All sections are hidden. You can restore them in the Sections tab."));
+        if (BUI::Button(TR("Настроить разделы###menuempty", "Configure sections###menuempty"), BUI::BtnTinted)) top = 1;
       } else {
-        BUI::PageTitle(TR("Лог", "Log"), TR("то же, что в AlienModUI.log", "the same as in AlienModUI.log"), BUI::ICO_TERMINAL);
-        AlienMod::DrawLogBody();
+        int moveFrom = -1, moveTo = -1;
+        BUI::Sidebar("##nav", menu, count, &selected, 190.f, &moveFrom, &moveTo);
+        if (moveFrom >= 0 && moveTo >= 0) MoveMenuSection(order, pages[moveFrom], pages[moveTo], config);
+        page = pages[selected];
+        ImGui::PushID(page);  // independent scroll position/content history for every page
+        if (BUI::BeginContent("##page")) DrawSectionPage(page);
+        BUI::EndContent();
+        ImGui::PopID();
       }
     }
-    BUI::EndContent();
-    ImGui::PopID();
   }
   BUI::EndWindow();
+  if (themeChanged) {
+    BUI::SetTheme(theme);
+    BUI::ApplyStyle();
+    SaveMenuLayout(config, L"theme", theme);
+  }
+  if (top != previousTop) SaveMenuLayout(config, L"tab", top);
+  if (page != previousPage) SaveMenuLayout(config, L"page", page);
   if (!open && s_show) {  // крестик в заголовке
     s_show = false;
     Log("меню закрыто");
@@ -435,7 +686,6 @@ static void UiShutdown() {
   Log("ImGui: menu off, Present and window procedure given back");
 }
 // ---- отладка: кадр игры в dev\shot_N.bmp (в 2 раза меньше), без меню мода ----
-const std::wstring& ModBase();
 static void CaptureFrame(ID3D11Texture2D* bb) {
   D3D11_TEXTURE2D_DESC d;
   bb->GetDesc(&d);
@@ -520,12 +770,19 @@ static void Frame(IDXGISwapChain* sc) {
   ImGui::NewFrame();
   BUI::NewFrame();
   AlienMod::SetUiInput(s_show, s_show && io.WantTextInput);
+  if (!s_show) {
+    g_photoPlacement = g_photoPlacementLook = g_photoTransforming = false;
+    g_photoPlacementInput = 0;
+  }
   AlienMod::DrawHud();
   // открытие/закрытие меню — плавно: пока прогресс не догас, окно ещё рисуется (ввод при этом уже у игры)
   const float menuT = BUI::Anim(ImGui::GetID("##menuOpen"), s_show ? 1.f : 0.f, 13.f);
   if (s_show || menuT > 0.004f) {
-    DrawMain(menuT);
-    if (s_show) AlienMod::DrawCursor();
+    if (!s_show || !AlienMod::DrawPhotoGizmoBar()) DrawMain(menuT);
+    if (s_show) {
+      AlienMod::DrawPhotoLightGizmo();
+      AlienMod::DrawCursor();
+    }
   } else if (NowMs() - s_initAt < 30000) {
     DrawWatermark();
   }
@@ -539,7 +796,7 @@ static void Frame(IDXGISwapChain* sc) {
     if (PhotoActive()) ductLift = 0.f;
     else ductLift += (wantLift - ductLift) * std::min(1.f, io.DeltaTime * 10.f);
     if (std::fabs(ductLift - wantLift) < 0.001f) ductLift = wantLift;
-    if (k > 0.001f || ductLift > 0.f) Sharpen(bb, k, ductLift);  // before UI: lift shadows only inside ducts
+    if (k > 0.001f || ductLift > 0.f || PhotoLighting::HasFog()) Sharpen(bb, k, ductLift);  // before UI: lift shadows only inside ducts
     ID3D11RenderTargetView* rtv = nullptr;  // каждый кадр заново: так не нужен хук ResizeBuffers
     if (SUCCEEDED(s_dev->CreateRenderTargetView(bb, nullptr, &rtv)) && rtv) {
       s_ctx->OMSetRenderTargets(1, &rtv, nullptr);
@@ -571,20 +828,106 @@ static ID3D11Buffer* s_shCb = nullptr;
 static ID3D11SamplerState* s_shSmp = nullptr;
 static ID3D11Texture2D* s_shCopy = nullptr;
 static ID3D11ShaderResourceView* s_shSrv = nullptr;
+static ID3D11ShaderResourceView* s_steamAtlas = nullptr;
+static bool s_steamAtlasAttempted = false;
 static D3D11_TEXTURE2D_DESC s_shDesc{};
 static bool s_shFailed = false;
+struct alignas(16) PhotoPassConstants {
+  float image[4], camera[4], forward[4], right[4], up[4], fogParams[4];
+  struct Volume { float sphere[4], tint[4], flow[4]; } fog[PhotoLighting::MaxFog];
+};
+static_assert(PhotoLighting::MaxFog == 8);
 static const char kSharpenHlsl[] =
     "struct VO { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n"
     "VO VS(uint id : SV_VertexID) { VO o; o.uv = float2((id << 1) & 2, id & 2);"
     " o.pos = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1); return o; }\n"
     "Texture2D t0 : register(t0); SamplerState s0 : register(s0);\n"
-    "cbuffer C : register(b0) { float4 p; };\n"
+    "Texture2D<float> depthTexture : register(t1);\n"
+    "Texture2D steamAtlas : register(t2);\n"
+    "struct Volume { float4 sphere; float4 tint; float4 flow; };\n"
+    "cbuffer C : register(b0) { float4 p, camera, forward, right, up, fogParams; Volume fog[8]; };\n"
+    "float SteamOpacity(Volume v, float3 ray, float scene, float nearZ) {"
+    " float3 q = v.sphere.xyz - camera.xyz, axis = v.flow.xyz;"
+    " float size = v.sphere.w, bound = size * 1.30;"
+    " float3 mid = q + axis * (size * 0.60);"
+    " float along = dot(mid,ray);"
+    " if (along+bound <= nearZ || along-bound >= scene || dot(mid,mid)-along*along >= bound*bound) return 0;"
+    " float3 lateral = normalize(cross(abs(axis.y) < 0.95 ? float3(0,1,0) : float3(1,0,0),axis));"
+    " float3 vertical = cross(axis,lateral);"
+    " float3 viewRight = normalize(right.xyz), viewUp = normalize(up.xyz);"
+    " float depthFactor = dot(ray,forward.xyz), transmittance = 1;"
+    " [loop] for (int j = 0; j < 24; ++j) {"
+    "  float f = float(j), sequence = (v.flow.w + f * 0.50) / 12;"
+    "  float age = frac(sequence), seed = frac((f+floor(sequence)*23.39)*0.618034);"
+    "  float travel = 0.67*(1-exp(-36*age)) + 0.48*age;"
+    "  float angle = seed*6.283185, spread = (0.02+0.27*age)*(0.40+0.60*frac(seed*17.93));"
+    "  float3 center = q + size*(axis*travel + (lateral*cos(angle)+vertical*sin(angle))*spread);"
+    "  float radius = size*lerp(0.05,0.50,age);"
+    "  float at = dot(center,forward.xyz) / max(0.01,depthFactor);"
+    "  if (at <= nearZ || at >= scene) continue;"
+    "  float3 delta = ray*at-center;"
+    "  float2 sprite = float2(dot(delta,viewRight), -dot(delta,viewUp))/radius;"
+    "  if (dot(sprite,sprite) >= 1) continue;"
+    "  float2 twist = float2(cos(angle),sin(angle));"
+    "  sprite = float2(dot(sprite,twist),dot(sprite,float2(-twist.y,twist.x)));"
+    "  float frame = floor(frac(age*2 + seed)*16);"
+    "  float2 cell = float2(fmod(frame,4),floor(frame*0.25));"
+    "  float2 tile = (cell*256 + (sprite*0.5+0.5)*255 + 0.5) / 1024;"
+    "  float fade = saturate(age*10)*saturate((1-age)*5)*saturate((scene-at)/max(0.02,radius));"
+    "  float alpha = steamAtlas.SampleLevel(s0,tile,0).a * fade * saturate(1-dot(sprite,sprite));"
+    "  transmittance *= 1-saturate(alpha*v.tint.w*0.36);"
+    " }"
+    " return -log(max(0.0001,transmittance));"
+    "}\n"
+    "float3 ApplyFog(float3 c, float2 uv) {"
+    " float2 ndc = uv * float2(2, -2) + float2(-1, 1);"
+    " float3 d = normalize(forward.xyz + ndc.x * right.xyz + ndc.y * up.xyz);"
+    " float z = depthTexture.Sample(s0, uv);"
+    " float nearZ = fogParams.x, farZ = fogParams.y;"
+    " float scene = (nearZ * farZ) / max(nearZ, farZ - z*(farZ-nearZ));"
+    " scene /= max(0.01, dot(d, forward.xyz));"
+    " float extinction = 0; float3 tint = 0;"
+    " [loop] for (int v = 0; v < (int)camera.w; ++v) {"
+    "  if (((uint)fogParams.z & (1u << (uint)v)) != 0) {"
+    "   if (fogParams.w > 0) {"
+    "    float steam = SteamOpacity(fog[v],d,scene,nearZ);"
+    "    tint += steam*fog[v].tint.rgb; extinction += steam;"
+    "   }"
+    "   continue;"
+    "  }"
+    "  float3 axis = fog[v].flow.xyz;"
+    "  float3 q = fog[v].sphere.xyz - camera.xyz;"
+    "  float3 qe = q - axis * (dot(q,axis)*0.39);"
+    "  float3 de = d - axis * (dot(d,axis)*0.39);"
+    "  float dd = dot(de,de), along = dot(qe,de)/dd;"
+    "  float r2 = fog[v].sphere.w*fog[v].sphere.w;"
+    "  float radial = max(0, dot(qe,qe)-along*along*dd);"
+    "  if (radial >= r2) continue;"
+    "  float h = sqrt((r2-radial)/dd);"
+    "  float a = max(nearZ,along-h), b = min(scene,along+h);"
+    "  if (b <= a) continue;"
+    "  float stepSize = (b-a)/7, contribution = 0;"
+    "  [unroll] for (int j=0; j<7; ++j) {"
+    "   float ray = a+(j+0.5)*stepSize;"
+    "   float3 p = ray*d-q;"
+    "   float3 flow = p + axis*fog[v].flow.w;"
+    "   float n = sin(dot(flow,float3(2.5,3.1,1.6)) + 1.1*sin(dot(flow,float3(-2.6,1.4,1.9))));"
+    "   float n2 = sin(dot(flow,float3(-4.8,3.9,5.7))+1.8*n);"
+    "   float edge = saturate(1-(radial+dd*(ray-along)*(ray-along))/r2);"
+    "   contribution += edge*saturate(0.55+0.34*n+0.19*n2);"
+    "  }"
+    "  contribution *= stepSize*fog[v].tint.w*1.6;"
+    "  tint += contribution*fog[v].tint.rgb; extinction += contribution;"
+    " }"
+    " return lerp(c,tint/max(0.0001,extinction),1-exp(-extinction));"
+    "}\n"
     "float4 PS(VO i) : SV_Target { float3 c = t0.Sample(s0, i.uv).rgb;"
     " float3 n = t0.Sample(s0, i.uv + float2(p.y, 0)).rgb + t0.Sample(s0, i.uv - float2(p.y, 0)).rgb"
     " + t0.Sample(s0, i.uv + float2(0, p.z)).rgb + t0.Sample(s0, i.uv - float2(0, p.z)).rgb;"
     " float3 d = c - n * 0.25; d = clamp(d, -0.2, 0.2);"
     " c = saturate(c + d * p.x);"
-    " if (p.w > 0) { float3 lit = sqrt(c) * 0.95; c = lerp(c, lit, p.w); }"
+    " if (p.w > 0) { float3 lit = sqrt(c) * 0.95 + 0.05; c = lerp(c, lit, p.w); }"
+    " if (camera.w > 0) c = ApplyFog(c, i.uv);"
     " return float4(saturate(c), 1); }\n";
 static DXGI_FORMAT ViewFormat(DXGI_FORMAT f) {
   switch (f) {
@@ -622,7 +965,7 @@ static bool SharpenInit() {
   bool ok = SUCCEEDED(s_dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &s_shVs)) &&
             SUCCEEDED(s_dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &s_shPs));
   vs->Release(), ps->Release();
-  D3D11_BUFFER_DESC bd{ 16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+  D3D11_BUFFER_DESC bd{ sizeof(PhotoPassConstants), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
   ok = ok && SUCCEEDED(s_dev->CreateBuffer(&bd, nullptr, &s_shCb));
   D3D11_SAMPLER_DESC sd{};
   sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
@@ -634,10 +977,45 @@ static bool SharpenInit() {
   Log("sharpen: ready");
   return true;
 }
+static void LoadSteamAtlas() {
+  if (s_steamAtlasAttempted) return;
+  s_steamAtlasAttempted = true;
+  wchar_t executable[32768];
+  const DWORD n = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
+  if (!n || n >= std::size(executable)) return;
+  const auto bytes = SteamAtlas::Read(std::filesystem::path(executable).parent_path());
+  if (bytes.empty()) {
+    Log("photo steam: game texture FX_Muzzle_smoke_anim_2 not found");
+    return;
+  }
+  D3D11_TEXTURE2D_DESC d{};
+  d.Width = d.Height = SteamAtlas::Size;
+  d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+  d.Format = DXGI_FORMAT_BC7_UNORM;
+  d.Usage = D3D11_USAGE_IMMUTABLE;
+  d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  const D3D11_SUBRESOURCE_DATA upload{bytes.data(), SteamAtlas::Size * 4, 0};
+  ID3D11Texture2D* texture = nullptr;
+  if (SUCCEEDED(s_dev->CreateTexture2D(&d, &upload, &texture))) {
+    s_dev->CreateShaderResourceView(texture, nullptr, &s_steamAtlas);
+    texture->Release();
+  }
+  Log("photo steam: FX_Muzzle_smoke_anim_2 %s", s_steamAtlas ? "ready" : "D3D11 upload failed");
+}
+
 static void SharpenRelease() {
+  if (s_steamAtlas) s_steamAtlas->Release(), s_steamAtlas = nullptr;
+  s_steamAtlasAttempted = false;
   for (IUnknown* o : std::initializer_list<IUnknown*>{ s_shVs, s_shPs, s_shCb, s_shSmp, s_shSrv, s_shCopy })
     if (o) o->Release();
   s_shVs = nullptr, s_shPs = nullptr, s_shCb = nullptr, s_shSmp = nullptr, s_shSrv = nullptr, s_shCopy = nullptr;
+  AcquireSRWLockExclusive(&s_fogDepthLock);
+  if (s_fogDepthView) s_fogDepthView->Release();
+  if (s_fogDepthCopy) s_fogDepthCopy->Release();
+  s_fogDepthView = nullptr;
+  s_fogDepthCopy = nullptr;
+  s_depthStamp = 0;
+  ReleaseSRWLockExclusive(&s_fogDepthLock);
 }
 static void Sharpen(ID3D11Texture2D* bb, float k, float ductLift) {
   D3D11_TEXTURE2D_DESC d;
@@ -663,12 +1041,51 @@ static void Sharpen(ID3D11Texture2D* bb, float k, float ductLift) {
   D3D11_RENDER_TARGET_VIEW_DESC rd{};
   rd.Format = ViewFormat(d.Format), rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
   if (FAILED(s_dev->CreateRenderTargetView(bb, &rd, &rtv)) || !rtv) return;
+  const auto fog = PhotoLighting::CaptureFog();
+  ID3D11ShaderResourceView* depth = fog.count ? AcquirePhotoFogDepth() : nullptr;
+  unsigned steamMask = 0;
+  for (unsigned i = 0; i < fog.count; ++i)
+    if (fog.volumes[i].steam) steamMask |= 1u << i;
+  if (steamMask && depth) LoadSteamAtlas();
+  if (!depth && k <= .001f && ductLift <= 0.f) { rtv->Release(); return; }
   s_ctx->CopyResource(s_shCopy, bb);
   D3D11_MAPPED_SUBRESOURCE m;
   if (SUCCEEDED(s_ctx->Map(s_shCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-    float* f = static_cast<float*>(m.pData);
-    f[0] = k * 1.5f, f[1] = 1.f / float(d.Width), f[2] = 1.f / float(d.Height), f[3] = ductLift;
+    PhotoPassConstants data{};
+    data.image[0] = k * 1.5f; data.image[1] = 1.f / float(d.Width);
+    data.image[2] = 1.f / float(d.Height); data.image[3] = ductLift;
+    if (depth) {
+      const auto put = [](float* to, V3 v, float factor = 1.f) {
+        to[0] = v.x * factor; to[1] = v.y * factor; to[2] = v.z * factor;
+      };
+      put(data.camera, fog.position);
+      data.camera[3] = float(fog.count);
+      put(data.forward, fog.forward);
+      put(data.right, fog.right, fog.halfFov * float(d.Width) / d.Height);
+      put(data.up, fog.up, fog.halfFov);
+      data.fogParams[0] = fog.nearPlane;
+      data.fogParams[1] = fog.farPlane;
+      data.fogParams[2] = float(steamMask);
+      data.fogParams[3] = s_steamAtlas ? 1.f : 0.f;
+      for (unsigned i = 0; i < fog.count; ++i) {
+        const auto& v = fog.volumes[i];
+        put(data.fog[i].sphere, v.position);
+        data.fog[i].sphere[3] = v.radius;
+        std::copy_n(v.color, 3, data.fog[i].tint);
+        data.fog[i].tint[3] = v.density;
+        const float pitch = v.rotation.x, yaw = v.rotation.y;
+        const V3 axis = v.steam ? V3{std::cos(pitch)*std::sin(yaw), std::sin(pitch), std::cos(pitch)*std::cos(yaw)} :
+                                 PhotoLighting::ObjectUp(v.rotation);
+        put(data.fog[i].flow, axis);
+        data.fog[i].flow[3] = v.flowPhase;
+      }
+    }
+    std::memcpy(m.pData, &data, sizeof data);
     s_ctx->Unmap(s_shCb, 0);
+  } else {
+    if (depth) depth->Release();
+    rtv->Release();
+    return;
   }
   // сохранить то, что трогаем (ImGui дальше сохраняет уже наше состояние — возвращаем игре её собственное)
   ID3D11RenderTargetView* oRtv[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -686,8 +1103,8 @@ static void Sharpen(ID3D11Texture2D* bb, float k, float ductLift) {
   ID3D11DepthStencilState* oDs = nullptr;
   UINT oRef = 0;
   s_ctx->OMGetDepthStencilState(&oDs, &oRef);
-  ID3D11ShaderResourceView* oSrv = nullptr;
-  s_ctx->PSGetShaderResources(0, 1, &oSrv);
+  ID3D11ShaderResourceView* oSrv[3]{};
+  s_ctx->PSGetShaderResources(0, 3, oSrv);
   ID3D11SamplerState* oSmp = nullptr;
   s_ctx->PSGetSamplers(0, 1, &oSmp);
   ID3D11Buffer* oCb = nullptr;
@@ -717,19 +1134,20 @@ static void Sharpen(ID3D11Texture2D* bb, float k, float ductLift) {
   s_ctx->VSSetShader(s_shVs, nullptr, 0);
   s_ctx->GSSetShader(nullptr, nullptr, 0);
   s_ctx->PSSetShader(s_shPs, nullptr, 0);
-  s_ctx->PSSetShaderResources(0, 1, &s_shSrv);
+  ID3D11ShaderResourceView* inputs[]{s_shSrv, depth, s_steamAtlas};
+  s_ctx->PSSetShaderResources(0, 3, inputs);
   s_ctx->PSSetSamplers(0, 1, &s_shSmp);
   s_ctx->PSSetConstantBuffers(0, 1, &s_shCb);
   s_ctx->Draw(3, 0);
-  ID3D11ShaderResourceView* none = nullptr;
-  s_ctx->PSSetShaderResources(0, 1, &none);
+  ID3D11ShaderResourceView* none[3]{};
+  s_ctx->PSSetShaderResources(0, 3, none);
 
   s_ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oRtv, oDsv);
   s_ctx->RSSetViewports(nvp, oVp);
   s_ctx->RSSetState(oRs);
   s_ctx->OMSetBlendState(oBs, oBf, oMask);
   s_ctx->OMSetDepthStencilState(oDs, oRef);
-  s_ctx->PSSetShaderResources(0, 1, &oSrv);
+  s_ctx->PSSetShaderResources(0, 3, oSrv);
   s_ctx->PSSetSamplers(0, 1, &oSmp);
   s_ctx->PSSetConstantBuffers(0, 1, &oCb);
   s_ctx->PSSetShader(oPs, oPsI, nPsI);
@@ -743,7 +1161,8 @@ static void Sharpen(ID3D11Texture2D* bb, float k, float ductLift) {
   if (oRs) oRs->Release();
   if (oBs) oBs->Release();
   if (oDs) oDs->Release();
-  if (oSrv) oSrv->Release();
+  for (auto* resource : oSrv) if (resource) resource->Release();
+  if (depth) depth->Release();
   if (oSmp) oSmp->Release();
   if (oCb) oCb->Release();
   if (oPs) oPs->Release();
@@ -758,12 +1177,18 @@ static void Sharpen(ID3D11Texture2D* bb, float k, float ductLift) {
 }
 
 static HRESULT __stdcall HookPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+  DiagnosticPresentBegin();
   Frame(sc);
-  return s_present(sc, sync, flags);
+  const HRESULT result = s_present(sc, sync, flags);
+  DiagnosticPresentEnd();
+  return result;
 }
 static HRESULT __stdcall VtPresent(IDXGISwapChain* sc, UINT sync, UINT flags) {
+  DiagnosticPresentBegin();
   Frame(sc);
-  return s_vtOrig(sc, sync, flags);
+  const HRESULT result = s_vtOrig(sc, sync, flags);
+  DiagnosticPresentEnd();
+  return result;
 }
 
 // адрес Present — из vtable временного swapchain на скрытом окне
