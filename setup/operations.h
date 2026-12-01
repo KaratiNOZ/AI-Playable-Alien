@@ -97,6 +97,13 @@ static std::vector<FileEntry> FilesFor(const std::wstring& game, unsigned compon
     const auto levels = operation == Operation::Restore ? LevelFiles(installed, L"COMMANDS.PAK.alienmod.bak") :
                                                          LevelFiles(package, L"COMMANDS.PAK");
     for (const auto& level : levels) {
+      if (operation != Operation::Restore && level.compare(0, 5, L"\\DLC\\") == 0) {
+        // An uninstalled DLC contributes no files. If its map directory is
+        // present, keep the normal missing-file and backup checks.
+        const auto directory = (fs::path(installed + level + L"COMMANDS.PAK")).parent_path().parent_path();
+        std::error_code error;
+        if (fs::status(directory, error).type() == fs::file_type::not_found) continue;
+      }
       const auto target = installed + level + L"COMMANDS.PAK";
       files.push_back({package + level + L"COMMANDS.PAK", target, {}, target + L".alienmod.bak", true});
     }
