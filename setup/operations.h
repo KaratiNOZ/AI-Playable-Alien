@@ -119,6 +119,11 @@ static bool MatchesPackageBase(const std::wstring& original, const std::wstring&
       a.compare(0, 12, b, 0, 12) == 0 && a.compare(28, a.size() - 28, b, 28, a.size() - 28) == 0;
 }
 
+static bool MatchesInstalledPackage(const FileEntry& file) {
+  // An installed extension of this exact package already contains its changes.
+  return SameFile(file.source, file.target) || (file.level && MatchesPackageBase(file.source, file.target));
+}
+
 static DWORD ReplaceFileFrom(const std::wstring& source, const std::wstring& target) {
   // Stage next to the target, so a failed copy leaves the existing file intact.
   wchar_t temporary[MAX_PATH]{};
@@ -184,7 +189,9 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
       if (!Exists(path)) report.Add(RES_NO_SOURCE, text(Text::FileMissing) + L"\r\n" + path);
     }
   }
-  for (const auto& file : files) {
+  std::vector<bool> installed(files.size());
+  for (size_t i = 0; i < files.size(); ++i) {
+    const auto& file = files[i];
     if (!restore && !Exists(file.source)) report.Add(RES_NO_SOURCE, text(Text::FileMissing) + L"\r\n" + file.source);
     if (!Exists(file.target)) report.Add(RES_FAIL, text(Text::FileMissing) + L"\r\n" + file.target);
     if (restore && !Exists(file.backup) && !Exists(file.original))
@@ -192,13 +199,13 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
     if (restore && file.level && Exists(file.target) && !SameFile(file.backup, file.target) &&
         !MatchesPackageBase(file.backup, file.target))
       report.Add(RES_FAIL, text(Text::NoBackup) + L"\r\n" + file.backup + L"\r\n" + file.target);
-    if (!restore && !verify && file.level && Exists(file.source) && Exists(file.target)) {
-      const bool current = SameFile(file.target, file.source);
+    if (!restore && Exists(file.source) && Exists(file.target)) installed[i] = MatchesInstalledPackage(file);
+    if (!restore && !verify && file.level && !installed[i] && Exists(file.source) && Exists(file.target)) {
       const bool backedUp = Exists(file.backup);
       const bool stock = MatchesPackageBase(file.target, file.source);
       const bool usableBackup = backedUp && MatchesPackageBase(file.backup, file.source);
       if ((!stock && !usableBackup) || (backedUp && !usableBackup) ||
-          (!current && !stock && !MatchesPackageBase(file.backup, file.target)))
+          (!stock && !MatchesPackageBase(file.backup, file.target)))
         report.Add(RES_FAIL, text(Text::NoBackup) + L"\r\n" + file.target + L"\r\n" +
             file.source + L"\r\n" + file.backup);
     }
@@ -216,11 +223,13 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
 
   if (!restore && !verify) {
     progress(Text::Backup, 8);
-    for (const auto& file : files)
-      if (!Exists(file.backup)) {
+    for (size_t i = 0; i < files.size(); ++i) {
+      const auto& file = files[i];
+      if (!installed[i] && !Exists(file.backup)) {
         const auto& original = Exists(file.original) && !SameFile(file.target, file.original) ? file.original : file.target;
         if (!copy(original, file.backup)) return report;
       }
+    }
   }
   const Text phase = verify ? Text::Checking : restore ? Text::Restoring : Text::Writing;
   std::vector<std::unique_ptr<PreviousFile>> changes;
@@ -241,6 +250,7 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
   for (size_t i = 0; i < files.size(); ++i) {
     progress(phase, 20 + int(i * 65 / files.size()));
     const auto& file = files[i];
+    if (!restore && installed[i]) continue;
     const auto& source = restore ? (Exists(file.backup) ? file.backup : file.original) : file.source;
     if (SameFile(source, file.target)) continue;
     if (!verify) {
