@@ -15,6 +15,7 @@ const std::wstring& ModBase();  // runtime.cpp
 bool RuntimeInit();
 void StartScheduler();
 void InstallUi();
+void InstallQuickSave();
 
 // ---- временный probe: какие анимационные параметры и на каком объекте ставит игра ----
 // AnimSetParams thiscall(аним+0x50, &описания, n); описание 0x20 байт, имя — C-строка по +0x14.
@@ -236,7 +237,8 @@ static DWORD WINAPI InitThread(LPVOID) {
   InstallInputBlock();
   InstallMp();
   InstallPuppet();
-  // Multiplayer screens remain in gamemenu.cpp for future work; no UI hooks for now.
+  InstallQuickSave();
+  InstallGameMenu();
   InstallUi();
   if (s_extraInstall) s_extraInstall();
   InstallReload();  // узлы и камера от прошлой версии (если её отцепили посреди уровня)
@@ -251,7 +253,7 @@ static DWORD WINAPI InitThread(LPVOID) {
   // прошлая версия узлы не передала — внедрили посреди уровня с нуля: найти уже созданные деревья в памяти
   // (из главного меню ничего не найдётся, узлы потом покажет фабрика при загрузке уровня)
   JsLock();
-  const bool need = multi[G_ARROW].empty() && !HugHasGates();
+  const bool need = multi[G_ARROW].empty() || !HugHasGates();
   JsUnlock();
   if (need) ScanExistingTrees();
   return 0;

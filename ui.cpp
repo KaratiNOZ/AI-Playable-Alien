@@ -1190,6 +1190,56 @@ static void CaptureTick() {  // поток рендера, каждый кадр
 
 static void DrawPhotoFrame(const Snap& s);
 static void DrawAlienHud(const Snap& s);
+static std::atomic<bool> s_lobbyIdInput{ false };
+
+void RequestLobbyIdInput() { s_lobbyIdInput = true; }
+void CancelLobbyIdInput() { s_lobbyIdInput = false; }
+bool LobbyIdInputActive() { return s_lobbyIdInput.load(); }
+
+void DrawLobbyIdInput() {
+  const char* title = TR("Присоединиться###lobbyIdInput", "Join###lobbyIdInput");
+  static char value[64]{};
+  static const char* error = nullptr;
+  static bool focus = false;
+  const bool active = LobbyIdInputActive();
+  if (!active && !ImGui::IsPopupOpen(title)) return;
+  const bool opening = active && !ImGui::IsPopupOpen(title);
+  if (opening) {
+    value[0] = 0;
+    error = nullptr;
+    focus = true;
+    ImGui::OpenPopup(title);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  }
+  if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) return;
+  ImGui::TextUnformatted(TR("Введите ID лобби", "Enter lobby ID"));
+  ImGui::SetNextItemWidth(290.0f);
+  if (focus) ImGui::SetKeyboardFocusHere(), focus = false;
+  const bool enter = ImGui::InputTextWithHint("##lobbyId", "ID_LOBBY", value, sizeof value, ImGuiInputTextFlags_EnterReturnsTrue);
+  if (ImGui::IsItemEdited()) error = nullptr;
+  if (error) BUI::TextCol(BUI::P().warning, "%s", error);
+  const bool connect = ImGui::Button(TR("Подключиться", "Join")) || enter;
+  ImGui::SameLine();
+  const bool cancel = ImGui::Button(TR("Отмена", "Cancel")) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (active && connect && !cancel) {
+    const size_t digits = strspn(value, "0123456789");
+    const bool numeric = digits && digits <= 17 && !value[digits] && strspn(value, "0") != digits;
+    const uint64_t id = numeric ? MpParseId(value) : 0;
+    if (!id) error = TR("Введите корректный ID лобби.", "Enter a valid lobby ID.");
+    else if (id == MpSnapshot().me) error = TR("Это ваш собственный ID.", "This is your own ID.");
+    else {
+      MpCmd(MPA_CONNECT, 0, id);
+      CancelLobbyIdInput();
+    }
+    if (error) focus = true;
+  }
+  if (!LobbyIdInputActive() || cancel) {
+    CancelLobbyIdInput();
+    ImGui::CloseCurrentPopup();
+  }
+  ImGui::EndPopup();
+}
+
 void DrawHud() {
   CaptureTick();
   HudKeys();
@@ -1483,6 +1533,12 @@ static bool AiSegmented(const char* id, int* mode, const char* ru1, const char* 
 
 static void DrawKeys() {
   s_keysFrame = ImGui::GetFrameCount();
+  if (QuickSaveEnabled()) {
+    BUI::Hint("%s", TR("F5 сохраняет, F6 загружает быстрый слот за Аманду. "
+                       "Назначенные на F5 и F6 действия мода теперь требуют Shift.",
+                       "F5 saves and F6 loads the quick slot as Amanda. "
+                       "Other mod actions assigned to F5 and F6 now require Shift."));
+  }
   struct ActInfo { int act; const char* what; bool main; };
   const ActInfo kActs[] = {
     { K_SWAP, TR("Играть за Чужого / вернуться к Аманде", "Play as the Alien / back to Amanda"), true },
@@ -2013,8 +2069,9 @@ static void PageVents(const Snap& s) {
     if (BUI::Toggle(TR("Ползти по вентиляции, не входя в неё###crawl", "Vent crawl without entering a vent###crawl"), &crawl))
       Push(C_VENT_CRAWL, crawl ? 1 : 0);
     BUI::PopDisabled();
-    Tip(TR("F6 — включить или выключить ползание по полу. Чужой остаётся в комнате.",
-           "F6 toggles floor crawling. The Alien stays in the room."));
+    Tip(QuickSaveEnabled() ?
+      TR("Shift+F6 включает или выключает ползание по полу.", "Shift+F6 toggles floor crawling.") :
+      TR("F6 включает или выключает ползание по полу.", "F6 toggles floor crawling."));
   }
   bool autoOut = s.autoOut;
   if (BUI::Toggle(TR("Сразу выводить Чужого после загрузки уровня###ao", "Bring the Alien out right after a level loads###ao"), &autoOut))
@@ -3879,8 +3936,8 @@ void DrawPhotoBody() {
   if (Section(TR("Время###ptime", "Time###ptime"), true, TR("стоп-кадр и слоу-мо", "freeze and slow motion"), BUI::ICO_GEAR)) {
     bool fr = s.freeze;
     if (BUI::Toggle(TR("Остановить время###pfr", "Freeze time###pfr"), &fr, nullptr, "X")) Push(C_FREEZE, fr ? 1 : 0);
-    Tip(TR("Анимации, ИИ и физика замирают, камера летает. Работает, пока включён фоторежим.",
-           "Animations, AI and physics freeze, the camera still flies. Works while photo mode is on."));
+    Tip(TR("В одиночном фоторежиме анимации, ИИ и физика замирают, камера летает.",
+           "In single-player photo mode, animations, AI and physics freeze while the camera still flies."));
     if (s.photoOn) {
       if (s.timeLive < 0.001f) BUI::TextCol(pal.warning, "%s", TR("время стоит", "time stopped"));
       else BUI::Hint(TR("время ×%.2f", "time ×%.2f"), s.timeLive);

@@ -71,6 +71,10 @@ bool ApiNetworkEffective() {
   return o >= 0 ? o != 0 : MpAlienGameplay();
 }
 
+bool ApiNetworkMatchActive() {
+  return s_netOverride.load() == 1 || MpMatchActive();
+}
+
 // Из OnGameFrame (поток игры, после JsUnlock): переходы состояния → события, зеркало имени уровня.
 void ApiGameTick() {
   if (!g_modActive.load()) return;
@@ -179,9 +183,7 @@ __declspec(dllexport) int32_t AlienModSetActionsAllowed(int32_t on) {
 }
 
 __declspec(dllexport) int32_t AlienModSetMpEnabled(int32_t on) {
-  const int32_t prev = MpDisabled() ? 0 : 1;
-  MpSetDisabled(on == 0);
-  return prev;
+  return MpSetDisabled(on == 0) ? 0 : 1;
 }
 
 }  // extern "C"

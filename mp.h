@@ -15,7 +15,7 @@ struct MpTrig {
   std::string kind;     // тип сущности: VA её vtable (RTTI у итоговых vtable нет) — только у своих
 };
 
-struct MpFriend { uint64_t id = 0; std::string name; };  // друг из Steam, который сейчас в Alien: Isolation
+struct MpFriend { uint64_t id = 0; std::string name; bool lobbyOpen = false; };
 
 enum MpRole { MP_OFF = 0, MP_HOST = 1, MP_CLIENT = 2 };
 // за кого играет игрок — и клиент, и хост (выбирает до начала; после загрузки уровня мод сам отдаёт ему управление).
@@ -90,6 +90,7 @@ constexpr int kMpSkinCount = 13;
 const char* MpSkinName(int i);
 
 MpSnap MpSnapshot();
+void MpOpenInviteOverlay();
 // действия из меню — прямо из потока рендера: всё состояние мультиплеера под своим маленьким замком, общий замок
 // и функции игры здесь не нужны
 enum MpAction {
@@ -118,6 +119,7 @@ enum MpAction {
   MPA_GHOST = 24,        // arg — «зеркало»: своё тело куклой впереди себя (проверка без второго игрока)
   MPA_MISSION = 25,      // хост: arg — миссия кампании 1..19
   MPA_MYCHAR = 26,       // arg — мой персонаж в выживании 1..9
+  MPA_INVITE = 27,       // хост: id — друг Steam, которому отправляем приглашение
 };
 bool MpGameMenuOn();   // gamemenu.cpp: вставлять ли пункт в меню игры
 // в игре по сети играю не человеком и персонажа уже получил — переключиться на Аманду нельзя (B, «вернуть Аманде»)
@@ -125,7 +127,7 @@ bool MpAvatarLocked();
 bool MpAlienGameplay();  // active network match, local player controls the Alien
 bool MpMatchActive();
 bool MpDisabled();             // встроенный MP выключен: takeover внешним модом или [mp] enabled=0
-void MpSetDisabled(bool off);  // true: выключить (сначала graceful BYE/KICK пирам); false: включить (роль остаётся off)
+bool MpSetDisabled(bool off);  // Returns the previous disabled flag. Re-enabling leaves the role off.
 int MpRole();                  // атомик роли для снапшота публичного API (alienmod_api.h)
 int MpState();
 void MpRequestRetreat(uint64_t alienOwner);  // native retreat gauge reached on a local replica

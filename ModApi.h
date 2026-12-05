@@ -22,6 +22,10 @@ namespace AlienMod
 	// окна мода в ImGui (зовутся внутри кадра ImGui, между NewFrame и Render)
 	void DrawPanel(bool* open);  // «Alien Playable — управление»
 	void DrawHud();              // маленький статус поверх игры (вместо старого окна-оверлея)
+	void RequestLobbyIdInput();
+	void CancelLobbyIdInput();
+	bool LobbyIdInputActive();
+	void DrawLobbyIdInput();
 	void DrawLog(bool* open);    // лог мода (то же, что пишется в AlienMod.log)
 
 	bool HudEnabled();

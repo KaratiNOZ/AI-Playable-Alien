@@ -73,7 +73,8 @@ Gagen's Playable Alien is a mod that lets you take control of different creature
 | **Z (hold)** | Turn towards camera crosshair |
 | **G** | Alien voice |
 | **H** | Switch to Facehugger / Android |
-| **F6** | Toggle floor crawling |
+| **F5 / F6** | Quick save / load as Amanda in single-player (Steam, same level) |
+| **Shift+F6** | Toggle floor crawling (F6 on builds without quick saves) |
 | **F (hold)** | Inspect an item or hiding place |
 | **M** | Enter or leave a ceiling vent ambush |
 | **F9** | Photo mode |
@@ -147,7 +148,8 @@ Gagen's Playable Alien — мод, позволяющий управлять р�
 | **Z (удерживать)** | Поворот в сторону прицела камеры |
 | **G** | Голос Чужого |
 | **H** | Переключение на Лицехвата / Андроида |
-| **F6** | Включить / выключить ползание по полу |
+| **F5 / F6** | Быстрое сохранение / загрузка за Аманду (Steam, одиночная игра, тот же уровень) |
+| **Shift+F6** | Включить или выключить ползание по полу (F6 в сборках без быстрых сохранений) |
 | **F (удерживать)** | Осмотр предмета или укрытия |
 | **M** | Занять или покинуть засаду в потолочной шахте |
 | **F9** | Фоторежим |

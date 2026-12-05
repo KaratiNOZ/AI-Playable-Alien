@@ -114,11 +114,14 @@ void InstallReload() {
   CloseHandle(m);
 }
 
+bool QuickSaveQuiesce();
+
 namespace AlienMod {
 
 bool Unloaded() { return s_state == 2; }
 
 bool Unload() {
+  if (!::QuickSaveQuiesce()) return false;
   int expect = 0;
   if (!s_state.compare_exchange_strong(expect, 1)) return false;  // уже отцепляется / отцеплен
   Interceptor::IgnoreCurrentThread();
@@ -142,6 +145,7 @@ bool Unload() {
     s_state = 0;
     return false;
   }
+  GameMenuPrepareUnload();
   if (!StopScheduler()) Log("unload: the scheduler didn't stop in time");
   MpShutdown();
 

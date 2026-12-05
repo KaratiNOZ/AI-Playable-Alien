@@ -277,15 +277,15 @@ static const char* MenuKeyName() {
   }
   return name;
 }
-static bool Swallow(UINT m, WPARAM w, LPARAM l) {
+static bool Swallow(UINT m, WPARAM w, LPARAM l, bool lobbyInput) {
   const ImGuiIO& io = ImGui::GetIO();
   switch (m) {
     case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK:
     case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
-      return io.WantCaptureMouse || GameInputBlocked();  // за Чужого клик мимо окна меню — не Аманде
+      return lobbyInput || io.WantCaptureMouse || GameInputBlocked();  // за Чужого клик мимо окна меню — не Аманде
     case WM_KEYDOWN: case WM_CHAR:
-      return io.WantCaptureKeyboard && w != VK_ESCAPE && !IsMenuKey(w) && w != VK_F12 && w != VK_SNAPSHOT;
+      return (lobbyInput || (io.WantCaptureKeyboard && w != VK_ESCAPE && !IsMenuKey(w))) && w != VK_F12 && w != VK_SNAPSHOT;
     case WM_INPUT: {
       RAWINPUT raw{};
       UINT size = sizeof raw;
@@ -301,11 +301,11 @@ static bool Swallow(UINT m, WPARAM w, LPARAM l) {
           photoMouseDX += raw.data.mouse.lLastX;
           photoMouseDY += raw.data.mouse.lLastY;
         }
-        return io.WantCaptureMouse && (raw.data.mouse.usButtonFlags & ups) == 0;
+        return (lobbyInput || io.WantCaptureMouse) && (raw.data.mouse.usButtonFlags & ups) == 0;
       }
       if (raw.header.dwType == RIM_TYPEKEYBOARD) {
         USHORT vk = raw.data.keyboard.VKey;
-        return io.WantCaptureKeyboard && !(raw.data.keyboard.Flags & RI_KEY_BREAK) && vk != VK_ESCAPE && !IsMenuKey(vk) &&
+        return (lobbyInput || (io.WantCaptureKeyboard && vk != VK_ESCAPE && !IsMenuKey(vk))) && !(raw.data.keyboard.Flags & RI_KEY_BREAK) &&
                vk != VK_F12 && vk != VK_SNAPSHOT;  // F12 / Print Screen — скриншоты (Steam) и при открытом меню
       }
       return false;
@@ -317,7 +317,8 @@ static bool Swallow(UINT m, WPARAM w, LPARAM l) {
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (g_uiUnload != 0) return CallWindowProcW(s_origWndProc, h, m, w, l);  // мод отцепляется / отцеплен — мимо
   // клавиша меню / Insert; пока печатают в поле (поиск, имя уровня), они работают в поле, а не закрывают меню
-  const bool typing = s_show && ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
+  const bool lobbyInput = AlienMod::LobbyIdInputActive();
+  const bool typing = lobbyInput || (s_show && ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput);
   if (m == WM_KEYUP && IsMenuKey(w) && !typing) {
     if (s_show && g_photoPlacement.exchange(false)) {
       g_photoPlacementLook = g_photoTransforming = false;
@@ -326,7 +327,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     s_show = !s_show;
     Log("меню %s", s_show ? "открыто" : "закрыто");
   }
-  if (s_show && ImGui::GetCurrentContext()) {
+  if ((s_show || lobbyInput) && ImGui::GetCurrentContext()) {
     if (g_photoPlacement) {
       if ((w == VK_ESCAPE || w == VK_RETURN) && (m == WM_KEYDOWN || m == WM_KEYUP)) {
         if (m == WM_KEYDOWN && !(l & (1L << 30))) {
@@ -344,7 +345,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       }
     }
     if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
-    if (Swallow(m, w, l)) return m == WM_INPUT ? DefWindowProcW(h, m, w, l) : 0;
+    if (Swallow(m, w, l, lobbyInput)) return m == WM_INPUT ? DefWindowProcW(h, m, w, l) : 0;
   }
   return CallWindowProcW(s_origWndProc, h, m, w, l);
 }
@@ -769,7 +770,8 @@ static void Frame(IDXGISwapChain* sc) {
   ImGui_ImplWin32_NewFrame();
   ImGui::NewFrame();
   BUI::NewFrame();
-  AlienMod::SetUiInput(s_show, s_show && io.WantTextInput);
+  const bool lobbyInput = AlienMod::LobbyIdInputActive();
+  AlienMod::SetUiInput(s_show || lobbyInput, lobbyInput || (s_show && io.WantTextInput));
   if (!s_show) {
     g_photoPlacement = g_photoPlacementLook = g_photoTransforming = false;
     g_photoPlacementInput = 0;
@@ -786,6 +788,8 @@ static void Frame(IDXGISwapChain* sc) {
   } else if (NowMs() - s_initAt < 30000) {
     DrawWatermark();
   }
+  AlienMod::DrawLobbyIdInput();
+  if (lobbyInput && !s_show) AlienMod::DrawCursor();
   ImGui::Render();
   ID3D11Texture2D* bb = nullptr;
   bool drawn = false;

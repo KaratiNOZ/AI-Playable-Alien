@@ -32,10 +32,13 @@
 // обработчика игры, Movie её); запуск режима мультиплеера отпускает их сам (GameMenuReleaseNow); в меню лезем, только
 // пока игра спокойно стоит в нём (главное меню — состояние игры 2, пауза — 4) и экран показан; после закрытия — 10 с тишины.
 #include "game.h"
+#include "ModApi.h"
 #include "interceptor.h"
 #include "mp.h"
+#include "mp_concept_portraits_resources.h"
 #include "mp_portraits.h"
 #include "state.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -59,6 +62,7 @@ inline addr& QueueLevel = va::QueueLevel;
 inline addr& MenuLoadLevel = va::MenuLoadLevel;
 }
 enum { FE_MENU = 1, FE_DLC_MAP = 3, FE_DLC_CHAR = 4 };
+constexpr int kPlayPageId = 6;  // frontend.enum.MenuPageId.PLAY_GAME
 
 struct GValue { addr iface; uint32_t type; uint32_t v[2]; uint32_t aux[2]; };
 static_assert(sizeof(GValue) == 24, "GFx::Value — 24 байта");
@@ -102,9 +106,16 @@ bool Call(const GValue& o, const char* name, const GValue* args = nullptr, uint3
   Rel(tmp);
   return ok;
 }
+GValue Int(int i);
+bool GetPlayPage(const GValue& menu, GValue& page) {
+  const GValue id = Int(kPlayPageId);
+  return IsObj(menu) && VSlot<InvokeFn>(menu.iface, 0x18)(
+      menu.iface, menu.v[0], &page, "getPageFromId", &id, 1, IsDObj(menu)) && IsObj(page);
+}
 GValue Str(const char* s) { GValue v{}; v.type = VT_String; v.v[0] = addr(s); return v; }
 GValue Int(int i) { GValue v{}; v.type = VT_Int; v.v[0] = uint32_t(i); return v; }
 GValue Bool(bool b) { GValue v{}; v.type = VT_Boolean; v.v[0] = b ? 1u : 0u; return v; }
+GValue Number(double x) { GValue v{}; v.type = VT_Number; memcpy(v.v, &x, sizeof x); return v; }
 int AsInt(const GValue& v) {
   switch (v.type & 0x0F) {
     case VT_Int: case VT_UInt: return int(v.v[0]);
@@ -132,55 +143,81 @@ const char* L(const char* ru, const char* en) { return Ru() ? ru : en; }
 // ---------------- наши пункты ----------------
 constexpr int kFriends = 8, kPlayers = kMpMaxClients, kViews = kMpMaxClients + 1;
 enum ItemId {
-  I_ROOT,       // «Совместная игра» — подменю в корне меню игры
-  I_STATUS,     // состояние (нажатие ничего не делает, описание — подробности)
+  I_ROOT,       // Alien: Isolation Multiplayer — подменю страницы «Играть»
+  I_SERVERS, I_NO_SERVERS, I_SERVER0, I_STATUS = I_SERVER0 + kFriends,
   I_HOST,       // создать лобби
-  I_JOIN,       // подменю «К другу»
+  I_JOIN, I_LOBBY_ID,
   I_FRIEND0, I_LAST = I_FRIEND0 + kFriends, I_CLIP,
-  I_MODE, I_MISSION, I_MAP, I_DIFF,  // переключатели хоста
-  I_ROLE,       // роль — экран выбора персонажа
+  I_MODE, I_MISSION, I_DIFF,
+  I_ROLE,
   I_START,      // начать игру
   I_PLAYERS,    // подменю игроков
   I_PL0,        // хост: игрок k — подменю (выгнать / забанить)
   I_KICK0 = I_PL0 + kPlayers, I_BAN0 = I_KICK0 + kPlayers,
   I_PV0 = I_BAN0 + kPlayers,  // клиент: игроки лобби (только посмотреть)
   I_CLOSE = I_PV0 + kViews,   // хост: закрыть лобби
-  I_LEAVE,      // клиент: выйти из лобби / отменить подключение
-  I_COUNT
+  I_CLIENT_PLAYERS, I_CLIENT_MODE, I_CLIENT_MISSION, I_CLIENT_DIFF, I_CLIENT_ROLE, I_CLIENT_START, I_LEAVE,
+  I_INVITE, I_INVITE_STATUS, I_INVITE0, I_COUNT = I_INVITE0 + kFriends
 };
 enum Kind { K_BTN, K_EXP, K_STEP };
 struct Spec { Kind kind; int parent; };  // parent — подменю, где лежит пункт (-1 — корень меню игры)
 Spec SpecOf(int i) {
   if (i == I_ROOT) return { K_EXP, -1 };
-  if (i == I_JOIN || i == I_PLAYERS) return { K_EXP, I_ROOT };
+  if (i == I_JOIN || i == I_SERVERS || i == I_HOST) return { K_EXP, I_ROOT };
+  if (i >= I_NO_SERVERS && i < I_STATUS) return { K_BTN, I_SERVERS };
+  if (i == I_LOBBY_ID || i == I_STATUS || (i >= I_CLIENT_PLAYERS && i <= I_LEAVE)) return { K_BTN, I_JOIN };
   if (i >= I_FRIEND0 && i <= I_CLIP) return { K_BTN, I_JOIN };
-  if (i == I_MODE || i == I_MISSION || i == I_MAP || i == I_DIFF) return { K_STEP, I_ROOT };
+  if (i == I_PLAYERS || i == I_INVITE) return { K_EXP, I_HOST };
+  if (i >= I_INVITE_STATUS && i < I_COUNT) return { K_BTN, I_INVITE };
+  if (i == I_MODE || i == I_ROLE || i == I_START || i == I_CLOSE) return { K_BTN, I_HOST };
+  if (i == I_MISSION || i == I_DIFF) return { K_STEP, I_HOST };
   if (i >= I_PL0 && i < I_PL0 + kPlayers) return { K_EXP, I_PLAYERS };
   if (i >= I_KICK0 && i < I_KICK0 + kPlayers) return { K_BTN, I_PL0 + (i - I_KICK0) };
   if (i >= I_BAN0 && i < I_BAN0 + kPlayers) return { K_BTN, I_PL0 + (i - I_BAN0) };
   if (i >= I_PV0 && i < I_PV0 + kViews) return { K_BTN, I_PLAYERS };
   return { K_BTN, I_ROOT };
 }
-// порядок на странице: корень — состояние, создать / к другу, режим..., роль, начать, игроки, закрыть / выйти
-const int kOrder[] = { I_ROOT, I_STATUS, I_HOST, I_JOIN, I_MODE, I_MISSION, I_MAP, I_DIFF, I_ROLE, I_START, I_PLAYERS, I_CLOSE, I_LEAVE };
+const int kOrder[] = { I_ROOT, I_SERVERS, I_HOST, I_JOIN, I_LOBBY_ID, I_STATUS, I_PLAYERS, I_INVITE, I_MODE, I_MISSION,
+                       I_DIFF, I_ROLE, I_START, I_CLOSE, I_CLIENT_PLAYERS, I_CLIENT_MODE, I_CLIENT_MISSION,
+                       I_CLIENT_DIFF, I_CLIENT_ROLE, I_CLIENT_START, I_LEAVE };
 constexpr int kIdBase = 0x41500;  // MenuItem.data наших пунктов: kIdBase + ItemId
+constexpr int kHostPageBack = I_COUNT;
+
+void ReturnFromModPage(const GValue& menu) {
+  GValue item{}, data{};
+  if (Get(menu, "selectedItem", item) && Get(item, "data", data)) {
+    const int id = AsInt(data);
+    if (id > kIdBase && id < kIdBase + I_COUNT) {
+      const GValue args[] = { Int(kPlayPageId), Int(0) };
+      Call(menu, "setCurrentPage", args, 2);
+    }
+  }
+  Rel(data);
+  Rel(item);
+}
 
 struct MenuKind {
   const char* overlay;   // имя экрана-оверлея
-  int index;             // куда вставить в корневую страницу
+  int index;             // позиция на странице «Играть»
   int gameState;         // в каком состоянии игры этот экран можно трогать (пауза — 4, главное меню — 2)
   bool pause;            // меню паузы: только состояние, игроки, выйти / закрыть
   // живое (только пока тот же Movie)
   addr screen = 0, movie = 0, rootData = 0;
   bool injected = false, failed = false;
   GValue menu{}, items[I_COUNT]{}, fns[I_COUNT]{};  // fns — держим, пока жив Movie (подписка у MenuItem слабая)
+  GValue hostBackFn{};
   std::string label[I_COUNT], desc[I_COUNT];
   bool shown[I_COUNT]{};
   int step[I_COUNT]{};    // что стоит в переключателе
-  std::vector<std::string> mapIds;  // значения переключателя карты (id плейлистов выживания на момент вставки)
+  bool startEnabled = true;
+  bool clientPageOpened = false;
+  ms_t roleFadeAt = 0;
+  bool roleFadeIn = false;
+  uint64_t serverIds[kFriends]{}, friendIds[kFriends]{};
+  uint64_t inviteIds[kFriends]{};
   ms_t refreshAt = 0, quietUntil = 0;
 };
-MenuKind s_menus[2] = { { "pause_menu", 2, 4, true }, { "NEW_FRONTEND_MENU", 1, 2, false } };
+MenuKind s_menus[] = { { "NEW_FRONTEND_MENU", 1, 2, false } };
 // состояние игры: *(*(G0)+0x48)+8 — 2 меню, 4 уровень, 5 конец игры, 6 загрузка
 int GameState() {
   int st = 0;
@@ -195,6 +232,7 @@ int GameState() {
 std::atomic<bool> s_busy{ false };
 std::atomic<DWORD> s_uiTid{ 0 };            // поток интерфейса игры (тот, что зовёт SteamAPI_RunCallbacks)
 std::atomic<bool> s_releaseReq{ false };   // загрузка началась не в потоке интерфейса — тик отпустит объекты меню
+std::atomic<bool> s_menuUnloading{ false }, s_menuAttached{ false };
 struct Busy {
   bool ok;
   Busy() : ok(!s_busy.exchange(true)) {}
@@ -249,18 +287,55 @@ struct MovieLock {
   }
 };
 
+enum Picker { PICK_NONE, PICK_CLIENT, PICK_SURVIVOR, PICK_HOST };
+std::atomic<int> s_pick{ PICK_NONE };
+std::atomic<addr> s_pickScreen{ 0 };
+
+GValue ScreenRoot(addr screen) {
+  const addr ptr = screen ? rp(screen + 0x68) : 0;
+  return ptr ? *reinterpret_cast<const GValue*>(ptr) : GValue{};
+}
+
+void SetPanelAlpha(const GValue& root, const char* panel, double alpha) {
+  GValue clip{};
+  if (Get(root, panel, clip)) Set(clip, "alpha", Number(alpha));
+  Rel(clip);
+}
+
 void Forget(MenuKind& k) {  // Movie ушёл: ссылки не отпускаем (их куча ушла вместе с ним)
+  AlienMod::CancelLobbyIdInput();
   k.menu = GValue{};
+  k.hostBackFn = GValue{};
   for (GValue& v : k.items) v = GValue{};
   for (GValue& v : k.fns) v = GValue{};
   for (auto& s : k.label) s.clear();
   for (auto& s : k.desc) s.clear();
-  k.mapIds.clear();
   k.injected = k.failed = false;
+  k.startEnabled = true;
+  k.clientPageOpened = false;
+  k.roleFadeAt = 0;
+  if (s_pickScreen == k.screen) s_pick = PICK_NONE, s_pickScreen = 0;
+  s_menuAttached = false;
 }
 // отпустить все свои объекты AS3 этого экрана (тот же поток, что держит Movie)
 void ReleaseAll(MenuKind& k) {
+  if (k.roleFadeAt) {
+    const GValue root = ScreenRoot(k.screen);
+    SetPanelAlpha(root, "characterSelectionParent", 1.0);
+    SetPanelAlpha(root, "menuParent", 1.0);
+  }
+  GValue page{};
+  if (Get(k.items[I_ROOT], "ownerPage", page) && Call(page, "removeItem", &k.items[I_ROOT], 1)) {
+    Call(k.menu, "rebuildItemMap");
+    Call(k.menu, "rebuildPageMap");
+    if (s_menuUnloading || !MpGameMenuOn()) {
+      ReturnFromModPage(k.menu);
+      Call(k.menu, "refresh");
+    }
+  }
+  Rel(page);
   Rel(k.menu);
+  Rel(k.hostBackFn);
   for (GValue& v : k.items) Rel(v);
   for (GValue& v : k.fns) Rel(v);
   Forget(k);
@@ -319,189 +394,176 @@ struct Want {
   bool shown[I_COUNT];
   int step[I_COUNT];
   std::vector<std::string> stepLabels[I_COUNT];  // подписи значений переключателей (только при вставке)
+  uint64_t serverIds[kFriends]{}, friendIds[kFriends]{};
+  uint64_t inviteIds[kFriends]{};
+  bool canStart = false;
+  bool clientLobby = false;
 };
+const char* DifficultyLabel(int difficulty) {
+  const char* const labels[] = { L("Низкая", "Novice"), L("Лёгкая", "Easy"), L("Средняя", "Medium"),
+                                 L("Высокая", "Hard"), L("Невозможная", "Nightmare") };
+  return labels[std::clamp(difficulty, 0, kMpDiffCount - 1)];
+}
 bool HasMission(uint32_t mask, int n) { return n >= 1 && n <= kMpMissionCount && ((mask >> n) & 1); }
-Want Compute(const MenuKind& k, bool withLabels) {
+Want Compute(const MenuKind&, bool withLabels) {
   const MpSnap m = MpSnapshot();
-  Want w;
-  for (int i = 0; i < I_COUNT; i++) w.shown[i] = false, w.step[i] = -1, w.label[i] = "-";
-  char b[256];
+  Want w{};
+  for (int i = 0; i < I_COUNT; ++i) w.step[i] = -1;
+  auto row = [&](int id, std::string label, std::string desc = {}) {
+    w.shown[id] = true;
+    w.label[id] = std::move(label);
+    w.desc[id] = std::move(desc);
+  };
+  auto playerName = [](uint64_t id, const std::string& name) { return name.empty() ? std::to_string(id) : name; };
+  auto roleLabel = [&](uint64_t id, const std::string& name, int avatar, int character) {
+    return playerName(id, name) + "(" + RoleName(m, avatar, character) + ")";
+  };
   const bool host = m.role == MP_HOST && m.lobbyOpen;
   const bool client = m.role == MP_CLIENT && m.state != MPS_IDLE;
-  const bool idle = !host && !client;
-  const bool menu = !k.pause;
-  // общая строка — состояние; её описание — что сейчас в лобби
-  std::string sum;
-  if (host || client) {
-    if (m.lobbyMode == MPM_SURVIVOR) std::snprintf(b, sizeof b, "%s: %s", MpModeName(m.lobbyMode), m.lobbyMap.empty() ? "?" : MpMapName(m.lobbyMap).c_str());
-    else if (m.lobbyMode == MPM_MISSION) std::snprintf(b, sizeof b, L("Кампания: %s", "Campaign: %s"), MpMissionName(m.lobbyMission));
-    else std::snprintf(b, sizeof b, "%s, %s", MpModeName(m.lobbyMode), MpDiffName(m.lobbyDiff));
-    sum = b;
-    sum += "\n";
-    if (host) {
-      std::snprintf(b, sizeof b, L("Ты (хост) — %s", "You (host) — %s"), RoleName(m, m.avatar, m.myChar).c_str());
-      sum += b;
-      for (const MpMember& p : m.members) {
-        std::snprintf(b, sizeof b, "\n%s — %s", p.name.empty() ? "?" : p.name.c_str(), RoleName(m, p.avatar, p.chr).c_str());
-        sum += b;
-      }
-    } else {
-      for (const MpMember& p : m.members) {
-        std::snprintf(b, sizeof b, "%s%s%s — %s\n", p.name.empty() ? "?" : p.name.c_str(), p.host ? L(" (хост)", " (host)") : "",
-                      p.id == m.me ? L(" (ты)", " (you)") : "", RoleName(m, p.avatar, p.chr).c_str());
-        sum += b;
-      }
+  const bool connected = client && m.state == MPS_CONNECTED;
+  const std::string mode = L("Режим: Кампания", "Mode: Campaign");
+  const int mission = m.lobbyMode == MPM_MISSION ? m.lobbyMission : 1;
+  w.clientLobby = connected && !m.started;
+  row(I_ROOT, "Alien: Isolation Multiplayer");
+  row(I_SERVERS, L("Список серверов", "Server list"), L("Открытые лобби друзей Steam.", "Open lobbies hosted by Steam friends."));
+  w.shown[I_SERVERS] = !connected;
+  row(I_HOST, L("Создать лобби", "Create a lobby"));
+  row(I_JOIN, connected ? L("Лобби", "Lobby") : L("Присоединиться", "Join"),
+      connected ? std::string(L("Хост: ", "Host: ")) + playerName(m.peer, m.peerName)
+                : L("Подключиться к хосту через Steam.", "Connect to a host through Steam."));
+  w.shown[I_HOST] = !client;
+
+  int listed = 0;
+  if (!host && !client) {
+    row(I_LOBBY_ID, L("Введите ID лобби: ID_LOBBY", "Enter lobby ID: ID_LOBBY"),
+        L("Введите SteamID64 хоста или его числовой код друга.", "Enter the host's SteamID64 or numeric friend code."));
+    for (const MpFriend& p : m.friends) {
+      if (!p.lobbyOpen) continue;
+      w.serverIds[listed] = p.id;
+      row(I_SERVER0 + listed, playerName(p.id, p.name), L("Подключиться к лобби.", "Join this lobby."));
+      if (++listed == kFriends) break;
     }
+    for (size_t i = 0; i < std::min(m.friends.size(), size_t(kFriends)); ++i) {
+      const MpFriend& p = m.friends[i];
+      w.friendIds[i] = p.id;
+      row(I_FRIEND0 + int(i), playerName(p.id, p.name));
+    }
+    if (m.peer) row(I_LAST, std::string(L("Последний хост: ", "Last host: ")) + playerName(m.peer, m.peerName));
+    row(I_CLIP, L("Steam ID из буфера обмена", "Steam ID from the clipboard"),
+        L("Подойдут SteamID64, ссылка на профиль или код друга.", "Use a SteamID64, profile link, or friend code."));
   }
-  const std::string status = m.status.empty() ? std::string() : "\n\n" + m.status;
-  w.label[I_ROOT] = L("Совместная Игра", "Co-op"), w.shown[I_ROOT] = true;
-  w.desc[I_ROOT] = L("Игра вдвоём и больше через Steam: один создаёт лобби, остальные заходят к нему. Кто-то — человек, "
-                     "кто-то — Чужой.",
-                     "Two or more players over Steam: one creates a lobby, the others join. Someone is a human, someone is the "
-                     "Alien.");
-  w.shown[I_STATUS] = true;
-  if (idle) {
-    w.label[I_STATUS] = L("Ты не в лобби", "You're not in a lobby");
-    w.desc[I_STATUS] = std::string(L("Создай лобби — друзья зайдут к тебе. Или зайди к другу.", "Create a lobby — friends join you. Or join a friend.")) + status;
-  } else if (host) {
-    std::snprintf(b, sizeof b, m.started ? L("Игра идёт · игроков %d", "Game running · %d players") : L("Лобби открыто · игроков %d", "Lobby open · %d players"),
-                  int(m.members.size()) + 1);
-    w.label[I_STATUS] = b;
-    w.desc[I_STATUS] = sum + status;
-  } else {
-    const char* who = m.peerName.empty() ? "?" : m.peerName.c_str();
-    if (m.state == MPS_CONNECTING) std::snprintf(b, sizeof b, L("Подключаюсь к %s…", "Connecting to %s…"), who);
-    else if (m.state == MPS_LOST) std::snprintf(b, sizeof b, L("Связь с %s пропала — переподключаюсь", "Lost %s — reconnecting"), who);
-    else if (m.started) std::snprintf(b, sizeof b, L("Лобби %s · игра идёт", "%s's lobby · game running"), who);
-    else std::snprintf(b, sizeof b, L("Лобби %s · ждём начала", "%s's lobby · waiting for the start"), who);
-    w.label[I_STATUS] = b;
-    w.desc[I_STATUS] = sum + status;
-  }
-  // не в лобби: создать / к другу
-  if (idle && menu) {
-    w.shown[I_HOST] = true, w.label[I_HOST] = L("Создать лобби", "Create a lobby");
-    w.desc[I_HOST] = L("Ты — хост: выбираешь режим, миссию или карту и нажимаешь «Начать игру». Друзья заходят к тебе через "
-                       "«Присоединиться к другу» (ты должен быть у них в друзьях Steam) или по твоему Steam ID.",
-                       "You're the host: pick the mode, mission or map and press «Start game». Friends join you via «Join a "
-                       "friend» (you must be their Steam friend) or by your Steam ID.");
-    w.shown[I_JOIN] = true, w.label[I_JOIN] = L("Присоединиться к другу", "Join a friend");
-    w.desc[I_JOIN] = L("Друзья Steam, которые сейчас в Alien: Isolation, — или Steam ID хоста из буфера обмена.",
-                       "Steam friends who are in Alien: Isolation right now — or the host's Steam ID from the clipboard.");
-    for (size_t i = 0; i < m.friends.size() && i < size_t(kFriends); i++) {
-      const int id = I_FRIEND0 + int(i);
-      w.shown[id] = true;
-      std::snprintf(b, sizeof b, L("Войти к: %s", "Join: %s"), m.friends[i].name.empty() ? "?" : m.friends[i].name.c_str());
-      w.label[id] = b;
-      w.desc[id] = L("Друг сейчас в игре. Он должен создать лобби (Совместная игра → Создать лобби).",
-                     "Your friend is in the game now. They must create a lobby (Co-op → Create a lobby).");
-    }
-    if (m.peer) {
-      w.shown[I_LAST] = true;
-      std::snprintf(b, sizeof b, L("Последний хост: %s", "Last host: %s"), m.peerName.empty() ? std::to_string(m.peer).c_str() : m.peerName.c_str());
-      w.label[I_LAST] = b;
-      w.desc[I_LAST] = L("Подключиться к тому, у кого был в прошлый раз.", "Connect to the host you joined last time.");
-    }
-    w.shown[I_CLIP] = true, w.label[I_CLIP] = L("Steam ID из буфера обмена", "Steam ID from the clipboard");
-    w.desc[I_CLIP] = L("Скопируй адрес хоста (Steam ID, ссылку на профиль или код друга) и нажми — мод возьмёт его из буфера обмена.",
-                       "Copy the host's address (Steam ID, profile link or friend code) and press — the mod takes it from the "
-                       "clipboard.");
-  }
-  // хост: что запускаем
-  if (host && menu) {
-    w.shown[I_MODE] = true, w.label[I_MODE] = L("Режим", "Mode"), w.step[I_MODE] = m.lobbyMode;
-    w.desc[I_MODE] = L("Кампания с начала или с выбранной миссии, DLC «Ностромо» или карты выживания. У всех запускается одно и то же.",
-                       "The campaign from the start or from a mission, the Nostromo DLC or Survivor maps. Everyone launches the same.");
-    if (m.lobbyMode == MPM_MISSION) {
-      w.shown[I_MISSION] = true, w.label[I_MISSION] = L("Миссия", "Mission"), w.step[I_MISSION] = m.lobbyMission - 1;
-      w.desc[I_MISSION] = HasMission(m.myMissions, m.lobbyMission)
-                              ? L("Начало миссии из сохранения (как «Загрузить → миссия»). У каждого — своё: миссию надо хоть раз начать в своей кампании.",
-                                  "The mission start from its save (like «Load → mission»). Everyone loads their own: the mission must have been started in their campaign.")
-                              : L("У тебя нет сохранения этой миссии — начни её в кампании или выбери другую.",
-                                  "You have no save of this mission — start it in the campaign or pick another.");
-    }
-    if (m.lobbyMode == MPM_SURVIVOR) {
-      w.shown[I_MAP] = true, w.label[I_MAP] = L("Карта", "Map");
-      for (size_t i = 0; i < k.mapIds.size(); i++)
-        if (k.mapIds[i] == m.lobbyMap) w.step[I_MAP] = int(i);
-      w.desc[I_MAP] = L("Карта выживания из DLC. Каждый игрок-человек выбирает себе персонажа сам — в «Роль».",
-                        "A Survivor map from the DLC. Each human player picks their own character — in «Role».");
-    }
-    if (m.lobbyMode == MPM_CAMPAIGN || m.lobbyMode == MPM_RIPLEY || m.lobbyMode == MPM_TWOTEAMS) {
-      w.shown[I_DIFF] = true, w.label[I_DIFF] = L("Сложность", "Difficulty"), w.step[I_DIFF] = m.lobbyDiff;
-      w.desc[I_DIFF] = L("Сложность у всех одинаковая.", "Everyone gets the same difficulty.");
-    }
-    const bool can = m.lobbyMode == MPM_SURVIVOR ? !m.lobbyMap.empty() : m.lobbyMode == MPM_MISSION ? HasMission(m.myMissions, m.lobbyMission) : true;
-    w.shown[I_START] = true;
-    w.label[I_START] = !can ? L("Начать игру — нет сохранения миссии", "Start game — no save of the mission")
-                       : m.started ? L("Запустить заново", "Launch again")
-                                   : L("НАЧАТЬ ИГРУ", "START GAME");
-    w.desc[I_START] = L("Режим запустится у тебя и у всех в лобби. Кто зайдёт позже — запустит его сразу.",
-                        "The mode launches for you and everyone in the lobby. Whoever joins later launches it right away.");
-    w.shown[I_CLOSE] = true, w.label[I_CLOSE] = L("Закрыть лобби", "Close the lobby");
-    w.desc[I_CLOSE] = L("Все игроки выйдут из лобби.", "Everyone leaves the lobby.");
-  }
-  if ((host || client) && menu) {
-    const bool here = (m.lobbyRoles >> m.avatar) & 1;
-    std::snprintf(b, sizeof b, here ? L("Роль: %s", "Role: %s") : L("Роль: %s — её нет в этом режиме", "Role: %s — not in this mode"),
-                  RoleName(m, m.avatar, m.myChar).c_str());
-    w.shown[I_ROLE] = true, w.label[I_ROLE] = b;
-    w.desc[I_ROLE] = std::string(RoleDesc(m.avatar)) +
-                     L("\n\nНажми — выбор роли: человек (в выживании — свой персонаж) или Чужой, лицехват, андроид.",
-                       "\n\nPress — pick a role: a human (in Survivor — your own character) or the Alien, a facehugger, an android.");
-  }
+  if (!listed) row(I_NO_SERVERS, host || client ? L("Сначала выйди из текущего лобби", "Leave the current lobby first")
+                                                : L("Открытых лобби нет", "No open lobbies"));
+
   if (client) {
-    w.shown[I_LEAVE] = true;
-    w.label[I_LEAVE] = m.state == MPS_CONNECTING ? L("Отменить подключение", "Cancel connecting") : L("Выйти из лобби", "Leave the lobby");
-    w.desc[I_LEAVE] = L("Вернуться в одиночную игру.", "Back to single player.");
-  }
-  if (host && k.pause) w.shown[I_CLOSE] = true, w.label[I_CLOSE] = L("Закрыть лобби", "Close the lobby");
-  // игроки
-  if (host || (client && m.state == MPS_CONNECTED)) {
-    const int n = host ? int(m.members.size()) + 1 : int(m.members.size());
-    std::snprintf(b, sizeof b, L("Игроки (%d)", "Players (%d)"), n);
-    w.shown[I_PLAYERS] = true, w.label[I_PLAYERS] = b, w.desc[I_PLAYERS] = sum;
-    if (host) {
-      for (size_t i = 0; i < m.members.size() && i < size_t(kPlayers); i++) {
-        const MpMember& p = m.members[i];
-        char ping[32] = "";
-        if (p.pingMs >= 0) std::snprintf(ping, sizeof ping, L(", пинг %d", ", ping %d"), p.pingMs);
-        std::snprintf(b, sizeof b, "%s — %s%s", p.name.empty() ? "?" : p.name.c_str(), RoleName(m, p.avatar, p.chr).c_str(), ping);
-        const int pl = I_PL0 + int(i);
-        w.shown[pl] = true, w.label[pl] = b;
-        w.desc[pl] = std::string(RoleDesc(p.avatar)) +
-                     (m.lobbyMode == MPM_MISSION && !HasMission(p.missions, m.lobbyMission)
-                          ? L("\n\nУ него нет сохранения выбранной миссии — у него она не запустится.", "\n\nThey have no save of the picked mission — it won't start for them.")
-                          : "");
-        w.shown[I_KICK0 + int(i)] = true, w.label[I_KICK0 + int(i)] = L("Выгнать", "Kick");
-        w.desc[I_KICK0 + int(i)] = L("Выгнать из лобби (сможет зайти снова).", "Kick from the lobby (can join again).");
-        w.shown[I_BAN0 + int(i)] = true, w.label[I_BAN0 + int(i)] = L("Забанить", "Ban");
-        w.desc[I_BAN0 + int(i)] = L("Выгнать и больше не пускать (снять бан — в меню мода).", "Kick and never let back in (unban — in the mod menu).");
+    if (connected) {
+      std::string names;
+      std::string roles;
+      for (const MpMember& p : m.members) {
+        std::string name = roleLabel(p.id, p.name, p.id == m.me ? m.avatar : p.avatar, p.id == m.me ? m.myChar : p.chr);
+        if (p.id == m.peer) name += L(" (хост)", " (host)");
+        if (!names.empty()) names += ", ";
+        names += name;
+        if (!roles.empty()) roles += "\n";
+        roles += name;
       }
+      row(I_CLIENT_PLAYERS, std::string(L("Игроки: ", "Players: ")) + names, roles);
+      row(I_CLIENT_MODE, mode);
+      row(I_CLIENT_MISSION, std::string(L("Кампания: Миссия ", "Campaign: Mission ")) + std::to_string(mission));
+      row(I_CLIENT_DIFF, std::string(L("Сложность: ", "Difficulty: ")) + DifficultyLabel(m.lobbyDiff));
+      row(I_CLIENT_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar));
+      row(I_CLIENT_START, m.started ? L("Хост начал игру", "The host started the game")
+                                    : L("Ожидание запуска хостом", "Waiting for the host to start"), m.status);
     } else {
-      for (size_t i = 0; i < m.members.size() && i < size_t(kViews); i++) {
-        const MpMember& p = m.members[i];
-        std::snprintf(b, sizeof b, "%s%s%s — %s", p.name.empty() ? "?" : p.name.c_str(), p.host ? L(" (хост)", " (host)") : "",
-                      p.id == m.me ? L(" (ты)", " (you)") : "", RoleName(m, p.avatar, p.chr).c_str());
-        w.shown[I_PV0 + int(i)] = true, w.label[I_PV0 + int(i)] = b, w.desc[I_PV0 + int(i)] = RoleDesc(p.avatar);
+      row(I_STATUS, std::string(L("Хост: ", "Host: ")) + playerName(m.peer, m.peerName), m.status);
+    }
+    row(I_LEAVE, m.state == MPS_CONNECTING ? L("Отменить подключение", "Cancel connecting") : L("Выйти из лобби", "Leave the lobby"));
+  }
+
+  const std::string self = roleLabel(m.me, m.name.empty() ? L("Ты", "You") : m.name, m.avatar, m.myChar);
+  std::string names = std::string(L("Игроки: ", "Players: ")) + self;
+  row(I_PV0, self + L(" (хост)", " (host)"));
+  for (size_t i = 0; host && i < std::min(m.members.size(), size_t(kPlayers)); ++i) {
+    const MpMember& p = m.members[i];
+    const std::string name = roleLabel(p.id, p.name, p.avatar, p.chr);
+    names += ", " + name;
+    row(I_PL0 + int(i), name);
+    row(I_KICK0 + int(i), L("Выгнать", "Kick"));
+    row(I_BAN0 + int(i), L("Забанить", "Ban"));
+  }
+  row(I_PLAYERS, names, names);
+  if (host) {
+    row(I_INVITE, L("Пригласить", "Invite"),
+        L("Открыть окно приглашений Steam.", "Open the Steam invite dialog."));
+    int count = 0;
+    if (m.members.size() < kMpMaxClients) {
+      for (const MpFriend& p : m.friends) {
+        const auto hasId = [&](const auto& entry) { return entry.id == p.id; };
+        if (std::any_of(m.members.begin(), m.members.end(), hasId) || std::any_of(m.bans.begin(), m.bans.end(), hasId)) continue;
+        w.inviteIds[count] = p.id;
+        row(I_INVITE0 + count, playerName(p.id, p.name), m.status);
+        if (++count == kFriends) break;
       }
     }
+    if (!count) row(I_INVITE_STATUS, m.members.size() >= kMpMaxClients ? L("Лобби заполнено", "Lobby is full")
+                                                                       : L("Нет друзей для приглашения", "No friends available"));
   }
-  // переключатели — подписи значений (только при вставке)
+  row(I_MODE, mode);
+
+  std::string missing;
+  if (host && mission != 1) {
+    for (const MpMember& p : m.members) {
+      if (HasMission(p.missions, mission)) continue;
+      if (!missing.empty()) missing += ", ";
+      missing += playerName(p.id, p.name);
+    }
+  }
+  const bool haveMission = mission == 1 || HasMission(m.myMissions, mission);
+  w.canStart = host && haveMission && missing.empty();
+  row(I_MISSION, L("Кампания", "Campaign"),
+      mission == 1 ? L("Начать кампанию с первой миссии.", "Start the campaign from mission one.")
+                   : L("Каждому игроку нужно своё сохранение начала этой миссии.", "Each player needs their own mission-start save."));
+  w.step[I_MISSION] = mission - 1;
+  row(I_DIFF, L("Сложность", "Difficulty"));
+  w.step[I_DIFF] = m.lobbyDiff;
+  row(I_ROLE, m.avatar == AV_ALIEN ? L("Роль: Чужой", "Role: Alien") : L("Роль: Аманда", "Role: Amanda"));
+  if (!haveMission) {
+    row(I_START, L("Нет сохранения миссии", "Mission save missing"),
+        L("Сначала начни эту миссию в одиночной кампании.", "Start this mission in the single-player campaign first."));
+  } else if (!missing.empty()) {
+    const std::string warning = L("Нет сохранения у: ", "Mission save missing for: ") + missing;
+    row(I_START, warning, warning);
+  } else {
+    row(I_START, L("Начать игру", "Start game"),
+        L("Запустить выбранную миссию для всех в лобби.", "Start the selected mission for everyone in the lobby."));
+  }
+  if (host) row(I_CLOSE, L("Закрыть лобби", "Close the lobby"));
+
   if (withLabels) {
-    for (int i = 0; i < kMpModeCount; i++) w.stepLabels[I_MODE].push_back(MpModeName(i));
-    for (int i = 1; i <= kMpMissionCount; i++) w.stepLabels[I_MISSION].push_back(MpMissionName(i));
-    for (int i = 0; i < kMpDiffCount; i++) w.stepLabels[I_DIFF].push_back(MpDiffName(i));
+    for (int i = 1; i <= kMpMissionCount; ++i) w.stepLabels[I_MISSION].push_back(std::string(L("Миссия ", "Mission ")) + std::to_string(i));
+    for (int diff = 0; diff < kMpDiffCount; ++diff) w.stepLabels[I_DIFF].push_back(DifficultyLabel(diff));
   }
   return w;
 }
-
 // применить (только то, что поменялось); внутри AS3 или под MovieLock
 void Apply(MenuKind& k, const Want& w) {
+  std::copy_n(w.serverIds, kFriends, k.serverIds);
+  std::copy_n(w.friendIds, kFriends, k.friendIds);
+  std::copy_n(w.inviteIds, kFriends, k.inviteIds);
   bool dirty = false;
   for (int i = 0; i < I_COUNT; i++) {
     GValue& it = k.items[i];
     if (!IsObj(it)) continue;
-    if (k.label[i] != w.label[i]) Set(it, "name", Str(w.label[i].c_str())), k.label[i] = w.label[i], dirty = true;
+    if (k.label[i] != w.label[i]) {
+      const auto label = Str(w.label[i].c_str());
+      Set(it, "name", label);
+      if (SpecOf(i).kind == K_EXP) {
+        GValue page{};
+        if (Get(it, "page", page)) Set(page, "title", label);
+        Rel(page);
+      }
+      k.label[i] = w.label[i], dirty = true;
+    }
     if (k.shown[i] != w.shown[i]) Set(it, "visible", Bool(w.shown[i])), k.shown[i] = w.shown[i], dirty = true;
     if (k.desc[i] != w.desc[i]) Set(it, "description", Str(w.desc[i].c_str())), k.desc[i] = w.desc[i], dirty = true;
     if (SpecOf(i).kind == K_STEP && w.step[i] >= 0 && k.step[i] != w.step[i]) {
@@ -509,7 +571,26 @@ void Apply(MenuKind& k, const Want& w) {
       k.step[i] = w.step[i], dirty = true;
     }
   }
+  if (k.startEnabled != w.canStart) {
+    Set(k.items[I_START], "enabled", Bool(w.canStart));
+    k.startEnabled = w.canStart;
+    dirty = true;
+  }
   if (dirty) Call(k.menu, "invalidateRenderers"), Call(k.menu, "refresh");
+}
+bool ShowLobbyPage(MenuKind& k, int item) {
+  GValue page{}, id{}, value{}, selection{};
+  bool opened = false;
+  if (Get(k.items[item], "page", page) && Get(page, "id", id) && Get(id, "value", value)) {
+    Get(page, "currentSelectedIndex", selection);
+    const GValue args[] = { Int(AsInt(value)), Int(AsInt(selection)) };
+    opened = Call(k.menu, "setCurrentPage", args, 2);
+  }
+  Rel(selection);
+  Rel(value);
+  Rel(id);
+  Rel(page);
+  return opened;
 }
 MenuKind* KindOf(addr movie) {
   for (MenuKind& m : s_menus)
@@ -518,10 +599,6 @@ MenuKind* KindOf(addr movie) {
 }
 
 // ---------------- экран выбора роли (экран выбора персонажа DLC) ----------------
-// 1 — роли (человек, Чужой, лицехват, андроид), 2 — персонаж-человек выживания; 0 — экран не наш
-std::atomic<int> s_pick{ 0 };
-std::atomic<addr> s_pickScreen{ 0 };
-GValue s_pickRoot{};  // корень меню, где открыт экран (копия Value экрана, не отпускаем)
 void SetFrontendState(addr screen, int state) { Fn<SetStateFn>(gva::ScreenSetState)(screen, state, true); }
 void AddCard(addr as, GValue& arr, const char* id, const std::string& name, const char* desc, const char* icon, const char* image) {
   GValue cd{};
@@ -535,21 +612,26 @@ void AddCard(addr as, GValue& arr, const char* id, const std::string& name, cons
   Call(arr, "push", &cd, 1);
   Rel(cd);
 }
-bool OpenPicker(MenuKind& k, int what) {  // внутри AS3 (нажатие) или под MovieLock
+bool OpenPicker(MenuKind& k, Picker what) {  // внутри AS3 (нажатие) или под MovieLock
   const addr as = AsRoot(k.movie);
-  const addr vp = k.screen ? rp(k.screen + 0x68) : 0;
-  if (!as || !vp) return false;
-  const GValue root = *reinterpret_cast<GValue*>(vp);
+  const GValue root = ScreenRoot(k.screen);
+  if (!as || !IsObj(root)) return false;
   GValue arr{};
   VSlot<CreateArrayFn>(as, 0xbc)(as, &arr);
   if (!IsObj(arr)) return false;
   const MpSnap m = MpSnapshot();
-  if (what == 1) {
+  if (what == PICK_HOST) {
+    const char* unavailable = L("Эта роль пока недоступна в кампании.", "This role is not yet playable in the campaign.");
+    AddCard(as, arr, "MP_H0", L("Аманда Рипли", "Amanda Ripley"), RoleDesc(AV_HUMAN), kChar[0].icon, kChar[0].image);
+    AddCard(as, arr, "MP_TAYLOR", L("Тейлор (недоступна)", "Taylor (unavailable)"), unavailable, "", "mp_concept_taylor_v2.dds");
+    AddCard(as, arr, "MP_SAMUELS", L("Сэмьюелс (недоступен)", "Samuels (unavailable)"), unavailable, "", "mp_concept_samuels_v2.dds");
+    AddCard(as, arr, "MP_H1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_concept_alien_v2.dds");
+  } else if (what == PICK_CLIENT) {
     const std::string human = std::string(L("Человек — ", "Human — ")) + HumanName(m);
     const int hc = m.lobbyMode == MPM_SURVIVOR ? m.myChar : m.lobbyMode == MPM_RIPLEY ? 4 : 1;
     AddCard(as, arr, "MP_R0", human, RoleDesc(AV_HUMAN), kChar[hc - 1].icon, kChar[hc - 1].image);
     // только те, кто есть на уровнях выбранного режима (миссии, карты) — по моделям уровня (mp.cpp, ModeRoles)
-    if ((m.lobbyRoles >> AV_ALIEN) & 1) AddCard(as, arr, "MP_R1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_alien.dds");
+    if ((m.lobbyRoles >> AV_ALIEN) & 1) AddCard(as, arr, "MP_R1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_concept_alien_v2.dds");
     if ((m.lobbyRoles >> AV_FACEHUGGER) & 1)
       AddCard(as, arr, "MP_R3", L("Лицехват", "Facehugger"), RoleDesc(AV_FACEHUGGER), "", "mp_hugger.dds");
     if ((m.lobbyRoles >> AV_ANDROID) & 1) AddCard(as, arr, "MP_R2", L("Рабочий Джо", "Working Joe"), RoleDesc(AV_ANDROID), "", "mp_android.dds");
@@ -561,11 +643,11 @@ bool OpenPicker(MenuKind& k, int what) {  // внутри AS3 (нажатие) �
               kChar[c - 1].icon, kChar[c - 1].image);
     }
   }
-  s_pick = what, s_pickScreen = k.screen, s_pickRoot = root;
+  s_pick = what, s_pickScreen = k.screen;
   const bool ok = Call(root, "setCharacterSelection", &arr, 1);
   Rel(arr);
   Log("game menu: role picker %d opened (%s)", what, ok ? "ok" : "setCharacterSelection failed");
-  if (!ok) s_pick = 0;
+  if (!ok) s_pick = PICK_NONE;
   return ok;
 }
 // выбор на экране (request_gameplay_start -> FUN_00823d50(экран, id)): наши карточки «MP_…» — себе, игре — нет
@@ -579,6 +661,21 @@ void OnGameplayStart(Invocation& inv) {  // поток интерфейса, в�
   if (!Safe([&] { PickMade(screen, id); })) Log("game menu: access violation after a role pick");
 }
 void PickMade(addr screen, const char* id) {
+  const int picker = s_pick;
+  if (!picker || s_pickScreen != screen) return;
+  Busy busy;
+  if (!busy.ok) return;
+  MenuKind* k = nullptr;
+  for (MenuKind& mk : s_menus)
+    if (mk.injected && mk.screen == screen) k = &mk;
+  if (picker == PICK_HOST) {
+    if (!k || k->roleFadeAt || (strcmp(id, "MP_H0") && strcmp(id, "MP_H1"))) return;
+    MpCmd(MPA_AVATAR, id[4] == '1' ? AV_ALIEN : AV_HUMAN, 0);
+    k->roleFadeIn = false;
+    k->roleFadeAt = NowMs();
+    Log("game menu: host role picked, returning to lobby");
+    return;
+  }
   const MpSnap m = MpSnapshot();
   bool again = false;
   if (id[3] == 'R') {
@@ -591,21 +688,59 @@ void PickMade(addr screen, const char* id) {
     MpCmd(MPA_MYCHAR, atoi(id + 4), 0);
     Log("game menu: survivor character picked — %s", id + 4);
   }
-  Busy busy;
-  MenuKind* k = nullptr;
-  for (MenuKind& mk : s_menus)
-    if (mk.injected && mk.screen == screen) k = &mk;
-  if (again && k && OpenPicker(*k, 2)) return;
-  s_pick = 0;
+  if (again && k && OpenPicker(*k, PICK_SURVIVOR)) return;
+  if (k) {
+    k->roleFadeIn = false;
+    k->roleFadeAt = NowMs();
+    return;
+  }
+  s_pick = PICK_NONE;
   Safe([&] { SetFrontendState(screen, FE_MENU); });
-  if (k && busy.ok) Apply(*k, Compute(*k, false));
 }
 // «назад» с нашего экрана: игра просит выбор карты (DLC_MAP) — уводим в меню
 void OnSetState(Invocation& inv) {
   if (!s_pick.load() || inv.ecx != s_pickScreen.load() || int(inv.arg[0]) != FE_DLC_MAP) return;
+  if (s_pick != PICK_NONE) {
+    for (MenuKind& k : s_menus)
+      if (k.screen == inv.ecx && k.roleFadeAt) {
+        const GValue root = ScreenRoot(k.screen);
+        SetPanelAlpha(root, "characterSelectionParent", 1.0);
+        SetPanelAlpha(root, "menuParent", 1.0);
+        k.roleFadeAt = 0;
+        break;
+      }
+  }
   inv.args[0] = FE_MENU;
-  s_pick = 0;
+  s_pick = PICK_NONE;
   Log("game menu: role picker closed (back)");
+}
+
+void RoleFadeTick(MenuKind& k, const GValue& root, ms_t now) {
+  if (!k.roleFadeAt) return;
+  constexpr double durationMs = 165.0;
+  const double t = std::clamp(double(now - k.roleFadeAt) / durationMs, 0.0, 1.0);
+  const double eased = t * t * (3.0 - 2.0 * t);
+  if (k.roleFadeIn) {
+    SetPanelAlpha(root, "menuParent", eased);
+    if (t >= 1.0) {
+      k.roleFadeAt = 0;
+      s_pick = PICK_NONE;
+      Log("game menu: role transition finished");
+    }
+    return;
+  }
+  SetPanelAlpha(root, "characterSelectionParent", 1.0 - eased);
+  if (t >= 1.0) {
+    SetPanelAlpha(root, "menuParent", 0.0);
+    SetFrontendState(k.screen, FE_MENU);
+    SetPanelAlpha(root, "characterSelectionParent", 1.0);
+    const Want w = Compute(k, false);
+    Apply(k, w);
+    if (s_pick == PICK_HOST) ShowLobbyPage(k, I_HOST);
+    else if (w.shown[I_CLIENT_ROLE]) ShowLobbyPage(k, I_JOIN);
+    k.roleFadeIn = true;
+    k.roleFadeAt = now;
+  }
 }
 
 // ---------------- нажатия ----------------
@@ -626,18 +761,32 @@ uint64_t ClipboardId() {
   return id;
 }
 void Pressed(MenuKind* k, int id) {  // внутри AS3 — Movie уже наш
+  if (!k || !k->shown[id]) return;
   const MpSnap m = MpSnapshot();
-  if (id == I_HOST) MpCmd(MPA_LOBBY_OPEN, 0, 0);
-  else if (id >= I_FRIEND0 && id < I_FRIEND0 + kFriends && size_t(id - I_FRIEND0) < m.friends.size())
-    MpCmd(MPA_CONNECT, 0, m.friends[size_t(id - I_FRIEND0)].id);
+  if (id == I_HOST) {
+    if (m.lobbyOpen || m.state != MPS_IDLE) return;
+    MpCmd(MPA_MODE, MPM_CAMPAIGN, 0);
+    MpCmd(MPA_AVATAR, AV_HUMAN, 0);
+    MpCmd(MPA_LOBBY_OPEN, 0, 0);
+  } else if (id >= I_SERVER0 && id < I_STATUS && k->serverIds[id - I_SERVER0])
+    MpCmd(MPA_CONNECT, 0, k->serverIds[id - I_SERVER0]);
+  else if (id >= I_FRIEND0 && id < I_LAST && k->friendIds[id - I_FRIEND0])
+    MpCmd(MPA_CONNECT, 0, k->friendIds[id - I_FRIEND0]);
+  else if (id == I_INVITE) MpOpenInviteOverlay();
+  else if (id == I_LOBBY_ID) AlienMod::RequestLobbyIdInput();
+  else if (id >= I_INVITE0 && id < I_COUNT && k->inviteIds[id - I_INVITE0])
+    MpCmd(MPA_INVITE, 0, k->inviteIds[id - I_INVITE0]);
   else if (id == I_LAST && m.peer) MpCmd(MPA_CONNECT, 0, m.peer);
   else if (id == I_CLIP) {
     const uint64_t to = ClipboardId();
     if (to && to != m.me) MpCmd(MPA_CONNECT, 0, to);
     else Log("game menu: no Steam ID in the clipboard");
-  } else if (id == I_ROLE && k) OpenPicker(*k, 1);
-  else if (id == I_START) MpCmd(MPA_START, 0, 0);
-  else if (id == I_CLOSE) MpCmd(MPA_LOBBY_CLOSE, 0, 0);
+  } else if (id == I_ROLE) OpenPicker(*k, PICK_HOST);
+  else if (id == I_CLIENT_ROLE && m.role == MP_CLIENT && m.state == MPS_CONNECTED) OpenPicker(*k, PICK_CLIENT);
+  else if (id == I_START && k->startEnabled) MpCmd(MPA_START, 0, 0);
+  else if (id == I_CLOSE) {
+    MpCmd(MPA_LOBBY_CLOSE, 0, 0);
+  }
   else if (id == I_LEAVE) MpCmd(MPA_DISCONNECT, 0, 0);
   else if (id >= I_KICK0 && id < I_KICK0 + kPlayers && size_t(id - I_KICK0) < m.members.size())
     MpCmd(MPA_KICK, 0, m.members[size_t(id - I_KICK0)].id);
@@ -649,15 +798,17 @@ void Pressed(MenuKind* k, int id) {  // внутри AS3 — Movie уже наш
     Rel(v);
     if (idx < 0) return;
     k->step[id] = idx;
-    if (id == I_MODE) MpCmd(MPA_MODE, idx, 0);
-    else if (id == I_MISSION) MpCmd(MPA_MISSION, idx + 1, 0);
+    if (id == I_MISSION) {
+      MpCmd(MPA_MISSION, idx + 1, 0);
+      MpCmd(MPA_MODE, idx ? MPM_MISSION : MPM_CAMPAIGN, 0);
+    }
     else if (id == I_DIFF) MpCmd(MPA_DIFF, idx, 0);
-    else if (id == I_MAP && size_t(idx) < k->mapIds.size()) MpSetSurvivorMap(k->mapIds[size_t(idx)]);
   } else {
     return;
   }
   Log("game menu: item %d in %s", id, k ? k->overlay : "?");
-  if (k) Apply(*k, Compute(*k, false));  // подписи — сразу
+  Apply(*k, Compute(*k, false));
+  if (id == I_CLOSE) Call(k->menu, "back");
 }
 // GFx::FunctionHandler: {vtable, счётчик ссылок}; vt[0] — удаляющий деструктор (не удаляем: объект статический),
 // vt[1] — Call(const Params&): Params[1] — Movie, Params[6] — userData (номер пункта)
@@ -667,10 +818,18 @@ void __thiscall PressCall(PressHandler*, const uint32_t* params) {
   if (!params) return;
   const addr movie = params[1];
   const int id = int(params[6]);
-  if (id <= I_ROOT || id >= I_COUNT) return;
+  if (id <= I_ROOT || id > kHostPageBack) return;
   Busy busy;  // тик сейчас не трогает меню (тот же поток — значит, вложенно из Apply: не наше событие)
   if (!busy.ok) return;
-  if (!Safe([&] { Pressed(KindOf(movie), id); })) Log("game menu: access violation in a button handler");
+  if (!Safe([&] {
+        MenuKind* k = KindOf(movie);
+        if (id != kHostPageBack) {
+          Pressed(k, id);
+        } else if (k && MpSnapshot().lobbyOpen) {
+          MpCmd(MPA_LOBBY_CLOSE, 0, 0);
+          Log("game menu: closed lobby on host page back");
+        }
+      })) Log("game menu: access violation in a button handler");
 }
 const void* const kPressVt[2] = { reinterpret_cast<const void*>(&PressDtor), reinterpret_cast<const void*>(&PressCall) };
 PressHandler s_press{ kPressVt, 1 << 24 };
@@ -678,32 +837,34 @@ PressHandler s_press{ kPressVt, 1 << 24 };
 // ---------------- вставка ----------------
 void Inject(MenuKind& k, const GValue& root) {
   const addr as = AsRoot(k.movie);
-  GValue rootPage{};
-  const bool gm = Get(root, "menu", k.menu), gp = gm && Get(k.menu, "rootPage", rootPage);
+  GValue playPage{};
+  const bool gm = Get(root, "menu", k.menu), gp = gm && GetPlayPage(k.menu, playPage);
   if (!as || !gm || !gp) {
-    Log("game menu: %s — asRoot %08X, root type %X; menu %d (type %X), rootPage %d (type %X)", k.overlay, unsigned(as),
-        unsigned(root.type), int(gm), unsigned(k.menu.type), int(gp), unsigned(rootPage.type));
+    Log("game menu: %s — asRoot %08X, root type %X; menu %d (type %X), Play page %d", k.overlay, unsigned(as),
+        unsigned(root.type), int(gm), unsigned(k.menu.type), int(gp));
     k.failed = true;
-    Rel(rootPage);
+    Rel(playPage);
     return;
   }
-  if (!k.pause) {  // карты выживания — значения переключателя
-    k.mapIds.clear();
-    for (const MpMap& mp : MpSurvivorMaps()) k.mapIds.push_back(mp.id);
-  }
+  ReturnFromModPage(k.menu);
   Want w = Compute(k, true);
-  for (const std::string& id : k.mapIds) w.stepLabels[I_MAP].push_back(MpMapName(id));
-  if (w.stepLabels[I_MAP].empty()) w.stepLabels[I_MAP].push_back(L("карт выживания нет (DLC)", "no Survivor maps (DLC)"));
   GValue pages[I_COUNT]{};
   int made = 0;
   auto create = [&](int i) {
     const Spec sp = SpecOf(i);
-    const GValue& page = sp.parent < 0 ? rootPage : pages[sp.parent];
+    const GValue& page = sp.parent < 0 ? playPage : pages[sp.parent];
     if (!IsObj(page) && sp.parent >= 0) return;
     if (sp.kind == K_EXP) {
-      const GValue a[1] = { Str(w.label[i].c_str()) };
-      VSlot<CreateObjectFn>(as, 0xb8)(as, &k.items[i], "frontend.menu.MenuItemExpandable", a, 1);
+      const bool onOpen = i == I_HOST || i == I_INVITE;
+      if (onOpen) VSlot<CreateFunctionFn>(as, 0xc0)(as, &k.fns[i], &s_press, reinterpret_cast<void*>(intptr_t(i)));
+      const GValue a[] = { Str(w.label[i].c_str()), k.fns[i] };
+      VSlot<CreateObjectFn>(as, 0xb8)(as, &k.items[i], "frontend.menu.MenuItemExpandable", a, onOpen ? 2 : 1);
       if (IsObj(k.items[i])) Get(k.items[i], "page", pages[i]);
+      if (i == I_HOST && IsObj(pages[i])) {
+        VSlot<CreateFunctionFn>(as, 0xc0)(as, &k.hostBackFn, &s_press, reinterpret_cast<void*>(intptr_t(kHostPageBack)));
+        const GValue listener[] = { Str("menuPageBeforeBack"), k.hostBackFn, Bool(false), Int(0), Bool(true) };
+        Call(pages[i], "addEventListener", listener, 5);
+      }
     } else {
       VSlot<CreateFunctionFn>(as, 0xc0)(as, &k.fns[i], &s_press, reinterpret_cast<void*>(intptr_t(i)));
       if (!IsObj(k.fns[i])) return;
@@ -728,9 +889,17 @@ void Inject(MenuKind& k, const GValue& root) {
       return;
     }
     Set(k.items[i], "data", Int(kIdBase + i));
+    if (i == I_NO_SERVERS || i == I_INVITE_STATUS || i == I_MODE || i == I_STATUS ||
+        (i >= I_CLIENT_PLAYERS && i <= I_CLIENT_DIFF) || i == I_CLIENT_START)
+      Set(k.items[i], "enabled", Bool(false));
     if (i == I_ROOT) {
       const GValue add[2] = { k.items[i], Int(k.index) };
-      Call(rootPage, "addItemAtIndex", add, 2);
+      if (!Call(playPage, "addItemAtIndex", add, 2)) {
+        Rel(pages[i]);
+        Rel(k.items[i]);
+        return;
+      }
+      s_menuAttached = true;
     } else {
       Call(page, "addItem", &k.items[i], 1);
     }
@@ -740,8 +909,12 @@ void Inject(MenuKind& k, const GValue& root) {
   bool done[I_COUNT] = {};
   for (int i : kOrder) {  // корень и его страница — в нужном порядке; вложенное — сразу за своим подменю
     create(i), done[i] = true;
-    if (i == I_JOIN)
+    if (i == I_SERVERS)
+      for (int j = I_NO_SERVERS; j < I_STATUS; j++) create(j), done[j] = true;
+    if (i == I_LOBBY_ID)
       for (int j = I_FRIEND0; j <= I_CLIP; j++) create(j), done[j] = true;
+    if (i == I_INVITE)
+      for (int j = I_INVITE_STATUS; j < I_COUNT; j++) create(j), done[j] = true;
     if (i == I_PLAYERS) {
       for (int p = 0; p < kPlayers; p++) {
         create(I_PL0 + p), done[I_PL0 + p] = true;
@@ -755,7 +928,12 @@ void Inject(MenuKind& k, const GValue& root) {
   Call(k.menu, "rebuildItemMap"), Call(k.menu, "rebuildPageMap");
   Apply(k, w);
   Call(k.menu, "refresh");
-  Rel(rootPage);
+  Rel(playPage);
+  if (!s_menuAttached) {
+    Log("game menu: could not add the Multiplayer item to Play");
+    k.failed = true;
+    return;
+  }
   k.injected = true;
   Log("game menu: «%s» added to %s (%d items)", w.label[I_ROOT].c_str(), k.overlay, made);
 }
@@ -767,7 +945,7 @@ void MenuTick() {  // поток интерфейса игры, SteamAPI_RunCall
   s_uiTid = GetCurrentThreadId();
   const ms_t now = NowMs();
   const bool rel = s_releaseReq.exchange(false);
-  if (now - s_tickAt < 100 && !rel) return;
+  if (now - s_tickAt < (s_pick != PICK_NONE ? 16 : 100) && !rel) return;
   s_tickAt = now;
   Busy busy;
   if (!busy.ok) {
@@ -783,7 +961,7 @@ void MenuTick() {  // поток интерфейса игры, SteamAPI_RunCall
       else Forget(k);
       k.movie = 0, k.quietUntil = now + 10000;
     }
-  if (!MpGameMenuOn()) {  // кнопки выключили: свои объекты отпустить (пункты в меню игры останутся до его пересоздания)
+  if (s_menuUnloading || !MpGameMenuOn()) {
     for (MenuKind& k : s_menus) {
       if (!k.injected && !IsObj(k.menu)) continue;
       if (st != k.gameState) {  // экрана уже нет (вышли из меню) — только забыть
@@ -846,10 +1024,23 @@ void MenuTick() {  // поток интерфейса игры, SteamAPI_RunCall
       }
       continue;
     }
+    if (k.roleFadeAt) {
+      MovieLock lk(movie);
+      if (lk.ok) RoleFadeTick(k, root, now);
+      continue;
+    }
     if (now - k.refreshAt < 500) continue;
     k.refreshAt = now;
     MovieLock lk(movie);
-    if (lk.ok && !Safe([&] { Apply(k, Compute(k, false)); })) Log("game menu: %s — access violation while updating", k.overlay);
+    if (lk.ok && !Safe([&] {
+          const Want w = Compute(k, false);
+          Apply(k, w);
+          if (!w.clientLobby) k.clientPageOpened = false;
+          else if (!k.clientPageOpened && s_pick == PICK_NONE) {
+            k.clientPageOpened = ShowLobbyPage(k, I_JOIN);
+            if (k.clientPageOpened) Log("game menu: opened the connected client's lobby");
+          }
+        })) Log("game menu: %s — access violation while updating", k.overlay);
   }
 }
 void OnRunCallbacks(Invocation&) {
@@ -902,26 +1093,42 @@ void InstallPortraits() {
   std::wstring dir(exe);
   dir = dir.substr(0, dir.find_last_of(L"\\/") + 1) + L"DATA\\UI\\DLC\\";
   CreateDirectoryW(dir.c_str(), nullptr);
-  for (const MpPortrait& p : kMpPortraits) {
+  const auto install = [&](const MpPortrait& p) {
     const std::wstring f = dir + p.file;
-    // уже лежит такой же (по размеру и началу данных после заголовка) — не трогаем
     if (const HANDLE r = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr); r != INVALID_HANDLE_VALUE) {
-      uint8_t head[256] = {};
+      std::vector<uint8_t> existing(p.size);
       DWORD got = 0;
       const DWORD size = GetFileSize(r, nullptr);
-      ReadFile(r, head, sizeof head, &got, nullptr);
+      const bool same = size == p.size && ReadFile(r, existing.data(), size, &got, nullptr) && got == size &&
+                        !memcmp(existing.data(), p.data, size);
       CloseHandle(r);
-      if (size == p.size && got == sizeof head && !memcmp(head, p.data, sizeof head)) continue;
+      if (same) return;
     }
     const HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
       Log("game menu: couldn't write the portrait %ls (error %lu)", f.c_str(), GetLastError());
-      continue;
+      return;
     }
     DWORD wr = 0;
-    WriteFile(h, p.data, DWORD(p.size), &wr, nullptr);
+    const bool ok = WriteFile(h, p.data, DWORD(p.size), &wr, nullptr) && wr == p.size;
     CloseHandle(h);
-    Log("game menu: portrait written to %ls", f.c_str());
+    Log("game menu: %s %ls", ok ? "portrait written to" : "could not finish writing portrait to", f.c_str());
+  };
+  for (const MpPortrait& p : kMpPortraits) install(p);
+
+  HMODULE self = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&InstallPortraits), &self)) return;
+  const struct { int id; const wchar_t* file; } concepts[] = {
+    { MP_CONCEPT_ALIEN, L"MP_CONCEPT_ALIEN_V2.DDS" },
+    { MP_CONCEPT_TAYLOR, L"MP_CONCEPT_TAYLOR_V2.DDS" },
+    { MP_CONCEPT_SAMUELS, L"MP_CONCEPT_SAMUELS_V2.DDS" },
+  };
+  for (const auto& concept : concepts) {
+    const HRSRC resource = FindResourceW(self, MAKEINTRESOURCEW(concept.id), MAKEINTRESOURCEW(10)); // RCDATA
+    const HGLOBAL loaded = resource ? LoadResource(self, resource) : nullptr;
+    const auto* bytes = loaded ? static_cast<const uint8_t*>(LockResource(loaded)) : nullptr;
+    if (bytes) install({ concept.file, bytes, SizeofResource(self, resource) });
   }
 }
 
@@ -941,6 +1148,12 @@ void GameMenuReleaseNow(const char* why) {
     else Forget(k), Log("game menu: %s — access violation while releasing (%s), forgotten", k.overlay, why);
     k.movie = 0;
   }
+}
+
+void GameMenuPrepareUnload() {
+  s_menuUnloading = true;
+  for (int i = 0; i < 100 && s_menuAttached; ++i) Sleep(10);
+  if (s_menuAttached) Log("game menu: the game thread did not remove the Multiplayer item before unload");
 }
 
 void InstallGameMenu() {

@@ -3,6 +3,7 @@
 Credentials stay in memory and are sent only to GitHub's API. Never print them.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -69,8 +70,10 @@ def main():
         from urllib.parse import quote
         upload = f'https://uploads.github.com/repos/{REPO}/releases/{release["id"]}/assets?name={quote(Path(args.asset).name)}'
         asset = request(upload, token, binary=args.asset)
-        if asset['size'] != Path(args.asset).stat().st_size:
-            raise SystemExit('Uploaded asset size mismatch; release remains a draft')
+        with Path(args.asset).open('rb') as package:
+            digest = 'sha256:' + hashlib.file_digest(package, 'sha256').hexdigest()
+        if asset['size'] != Path(args.asset).stat().st_size or asset.get('digest') != digest:
+            raise SystemExit('Uploaded asset size or SHA-256 mismatch; release remains a draft')
         req = urllib.request.Request(API + '/releases/' + str(release['id']),
             data=json.dumps({'draft': False}).encode(), method='PATCH',
             headers={'Authorization': 'Bearer '+token, 'User-Agent': 'AlienPlayable-release',

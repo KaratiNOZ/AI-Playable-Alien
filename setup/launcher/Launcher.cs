@@ -320,10 +320,14 @@ internal sealed class Launcher
         {
             UpdateRadar();
             var saved = ReadSetting("game");
-            if (saved.Length == 0) { await Discover(); return; }
-            int check = stateRevision + 1;
-            if (!await Inspect(saved, true, true) && check == stateRevision && errors.Length == 0)
-                await Discover();
+            if (saved.Length == 0) await Discover();
+            else
+            {
+                int check = stateRevision + 1;
+                if (!await Inspect(saved, true, true) && check == stateRevision && errors.Length == 0)
+                    await Discover();
+            }
+            if (!await CheckForUpdate()) await ApplyDownloadedUpdate();
         };
         window.StateChanged += (sender, args) => UpdateRadar();
         window.SourceInitialized += (sender, args) => ApplyCaption();
@@ -630,9 +634,51 @@ internal sealed class Launcher
         }
     }
 
-    private async Task Perform(string action)
+    private async Task<bool> CheckForUpdate()
+    {
+        if (Updater.ParseVersion(version) == null) return false;
+        string previousStatus = statusKey;
+        busy = true;
+        UpdateControls();
+        SetStatus("CheckingUpdate");
+        var progress = Element<ProgressBar>("Progress");
+        progress.IsIndeterminate = true;
+        try
+        {
+            string package = await Task.Run(() => Updater.Prepare(version,
+                () => window.Dispatcher.BeginInvoke(new Action(() => SetStatus("DownloadingUpdate")))));
+            if (package == null) { SetStatus(previousStatus); return false; }
+            Updater.Launch(package, game.Valid && game.Installed);
+            busy = false;
+            window.Close();
+            return true;
+        }
+        catch (Exception error) { AddError(Text("UpdateFailed") + "\n" + error); return false; }
+        finally
+        {
+            busy = false;
+            progress.IsIndeterminate = false;
+            UpdateControls();
+        }
+    }
+
+    private async Task ApplyDownloadedUpdate()
+    {
+        if (!game.Valid || !File.Exists(Updater.PendingGameUpdate)) return;
+        var processes = Process.GetProcessesByName("AI");
+        foreach (var process in processes) process.Dispose();
+        if (processes.Length != 0) { SetStatus("CloseGameForUpdate"); return; }
+        await Perform("--install", true);
+    }
+
+    private async Task Perform(string action, bool automatic = false)
     {
         if (busy || checking || !game.Valid) return;
+        if (action == "--play" && File.Exists(Updater.PendingGameUpdate))
+        {
+            await ApplyDownloadedUpdate();
+            if (File.Exists(Updater.PendingGameUpdate)) return;
+        }
         if (action == "--uninstall" || (action == "--install" && game.Different))
         {
             string message = Text(action == "--uninstall" ? "Restore" : "Different") + "\n\n" + Text("ConfirmContinue");
@@ -655,7 +701,7 @@ internal sealed class Launcher
         try
         {
             string path = game.Folder;
-            int selection = Components();
+            int selection = automatic ? (game.Levels ? 3 : 1) : Components();
             bool shortcut = (!game.PackageKnown || game.Injector) && Element<CheckBox>("Shortcut").IsChecked == true;
             var args = new List<string> { action, path, "--lang", language.ToString(),
                 "--components", (action == "--uninstall" ? 3 : selection).ToString(), "--managed", "1",
@@ -681,7 +727,15 @@ internal sealed class Launcher
                 AddError(reply.Text.Length > 0 ? reply.Text : "AlienModSetupWorker.exe (" + reply.Code + ")",
                     reply.Text.Length > 0);
             else if (valid && action != "--play")
+            {
+                int required = game.Levels ? 3 : 1;
+                if (action == "--install" && (selection & required) == required && File.Exists(Updater.PendingGameUpdate))
+                {
+                    File.WriteAllText(Updater.AppliedGameUpdate, "");
+                    File.Delete(Updater.PendingGameUpdate);
+                }
                 SetStatus(action == "--uninstall" ? "Restored" : action == "--verify" ? "Verified" : "Done");
+            }
         }
         catch (Exception error) { AddError(error.ToString()); }
         finally
@@ -747,6 +801,7 @@ internal sealed class Launcher
         report.AppendLine("AlienInjectorUI.exe — " + FilePresence(game.Injector));
         report.AppendLine();
         report.AppendLine(Text("LogGuide"));
+        report.AppendLine(Text("ServerLog"));
         report.AppendLine(Text("LogPath") + " — " + Worker.Root);
         report.AppendLine(Text("InstallerLog") + " — " + logPath);
         if (includeErrors && errors.Length != 0) report.AppendLine().Append(errors);

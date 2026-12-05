@@ -109,6 +109,7 @@ inline addr GetEntityHandle = 0x008c3360, FindEntity = 0x009236a0, EntityManager
 inline addr LinkDispatch = 0x008be0d0, LinkDispatchComposite = 0x00965920;
 inline addr FindParamString = 0x005991a0, FindParamBool = 0x00630590, FindParamVector = 0x008d63c0;
 inline addr SpawnImpl = 0x004905c0, VT_ENT = 0x011d08d8, VT_ENT_IFACE = 0x011d0540;
+inline addr DespawnImpl = 0x004be020, CharacterSpawnState = 0x004e41f0;
 // ---- часы игры (FUN_00773050): игровая дельта = реальная × масштаб, если флаг включён ----
 inline addr TimeScaleOn = 0x016410d8;  // bool: использовать TimeScale
 inline addr TimeScale   = 0x016410c8;  // double: масштаб времени (1 — норма, ~0 — стоп)
@@ -296,6 +297,7 @@ typedef uint8_t(__thiscall* FindParamStringFn)(addr ei, addr entRef, addr guidRe
 typedef void(__thiscall* CallTriggersFn)(addr entityInterface, addr entRef, addr guidRef, addr triggerInfoRef, double t);
 typedef void(__thiscall* GetEntityHandleFn)(addr entity, uint32_t* out);
 typedef addr*(__thiscall* FindEntityFn)(addr entityManager, addr* out, const uint32_t* handle);
+void ReleaseRef(addr handle);
 typedef uint32_t(__thiscall* SpawnFn)(addr self, addr handleRef, addr triggerInfoRef);
 
 template <class F> inline F Fn(addr va) { return reinterpret_cast<F>(VA(va)); }

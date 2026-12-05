@@ -13,7 +13,7 @@ struct Hook {
   addr target = 0, tramp = 0;
   uint8_t* thunk = nullptr;
   std::vector<Listener> ls;
-  bool anyLeave = false, lock = false;
+  bool anyLeave = false, lock = false, observeNested = false;
 };
 
 static std::map<addr, Hook*> g_hooks;
@@ -45,7 +45,7 @@ extern "C" uint32_t __cdecl OnEnterC(EnterCtx* c) {
   Hook* h = reinterpret_cast<Hook*>(c->slot);
   DWORD le = GetLastError();
   ThreadState* ts = TS(true);
-  if (ts && !ts->inCb) {
+  if (ts && (!ts->inCb || (ts->inCb == 1 && h->observeNested))) {
     Invocation inv;
     memset(&inv, 0, sizeof inv);
     inv.cpu = &c->cpu;
@@ -143,15 +143,19 @@ static void LogTarget(const char* what, addr target, MH_STATUS s) {
   else Log("%s %08X: %s", what, unsigned(target), MH_StatusToString(s));
 }
 
-bool Attach(addr target, Callback onEnter, Callback onLeave, bool lock) {
+bool Attach(addr target, Callback onEnter, Callback onLeave, bool lock, bool observeNested) {
   if (!target) return false;
   Hook* h;
   auto it = g_hooks.find(target);
+  // Nested diagnostic hooks are exclusive and run without taking the script lock.
+  if (observeNested && (lock || it != g_hooks.end())) return false;
+  if (it != g_hooks.end() && it->second->observeNested) return false;
   if (it != g_hooks.end()) {
     h = it->second;
   } else {
     h = new Hook();
     h->target = target;
+    h->observeNested = observeNested;
     h->thunk = CodeAlloc(16);
     Asm a{ h->thunk };
     a.b({ 0x68 });  // push Hook*

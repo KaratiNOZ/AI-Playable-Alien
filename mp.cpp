@@ -36,6 +36,8 @@
 // Меню зовёт MpCmd/MpSnapshot прямо из потока рендера — им общий замок не нужен. Обратный вызов Steam регистрируется
 // и уровень грузится только в главном потоке игры (слушатель SteamAPI_RunCallbacks).
 #include "mp.h"
+#include "mp_avatar_spawn.h"
+#include "mp_world.h"
 #include "game.h"
 #include "interceptor.h"
 #include "mp_names.h"
@@ -107,6 +109,9 @@ namespace {
 // ---------------- Steam (SDK ~1.26: ISteamNetworking005, ISteamUser017, ISteamFriends014) ----------------
 // методы интерфейсов — thiscall, CSteamID по значению = 8 байт на стеке; GetSteamID возвращает класс через скрытый указатель
 typedef addr(__cdecl* SteamGetFn)();
+typedef int(__cdecl* SteamHandleFn)();
+typedef addr(__thiscall* SteamGetFriendsFn)(addr self, int user, int pipe, const char* version);
+typedef void(__thiscall* SteamInviteOverlayFn)(addr self, const char* connect);
 typedef bool(__thiscall* SendP2PFn)(addr self, uint64_t to, const void* data, uint32_t size, int sendType, int channel);
 typedef bool(__thiscall* AvailP2PFn)(addr self, uint32_t* size, int channel);
 typedef bool(__thiscall* ReadP2PFn)(addr self, void* dest, uint32_t cap, uint32_t* size, uint64_t* from, int channel);
@@ -114,6 +119,9 @@ typedef bool(__thiscall* SessionFn)(addr self, uint64_t who);
 typedef bool(__thiscall* RelayFn)(addr self, bool allow);
 typedef uint64_t*(__thiscall* GetSteamIdFn)(addr self, uint64_t* out);
 typedef const char*(__thiscall* PersonaNameFn)(addr self);
+typedef bool(__thiscall* SetPresenceFn)(addr self, const char* key, const char* value);
+typedef const char*(__thiscall* GetPresenceFn)(addr self, uint64_t user, const char* key);
+typedef bool(__thiscall* InviteFn)(addr self, uint64_t user, const char* connect);
 typedef bool(__thiscall* SessionStateFn)(addr self, uint64_t who, void* state);
 typedef int(__thiscall* FriendCountFn)(addr self, int flags);
 typedef uint64_t*(__thiscall* FriendByIndexFn)(addr self, uint64_t* out, int index, int flags);
@@ -122,7 +130,9 @@ typedef bool(__thiscall* FriendGameFn)(addr self, uint64_t who, void* info);
 typedef void(__cdecl* RegCbFn)(void* cb, int id);
 typedef void(__cdecl* UnregCbFn)(void* cb);
 enum { NET_SEND = 0, NET_AVAIL = 1, NET_READ = 2, NET_ACCEPT = 3, NET_CLOSE = 4, NET_STATE = 6, NET_RELAY = 7 };
-enum { FR_COUNT = 3, FR_BY_INDEX = 4, FR_NAME = 7, FR_GAME = 8 };  // ISteamFriends014
+enum { FR_COUNT = 3, FR_BY_INDEX = 4, FR_NAME = 7, FR_GAME = 8, FR_SET_PRESENCE = 37, FR_GET_PRESENCE = 39, FR_INVITE = 43 };  // ISteamFriends014
+constexpr char kLobbyPresence[] = "gagens_playable_alien_lobby";
+constexpr int kClientGetFriends = 8, kFriends018InviteOverlay = 73;
 constexpr int kFriendImmediate = 4;
 constexpr uint32_t kAppId = 214490;  // Alien: Isolation
 // P2PSessionState_t (pack 8): активна, соединяется, ошибка, через relay, байт/пакетов в очереди, IP, порт
@@ -139,6 +149,7 @@ const char* P2PError(int e) {
 }
 enum { P2P_UNRELIABLE = 0, P2P_RELIABLE = 2 };
 constexpr int kCbSessionRequest = 1202;  // k_iSteamNetworkingCallbacks + 2: P2PSessionRequest_t { CSteamID }
+constexpr int kCbInviteJoin = 337;       // GameRichPresenceJoinRequested_t
 constexpr uint64_t kSteamId0 = 76561197960265728ull;
 template <class F> F VSlot(addr iface, int i) { return reinterpret_cast<F>(rp(rp(iface) + addr(i) * 4)); }
 
@@ -151,11 +162,12 @@ struct WHdr { uint32_t magic; uint8_t ver, type; uint16_t n; };
 struct WTrig { uint32_t ent, inst, out; float delay; };
 struct WRetreat { uint64_t target; uint16_t level; };
 #pragma pack(pop)
-enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W_FORGET = 7, W_LOBBY = 8, W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12 };
+enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W_FORGET = 7, W_LOBBY = 8,
+       W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13 };
 enum { ACT_ATTACK = 1 };  // W_ACT клиент -> хост: [что]; удар Чужого по кнопке — Чужой-кукла хоста бьёт (puppet.cpp)
 enum { KICK_KICKED = 0, KICK_BANNED = 1, KICK_CLOSED = 2, KICK_FULL = 3 };
 constexpr uint32_t kMagic = 0x504D4941;  // "AIMP"
-constexpr uint8_t kVer = 10;  // 10: + какие роли есть на уровнях режима (0.20)  // 9: + лицехват, свой персонаж выживания (0.19)  // 5: + выживание (0.16); 6: + STATE — тела (0.17); 7: + кто есть кто, удар (0.17.1); 8: + миссии, хост за кого угодно (0.18)
+constexpr uint8_t kVer = 11;  // readiness and world identity on gameplay traffic
 constexpr int kChan = 3, kSelfChan = 7;
 constexpr size_t kTrigPerPacket = 300;
 constexpr uint32_t kOutOnThink = 0x8FECEA29u, kOutRefreshed = 0xAAB30B8Fu;  // ShortGuid("on_think"), ShortGuid("refreshed")
@@ -163,7 +175,6 @@ constexpr uint32_t kNoisyPerSec = 3, kNoisyPer10s = 8, kNoisyPerMin = 12;  // ч
 constexpr ms_t kSendDelayMs = 150;
 constexpr ms_t kSilentDrop = 15000;  // столько молчит — пропал
 constexpr ms_t kStateEvery = 50;     // тело игрока — 20 раз в секунду
-constexpr ms_t kStateAfterLoad = 2000;  // после загрузки уровня — не сразу (персонажи ещё создаются)
 
 // ---------------- состояние ----------------
 // Замок не может повесить игру навсегда: если его держат дольше секунды (держатель упал внутри Safe и не отпустил —
@@ -202,6 +213,7 @@ std::atomic<bool> s_tap{ false }, s_suppress{ false }, s_gameMenu{ false };
 std::atomic<bool> s_settled{ false };
 constexpr ms_t kSettleMs = 10000;
 std::atomic<bool> s_lobbyOpen{ false }, s_started{ false };  // хост: лобби открыто; игра идёт (у хоста и у клиента)
+uint64_t s_inviteTo = 0;  // под s_mx, отправляет сетевой поток
 std::atomic<int> s_memberCount{ 0 };
 std::atomic<addr> s_lastTI{ 0 };     // TriggerInfo последнего живого вызова (куча, пул — у вызовов разный)
 std::atomic<ms_t> s_lastTIAt{ 0 };   // повтор берёт только свежий: после смены уровня старый может быть освобождён
@@ -223,7 +235,21 @@ struct JEntry { MpTrig t; };
 struct Replay { WTrig w; };
 struct QItem { WTrig w; ms_t at; };
 struct Rate { ms_t t0, t10, t60; uint32_t n, n10, n60; bool noisy; };
-struct Member { uint64_t id; std::string name; int avatar, skin, chr; uint32_t missions; ms_t joinedAt, lastRecv; int pingMs; };
+struct Member {
+  uint64_t id;
+  std::string name;
+  int avatar, skin, chr;
+  uint32_t missions;
+  ms_t joinedAt, lastRecv;
+  int pingMs;
+  MpWorldLink world;
+};
+struct WorldPeer { uint64_t id; MpWorldLink link; };
+uint64_t s_hostWorld = 0, s_clientLoad = 0;
+MpWorldLink s_clientBoundWorld;
+std::atomic<bool> s_localActorReady{ false };
+MpWorldLink s_readySent;
+ms_t s_readySentAt = 0;
 
 // всё ниже — под s_mx
 bool s_steamOk = false;
@@ -299,6 +325,18 @@ int s_verifyLeft = 20;  // первые пойманные выходы: про�
 // постоянный лог мультиплеера: AlienModUI.mp.log рядом с модом, только дописывается (основной лог перезаписывается при
 // каждом внедрении — 01.10.2026 так потерялась неудачная попытка подключиться). Больше 2 МБ — в .mp.prev.log.
 SRWLOCK s_logMx = SRWLOCK_INIT;
+void WriteMpLog(const std::wstring& base, const wchar_t* name, const wchar_t* previous, const char* line, DWORD size) {
+  const std::wstring file = base + name;
+  WIN32_FILE_ATTRIBUTE_DATA attrs;
+  if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &attrs) && attrs.nFileSizeLow > (2u << 20))
+    MoveFileExW(file.c_str(), (base + previous).c_str(), MOVEFILE_REPLACE_EXISTING);
+  const HANDLE handle = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return;
+  DWORD written;
+  WriteFile(handle, line, size, &written, nullptr);
+  CloseHandle(handle);
+}
 void MpLog(const char* fmt, ...) {
   char msg[512];
   va_list ap;
@@ -311,17 +349,12 @@ void MpLog(const char* fmt, ...) {
   char line[600];
   const int n = std::snprintf(line, sizeof line, "%04d-%02d-%02d %02d:%02d:%02d.%03d  %s\r\n", t.wYear, t.wMonth, t.wDay, t.wHour,
                               t.wMinute, t.wSecond, t.wMilliseconds, msg);
+  const DWORD size = DWORD(std::clamp(n, 0, int(sizeof line) - 1));
+  const std::wstring base = ModBase();
   AcquireSRWLockExclusive(&s_logMx);
-  const std::wstring f = ModBase() + L".mp.log";
-  WIN32_FILE_ATTRIBUTE_DATA fa;
-  if (GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > (2u << 20))
-    MoveFileExW(f.c_str(), (ModBase() + L".mp.prev.log").c_str(), MOVEFILE_REPLACE_EXISTING);
-  const HANDLE h = CreateFileW(f.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h != INVALID_HANDLE_VALUE) {
-    DWORD w;
-    WriteFile(h, line, DWORD(std::max(n, 0)), &w, nullptr);
-    CloseHandle(h);
-  }
+  WriteMpLog(base, L".mp.log", L".mp.prev.log", line, size);
+  if (s_role == MP_HOST && (s_lobbyOpen || std::strcmp(msg, "LOBBY CLOSED") == 0))
+    WriteMpLog(base, L".server.log", L".server.prev.log", line, size);
   ReleaseSRWLockExclusive(&s_logMx);
 }
 
@@ -350,6 +383,35 @@ std::string IdStr(uint64_t id) {
   char b[24];
   std::snprintf(b, sizeof b, "%llu", static_cast<unsigned long long>(id));
   return b;
+}
+uint64_t NextWorldToken() {  // s_mx
+  static uint64_t token = (GetTickCount64() << 24) | (uint64_t(GetCurrentProcessId()) << 8);
+  return ++token;
+}
+
+void ResetWorldTrafficLocked() {
+  s_settled = false;
+  s_replayQ.clear();
+  s_replayN = 0;
+  s_sendQ.clear();
+  s_forgetQ.clear();
+  s_hostKeys.clear();
+  s_sentKeys.clear();
+  s_rate.clear();
+  s_actRelay.clear();
+}
+
+void InvalidateLocalWorldLocked() {
+  s_localActorReady = false;
+  s_avatarDone = false;
+  if (s_role == MP_HOST) {
+    s_hostWorld = NextWorldToken();
+    s_lobbyLevel.clear();
+    s_lobbyDirty = true;
+  } else if (s_role == MP_CLIENT) {
+    s_clientLoad = NextWorldToken();
+  }
+  ResetWorldTrafficLocked();
 }
 
 uint64_t ParseId(const char* s) {  // MpParseId  // SteamID64, ссылка на профиль или код друга (ID аккаунта)
@@ -415,7 +477,6 @@ void SaveCfg() {  // вне s_mx
   WritePrivateProfileStringW(L"mp", L"tap", s_tap ? L"1" : L"0", f.c_str());
   WritePrivateProfileStringW(L"mp", L"suppress2", s_suppress ? L"1" : L"0", f.c_str());
   WritePrivateProfileStringW(L"mp", L"game_menu", s_gameMenu ? L"1" : L"0", f.c_str());
-  WritePrivateProfileStringW(L"mp", L"enabled", s_mpDisabled.load() ? L"0" : L"1", f.c_str());
   swprintf(b, 64, L"%d", PupHumanBody());
   WritePrivateProfileStringW(L"mp", L"human_body", b, f.c_str());
 }
@@ -424,8 +485,9 @@ void LoadCfg() {
   s_role = std::clamp(int(GetPrivateProfileIntW(L"mp", L"role", MP_OFF, f.c_str())), 0, 2);
   s_tap = GetPrivateProfileIntW(L"mp", L"tap", 0, f.c_str()) != 0;
   s_suppress = GetPrivateProfileIntW(L"mp", L"suppress2", 0, f.c_str()) != 0;  // по умолчанию выкл (см. s_settled)
-  s_gameMenu = GetPrivateProfileIntW(L"mp", L"game_menu", 0, f.c_str()) != 0;
+  s_gameMenu = GetPrivateProfileIntW(L"mp", L"game_menu", 1, f.c_str()) != 0;
   s_mpDisabled = GetPrivateProfileIntW(L"mp", L"enabled", 1, f.c_str()) == 0;
+  if (s_mpDisabled) s_role = MP_OFF;
   PupSetHumanBody(int(GetPrivateProfileIntW(L"mp", L"human_body", PB_AUTO, f.c_str())));
   wchar_t b[32] = {}, bans[2048] = {};
   GetPrivateProfileStringW(L"mp", L"peer", L"", b, 32, f.c_str());
@@ -450,6 +512,7 @@ void LoadCfg() {
 struct CbObj { const void* const* vt; uint8_t flags; int id; };
 void OnSessionRequest(uint64_t from) {  // поток игры (SteamAPI_RunCallbacks); только s_mx
   Lk l;
+  if (!l.owned || s_mpDisabled.load()) return;
   const int role = s_role;
   if (role == MP_HOST) {  // принимаем всех: забаненному и при закрытом лобби ответим отказом (KICK), а не молчанием
     MpLog("Steam: %llu wants into the lobby — accepting%s", static_cast<unsigned long long>(from),
@@ -468,6 +531,25 @@ int __thiscall CbSize(CbObj*) { return 8; }
 const void* const kCbVt[3] = { reinterpret_cast<const void*>(&CbRunIo), reinterpret_cast<const void*>(&CbRun),
                                reinterpret_cast<const void*>(&CbSize) };
 CbObj s_cb{ kCbVt, 0, kCbSessionRequest };
+struct InviteJoin { uint64_t friendId; char connect[256]; };
+static_assert(sizeof(InviteJoin) == 264);
+std::string InviteCommand() { return "+gagens_playable_alien_" + std::to_string(kVer); }
+void __thiscall InviteJoinRun(CbObj*, void* p) {
+  if (!p || s_cbDead || s_mpDisabled) return;
+  const auto& invite = *static_cast<const InviteJoin*>(p);
+  const auto command = InviteCommand();
+  if ((invite.friendId >> 32) == (kSteamId0 >> 32) &&
+      std::memcmp(invite.connect, command.c_str(), command.size() + 1) == 0) {
+    MpCmd(MPA_CONNECT, 0, invite.friendId);
+  }
+}
+void __thiscall InviteJoinRunIo(CbObj* cb, void* p, bool failed, uint64_t) {
+  if (!failed) InviteJoinRun(cb, p);
+}
+int __thiscall InviteJoinSize(CbObj*) { return sizeof(InviteJoin); }
+const void* const kInviteJoinVt[] = { reinterpret_cast<const void*>(&InviteJoinRunIo), reinterpret_cast<const void*>(&InviteJoinRun),
+                                     reinterpret_cast<const void*>(&InviteJoinSize) };
+CbObj s_inviteJoinCb{ kInviteJoinVt, 0, kCbInviteJoin };
 std::atomic<bool> s_cbReg{ false }, s_unregReq{ false }, s_unregDone{ false };
 
 bool SteamFind() {  // сетевой поток
@@ -509,12 +591,45 @@ bool SteamFind() {  // сетевой поток
   return true;
 }
 
-bool Send(uint64_t to, uint8_t type, const void* body, size_t n, int sendType, int chan = kChan) {  // сетевой поток, вне s_mx
+bool WorldTraffic(uint8_t type) {
+  return type == W_STATE || type == W_TRIG || type == W_FORGET || type == W_ACT || type == W_RETREAT;
+}
+
+bool LocalWorldReadyLocked() {
+  return s_started && s_localActorReady && s_hostWorld && !s_myLevel.empty() &&
+         _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0;
+}
+
+MpWorldLink ClientWorldLocked() {
+  const MpWorldLink next{ s_hostWorld, s_clientLoad };
+  if (!LocalWorldReadyLocked() || !MpWorldCanBind(s_clientBoundWorld, next)) return {};
+  return next;
+}
+
+MpWorldLink LinkForPeerLocked(uint64_t peer) {
+  if (!LocalWorldReadyLocked()) return {};
+  if (s_role == MP_HOST && s_lobbyOpen) {
+    const Member* member = MemberLocked(peer);
+    if (member && member->world.world == s_hostWorld) return member->world;
+  } else if (s_role == MP_CLIENT && s_state == MPS_CONNECTED && peer == s_peer) {
+    return ClientWorldLocked();
+  }
+  return {};
+}
+
+bool Send(uint64_t to, uint8_t type, const void* body, size_t n, int sendType, int chan = kChan,
+          MpWorldLink world = {}) {  // вне s_mx; игровые пакеты привязаны к снимку мира
   if (!s_net || !to) return false;
-  std::vector<uint8_t> b(sizeof(WHdr) + n);
+  const bool gameplay = WorldTraffic(type);
+  if (gameplay && !world) return false;
+  const size_t prefix = gameplay ? sizeof world : 0;
+  static_assert(sizeof(WHdr) == kMpEnvelopeBytes);
+  if (sendType == P2P_UNRELIABLE && sizeof(WHdr) + prefix + n > kMpUnreliableLimit) return false;
+  std::vector<uint8_t> b(sizeof(WHdr) + prefix + n);
   WHdr h{ kMagic, kVer, type, uint16_t(type == W_TRIG || type == W_FORGET ? n / sizeof(WTrig) : n) };
   memcpy(b.data(), &h, sizeof h);
-  if (n) memcpy(b.data() + sizeof h, body, n);
+  if (prefix) memcpy(b.data() + sizeof h, &world, prefix);
+  if (n) memcpy(b.data() + sizeof h + prefix, body, n);
   return VSlot<SendP2PFn>(s_net, NET_SEND)(s_net, to, b.data(), uint32_t(b.size()), sendType, chan);
 }
 // клиент -> хост: «я тут» (персонаж, облик, какие миссии есть, имя)
@@ -544,6 +659,7 @@ std::vector<uint8_t> LobbyPacketLocked() {
   b.push_back(uint8_t(s_lobbyChar));
   b.push_back(uint8_t(s_lobbyMission));
   b.push_back(s_lobbyRoles);
+  for (int i = 0; i < 8; ++i) b.push_back(uint8_t(s_hostWorld >> (8 * i)));
   const std::string map = s_lobbyMap.substr(0, 40);
   b.push_back(uint8_t(map.size()));
   b.insert(b.end(), map.begin(), map.end());
@@ -667,29 +783,43 @@ void MyLevelTick(ms_t now) {
   Lk l;
   s_myGameState = st;
   if (lvl != s_myLevel) {
+    if (s_role == MP_CLIENT) s_clientBoundWorld = {};
+    if (!s_myLevel.empty() || (s_role == MP_HOST && !lvl.empty())) InvalidateLocalWorldLocked();
     MpLog("my level: %s (game state %d)", lvl.empty() ? "(main menu / loading)" : lvl.c_str(), st);
     s_myLevel = lvl;
     if (!lvl.empty()) s_startAt = 0;  // уровень пошёл — запуск удался
     s_levelSince = now;
     s_settled = false;
-    // хост сам перешёл на другой уровень (сюжет): карта лобби — за ним, клиенты пойдут следом
-    if (s_role == MP_HOST && s_lobbyOpen && !lvl.empty() && _stricmp(lvl.c_str(), s_lobbyLevel.c_str()) != 0) {
-      MpLog("host is on %s", lvl.c_str());
-      s_lobbyLevel = lvl;
-      s_lobbyDirty = true;
-    }
+  }
+  if (s_role == MP_HOST && s_lobbyOpen && s_started && s_localActorReady &&
+      !lvl.empty() && _stricmp(lvl.c_str(), s_lobbyLevel.c_str()) != 0) {
+    MpLog("host world ready: %s", lvl.c_str());
+    s_lobbyLevel = lvl;
+    s_lobbyDirty = true;
   }
   // запустили, а через 20 с всё ещё в меню — режим недоступен (нет DLC) или игра не приняла запуск
   if (s_startAt && now - s_startAt > 20000 && s_myLevel.empty() && st != 6) {
     s_startAt = 0;
-    Status("режим не запустился: %s — есть ли у тебя это DLC?", "the mode didn't start: %s — do you own this DLC?", MpModeName(s_lobbyMode));
+    Status("игра не начала загрузку: %s", "the game did not begin loading: %s", MpModeName(s_lobbyMode));
   }
   // устоялся ли уровень: стоим на нём kSettleMs, игра не грузится, у клиента — тот же уровень, что у хоста
-  bool settled = !s_myLevel.empty() && st != 6 && now - s_levelSince >= kSettleMs;
+  bool settled = LocalWorldReadyLocked() && now - s_levelSince >= kSettleMs;
   if (s_role == MP_CLIENT) settled = settled && _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0;
   if (settled != s_settled) {
     s_settled = settled;
     MpLog("world sync %s (level %s)", settled ? "ON" : "off", s_myLevel.empty() ? "-" : s_myLevel.c_str());
+  }
+  static ms_t lastHostStatus = 0;
+  if (s_role == MP_HOST && s_lobbyOpen && now - lastHostStatus >= 5000) {
+    lastHostStatus = now;
+    MpLog("host status: started=%d mission=%d difficulty=%d game_state=%d level=%s synced=%d players=%u",
+          int(s_started.load()), s_lobbyMode == MPM_CAMPAIGN ? 1 : s_lobbyMission, s_lobbyDiff, st,
+          s_myLevel.empty() ? "-" : s_myLevel.c_str(), int(settled), unsigned(s_members.size() + 1));
+    for (const Member& member : s_members)
+      MpLog("peer status: %s (%llu) role=%d save_mask=%05X world_ready=%d ping_ms=%d last_packet_ms=%llu",
+            member.name.c_str(), static_cast<unsigned long long>(member.id), member.avatar, unsigned(member.missions),
+            int(bool(member.world) && member.world.world == s_hostWorld), member.pingMs,
+            static_cast<unsigned long long>(now >= member.lastRecv ? now - member.lastRecv : 0));
   }
   FollowLocked(now);
 }
@@ -740,9 +870,11 @@ addr IfaceOf(addr ent) {  // читает память игры — под Safe 
 }
 
 // ---------------- хуки (поток игры) ----------------
-void ReleaseRef(addr h);
 void OnTrigEnter(Invocation& inv) {
   if (s_mpDisabled.load()) return;
+  uint32_t output = 0;
+  if (!SafeRead(inv.arg[1], output)) return;
+  if (output == kMpAvatarSpawnOut || output == kMpAvatarDespawnOut) return;
   const addr ecx = inv.ecx, ti = rp(inv.arg[2]);
   if (ti) s_lastTI = ti, s_lastTIAt = NowMs();
   const int role = s_role;
@@ -758,7 +890,7 @@ void OnTrigEnter(Invocation& inv) {
   Fn<GetEntityHandleFn>(va::GetEntityHandle)(ent, eh);
   double delay = 0;
   memcpy(&delay, &inv.arg[3], sizeof delay);
-  const WTrig w{ eh[0], eh[1], rd<uint32_t>(inv.arg[1]), float(delay) };
+  const WTrig w{ eh[0], eh[1], output, float(delay) };
   const ms_t now = NowMs();
   if (sup) {
     bool kill;
@@ -822,13 +954,6 @@ void OnTrigEnter(Invocation& inv) {
 }
 void OnTrigLeave(Invocation&) {}  // только чтобы у вызовов был кадр (ActiveDepth)
 
-// освободить ссылку MemoryPtr<Entity> от find_entity: как игра, но без последней (её снятие удаляет объект — не наше дело)
-void ReleaseRef(addr h) {
-  volatile LONG* rc = reinterpret_cast<volatile LONG*>(h + 4);
-  for (LONG v = *rc; v > 1; v = *rc)
-    if (InterlockedCompareExchange(rc, v - 1, v) == v) return;
-}
-
 // игра началась и уровень загружен — отдать игроку (клиенту или хосту) выбранного персонажа (поток игры, общий замок)
 void AvatarTick() {
   const bool inGame = s_role == MP_CLIENT ? s_state == MPS_CONNECTED : s_role == MP_HOST && s_lobbyOpen;
@@ -885,7 +1010,14 @@ void AvatarTick() {
 void OnGameTick(Invocation&) {  // LocoUpdate: поток игры — персонаж клиента, повтор выходов
   if (s_mpDisabled.load()) return;
   AvatarTick();
-  if (s_replayN.load() <= 0) return;
+  if (s_started && s_avatarDone) {
+    const addr game = rp(rp(VA(va::GameGlobals)) + 0x48);
+    const int st = game ? rd<int>(game + 8) : 0;
+    s_localActorReady = (st == 4 || st == 5) && ReadCurrentPlayer() != 0;
+  } else {
+    s_localActorReady = false;
+  }
+  if (!s_localActorReady || s_replayN.load() <= 0) return;
   if (NowMs() - s_lastTIAt.load() > 500) return;  // свежего TriggerInfo нет (уровень грузится) — подождём
   std::vector<Replay> batch;
   {
@@ -968,6 +1100,19 @@ void HostHandle(uint64_t from, uint8_t type, const uint8_t* body, uint32_t bn, m
   }
   if (!m) return;  // не вошёл (ещё не было HELLO) — остальное не слушаем
   m->lastRecv = now;
+  if (type == W_READY && bn == sizeof(MpWorldLink)) {
+    MpWorldLink link;
+    memcpy(&link, body, sizeof link);
+    const bool wasReady = bool(m->world);
+    if (s_started) {
+      const auto change = MpWorldUpdateReady(m->world, s_hostWorld, link);
+      if (change != MpReadyChange::ignored) {
+        if (wasReady) PupForget(from);
+        MpLog("world readiness: %s %s", m->name.c_str(), change == MpReadyChange::ready ? "ready" : "loading");
+      }
+    }
+    return;
+  }
   if (type == W_PING && bn >= 4) memcpy(&pongT, body, 4), replyPong = true;
   if (type == W_PONG && bn >= 4) {
     uint32_t t;
@@ -995,7 +1140,7 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
     case W_LOBBY: {
       if (bn < 3) break;
       uint32_t p = 0;
-      if (bn < 8) break;
+      if (bn < 16) break;
       const bool started = body[p++] != 0;
       const uint8_t gen = body[p++];
       const int mode = body[p++] < kMpModeCount ? body[p - 1] : 0;
@@ -1005,6 +1150,9 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
       const int mission = body[p] >= 1 && body[p] <= kMpMissionCount ? body[p] : 1;
       p++;
       const uint8_t roles = body[p++] | uint8_t(1u << AV_HUMAN);
+      uint64_t world = 0;
+      memcpy(&world, body + p, sizeof world);
+      p += sizeof world;
       const uint32_t ml = body[p++];
       if (p + ml + 2 > bn) break;
       const std::string map(reinterpret_cast<const char*>(body + p), ml);
@@ -1014,6 +1162,7 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
       const std::string lvl(reinterpret_cast<const char*>(body + p), ll);
       p += ll;
       const uint32_t cnt = body[p++];
+      if (cnt == 0 || cnt > kMpMaxClients + 1) break;
       std::vector<MpMember> view;
       for (uint32_t i = 0; i < cnt && p + 11 <= bn; i++) {
         MpMember mm;
@@ -1029,6 +1178,17 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
         p += nl;
         view.push_back(mm);
       }
+      if (view.size() != cnt || p != bn || !view.front().host || view.front().id != s_peer) break;
+      for (const MpMember& old : s_lobbyView) {
+        if (std::none_of(view.begin(), view.end(), [&](const MpMember& current) { return current.id == old.id; }))
+          PupForget(old.id);
+      }
+      if (s_hostWorld != world) {
+        s_hostWorld = world;
+        ResetWorldTrafficLocked();
+        PupClear("host world changed");
+        MpLog("new host world received (%s)", lvl.empty() ? "-" : lvl.c_str());
+      }
       const bool first = s_state != MPS_CONNECTED;
       s_state = MPS_CONNECTED;
       if (!view.empty() && view[0].host) s_hostName = view[0].name;
@@ -1040,7 +1200,11 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
         s_pingMs = -1;
       }
       s_lobbyMode = mode, s_lobbyDiff = diff, s_lobbyChar = chr, s_lobbyMap = map, s_lobbyMission = mission, s_lobbyRoles = roles;
-      if (first) s_myGen = started ? uint8_t(gen - 1) : gen;  // вошли в идущую игру — запустим её и мы
+      if (first) {
+        const bool sameWorld = world && world == s_clientBoundWorld.world && !lvl.empty() &&
+                               _stricmp(lvl.c_str(), s_myLevel.c_str()) == 0;
+        s_myGen = started && !sameWorld ? uint8_t(gen - 1) : gen;
+      }
       s_lobbyLevel = lvl;
       if (started != s_started || gen != s_startGen || first) {
         s_started = started;
@@ -1121,18 +1285,21 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
   memcpy(&h, d, sizeof h);
   if (h.magic != kMagic) return;
   const uint8_t* body = d + sizeof h;
-  const uint32_t bn = n - uint32_t(sizeof h);
+  uint32_t bn = n - uint32_t(sizeof h);
   const ms_t now = NowMs();
   bool replyPong = false;
   uint32_t pongT = 0;
-  bool state = false;  // тело игрока: разобрать и переслать — уже без s_mx
+  bool state = false;  // переслать принятый кадр уже без s_mx
   uint16_t lvl = 0;
   uint64_t me = 0;
-  std::vector<uint64_t> relay;
+  uint64_t stateSender = 0;
+  int stateAvatar = -1;
+  std::vector<WorldPeer> relay;
   WRetreat retreat{};
-  uint64_t retreatRelay = 0;
+  WorldPeer retreatRelay{};
   {
     Lk l;
+    if (!l.owned || s_mpDisabled.load()) return;
     if (h.ver != kVer) {
       if (s_seenFrom.insert(from).second)
         MpLog("packet from %llu with protocol %d (mine is %d) — ignored", static_cast<unsigned long long>(from), int(h.ver), int(kVer));
@@ -1151,6 +1318,10 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
       }
       return;
     }
+    if (WorldTraffic(h.type)) {
+      MpWorldLink world;
+      if (!MpWorldReadLink(body, bn, world) || !MpWorldAccepts(LinkForPeerLocked(from), world)) return;
+    }
     if (s_seenFrom.insert(from).second)
       MpLog("first packet from %llu: type %d, %u bytes", static_cast<unsigned long long>(from), int(h.type), unsigned(n));
     if (h.type == W_RETREAT) {
@@ -1162,7 +1333,7 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
             const Member* target = MemberLocked(retreat.target);
             if (source && source->avatar == AV_HUMAN && !BannedLocked(from)) {
               if (retreat.target == s_me && s_avatar == AV_ALIEN) g_forceRetreatRequested = true;
-              else if (target && target->avatar == AV_ALIEN) retreatRelay = retreat.target;
+              else if (target && target->avatar == AV_ALIEN) retreatRelay = { retreat.target, LinkForPeerLocked(retreat.target) };
             }
           } else if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED &&
                      retreat.target == s_me && s_avatar == AV_ALIEN) {
@@ -1171,41 +1342,58 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
         }
       }
     } else if (h.type == W_STATE) {
+      if (!s_started || s_myLevel.empty() || h.n != bn) return;
       if (s_role == MP_HOST && s_lobbyOpen && !BannedLocked(from)) {
         if (Member* m = MemberLocked(from)) {
           m->lastRecv = now;
           state = true;
+          stateSender = from;
+          stateAvatar = m->avatar;
           for (const Member& o : s_members)
-            if (o.id != from) relay.push_back(o.id);
+            if (o.id != from && o.world && o.world.world == s_hostWorld) relay.push_back({ o.id, o.world });
         }
       } else if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED) {
         s_lastRecv = now;
         state = true;
       }
       lvl = PupLevelHash(s_myLevel), me = s_me;
+      if (state) state = PupOnState(body, bn, me, lvl, stateSender, stateAvatar);
     } else if (s_role == MP_HOST) {
       HostHandle(from, h.type, body, bn, now, pongT, replyPong);
     } else if (s_role == MP_CLIENT && from == s_peer && s_state != MPS_IDLE) {
       ClientHandle(h.type, body, bn, h.n, now, pongT, replyPong);
     }
   }
-  if (state) {
-    PupOnState(body, bn, me, lvl);
-    for (uint64_t id : relay) Send(id, W_STATE, body, bn, P2P_UNRELIABLE);
+  if (state && !s_mpDisabled.load()) {
+    for (const WorldPeer& peer : relay) Send(peer.id, W_STATE, body, bn, P2P_UNRELIABLE, kChan, peer.link);
   }
   if (replyPong) Send(from, W_PONG, &pongT, 4, P2P_UNRELIABLE);
-  if (retreatRelay) Send(retreatRelay, W_RETREAT, &retreat, sizeof retreat, P2P_RELIABLE);
+  if (retreatRelay.link) Send(retreatRelay.id, W_RETREAT, &retreat, sizeof retreat, P2P_RELIABLE, kChan, retreatRelay.link);
 }
 
 // ---------------- сеть: такт ----------------
+bool s_lobbyAdvertised = false;  // поток сети
+void UpdateLobbyPresence(bool open) {
+  if (!s_friends || open == s_lobbyAdvertised) return;
+  const std::string protocol = std::to_string(kVer);
+  if (VSlot<SetPresenceFn>(s_friends, FR_SET_PRESENCE)(s_friends, kLobbyPresence, open ? protocol.c_str() : nullptr)) {
+    s_lobbyAdvertised = open;
+    MpLog("friends lobby listing: %s", open ? "published" : "cleared");
+  }
+}
+
 void FriendsTick(ms_t now) {  // друзья, которые сейчас в Alien: Isolation (раз в 5 с)
+  bool advertise;
   {
     Lk l;
+    advertise = !s_mpDisabled && s_role == MP_HOST && s_lobbyOpen && s_members.size() < kMpMaxClients;
     if (now - s_lastFriends < 5000) return;
     s_lastFriends = now;
   }
   if (!s_friends) return;
+  UpdateLobbyPresence(advertise);
   std::vector<MpFriend> fl;
+  const std::string protocol = std::to_string(kVer);
   const int cnt = std::min(VSlot<FriendCountFn>(s_friends, FR_COUNT)(s_friends, kFriendImmediate), 2000);
   for (int i = 0; i < cnt; i++) {
     uint64_t id = 0;
@@ -1215,14 +1403,33 @@ void FriendsTick(ms_t now) {  // друзья, которые сейчас в Al
     uint64_t game = 0;
     memcpy(&game, gi, 8);
     if ((game & 0xFFFFFF) != kAppId) continue;
+    const char* advertised = VSlot<GetPresenceFn>(s_friends, FR_GET_PRESENCE)(s_friends, id, kLobbyPresence);
+    const bool lobbyOpen = advertised && protocol == advertised;
     const char* nm = VSlot<FriendNameFn>(s_friends, FR_NAME)(s_friends, id);
-    fl.push_back({ id, nm ? std::string(nm).substr(0, 63) : std::string() });
+    fl.push_back({ id, nm ? std::string(nm).substr(0, 63) : std::string(), lobbyOpen });
   }
   static bool once = false;
   if (!once) once = true, MpLog("Steam friends: %d, in Alien: Isolation right now: %u", cnt, unsigned(fl.size()));
   Lk l;
   if (fl.size() != s_friendList.size()) MpLog("friends in Alien: Isolation now: %u", unsigned(fl.size()));
   s_friendList.swap(fl);
+}
+void InviteTick() {
+  uint64_t recipient = 0;
+  {
+    Lk l;
+    if (!l.owned || !s_inviteTo) return;
+    if (!s_mpDisabled && s_role == MP_HOST && s_lobbyOpen && s_members.size() < kMpMaxClients) recipient = s_inviteTo;
+    s_inviteTo = 0;
+  }
+  if (!recipient || !s_friends) return;
+  const bool sent = VSlot<InviteFn>(s_friends, FR_INVITE)(s_friends, recipient, InviteCommand().c_str());
+  Lk l;
+  if (!l.owned) return;
+  const auto it = std::find_if(s_friendList.begin(), s_friendList.end(), [&](const MpFriend& f) { return f.id == recipient; });
+  const std::string name = it != s_friendList.end() && !it->name.empty() ? it->name : IdStr(recipient);
+  if (sent) Status("Приглашение отправлено: %s", "Invitation sent to %s", name.c_str());
+  else Status("Steam не отправил приглашение: %s", "Steam could not invite %s", name.c_str());
 }
 void LogSession(uint64_t who) {
   P2PState st{};
@@ -1308,22 +1515,25 @@ void NetTick() {
   // 1) входящие
   std::vector<uint8_t> buf;
   for (int chan : { kChan, kSelfChan }) {
-    for (int k = 0; k < 512; k++) {
+    for (int k = 0; k < 512 && !s_mpDisabled.load(); k++) {
       uint32_t sz = 0;
       if (!VSlot<AvailP2PFn>(s_net, NET_AVAIL)(s_net, &sz, chan) || !sz) break;
       buf.resize(std::max<uint32_t>(sz, 16));
       uint32_t got = 0;
       uint64_t from = 0;
       if (!VSlot<ReadP2PFn>(s_net, NET_READ)(s_net, buf.data(), uint32_t(buf.size()), &got, &from, chan)) break;
-      Handle(from, buf.data(), got, chan);
+      if (got <= buf.size()) Handle(from, buf.data(), got, chan);
     }
   }
   const ms_t now = NowMs();
   HangWatch(now);
   MyLevelTick(now);
   FriendsTick(now);
+  InviteTick();
   // 2) что отправить — собираем под замком, шлём без него
   std::vector<uint64_t> accept, to;  // to — кому слать (хост: все игроки; клиент: хост)
+  std::vector<WorldPeer> readyPeers;
+  WorldPeer readyMessage{};
   std::vector<std::pair<uint64_t, int>> kicks;
   std::vector<uint8_t> lobby;
   uint64_t bye = 0, stateLog = 0, me = 0;
@@ -1384,6 +1594,7 @@ void NetTick() {
       if (conn && now - s_pingAt >= 1000) ping = true, s_pingAt = now;
       if (conn && now - s_lastRecv > kSilentDrop) {
         s_state = MPS_LOST;
+        InvalidateLocalWorldLocked();
         s_pingMs = -1;
         Status("связь с хостом пропала — переподключаюсь", "lost the host — reconnecting");
       }
@@ -1396,10 +1607,22 @@ void NetTick() {
     }
     // тела игроков: игра идёт, свой уровень загружен (у клиента — тот же, что у хоста) — своё тело 20 раз в секунду.
     // «Зеркало» (проверка куклы) — и без лобби
-    const bool onLevel = !s_myLevel.empty() && (s_myGameState == 4 || s_myGameState == 5) && now - s_levelSince >= kStateAfterLoad;
-    bodies = onLevel && s_started &&
-             (role == MP_HOST ? s_lobbyOpen && !s_members.empty()
-                              : role == MP_CLIENT && s_state == MPS_CONNECTED && _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0);
+    const bool onLevel = !s_myLevel.empty() && (s_myGameState == 4 || s_myGameState == 5);
+    if (role == MP_CLIENT && s_state == MPS_CONNECTED) {
+      if (const MpWorldLink link = ClientWorldLocked()) s_clientBoundWorld = link;
+    }
+    for (uint64_t id : to) {
+      if (const MpWorldLink link = LinkForPeerLocked(id)) readyPeers.push_back({ id, link });
+    }
+    if (role == MP_CLIENT && s_state == MPS_CONNECTED && s_peer && s_started && s_hostWorld) {
+      const MpWorldLink link{ s_hostWorld, ClientWorldLocked().clientLoad };
+      if (s_readySent.world != link.world || s_readySent.clientLoad != link.clientLoad || now - s_readySentAt >= 2000) {
+        readyMessage = { s_peer, link };
+        s_readySent = link;
+        s_readySentAt = now;
+      }
+    }
+    bodies = !readyPeers.empty();
     myAvatar = s_avatar;  // и хост выбирает, кем играть
     const bool ghost = !s_mpDisabled.load() && onLevel && PupGhostOn();
     PupSetActive(bodies || ghost, myAvatar);
@@ -1435,6 +1658,7 @@ void NetTick() {
   if (bye) Send(bye, W_BYE, nullptr, 0, P2P_RELIABLE);
   if (s_mpDisabled.load()) return;  // takeover: прощальные пакеты ушли — дальше сеть не ведём
   if (stateLog) LogSession(stateLog);
+  if (readyMessage.id) Send(readyMessage.id, W_READY, &readyMessage.link, sizeof readyMessage.link, P2P_RELIABLE);
   bool self;
   {
     Lk l;
@@ -1447,11 +1671,13 @@ void NetTick() {
   for (uint64_t id : to) {
     if (!lobby.empty()) Send(id, W_LOBBY, lobby.data(), lobby.size(), P2P_RELIABLE);
     if (ping) Send(id, W_PING, &t, 4, P2P_UNRELIABLE);
+  }
+  for (const WorldPeer& peer : readyPeers) {
     for (size_t i = 0; i < forget.size(); i += kTrigPerPacket)
-      Send(id, W_FORGET, forget.data() + i, std::min(kTrigPerPacket, forget.size() - i) * sizeof(WTrig), P2P_RELIABLE);
+      Send(peer.id, W_FORGET, forget.data() + i, std::min(kTrigPerPacket, forget.size() - i) * sizeof(WTrig), P2P_RELIABLE, kChan, peer.link);
     for (size_t i = 0; i < trig.size(); i += kTrigPerPacket) {
       const size_t k = std::min(kTrigPerPacket, trig.size() - i);
-      if (Send(id, W_TRIG, trig.data() + i, k * sizeof(WTrig), P2P_RELIABLE)) sent += uint32_t(k);
+      if (Send(peer.id, W_TRIG, trig.data() + i, k * sizeof(WTrig), P2P_RELIABLE, kChan, peer.link)) sent += uint32_t(k);
     }
   }
   if (sent) {
@@ -1465,16 +1691,16 @@ void NetTick() {
     for (int i = 0; i < 8; i++) b.push_back(uint8_t(who >> (8 * i)));
     return b;
   };
-  if (act && !to.empty()) {
+  if (act && !readyPeers.empty()) {
     const std::vector<uint8_t> b = actBody(me);
     int ok = 0;
-    for (uint64_t id : to) ok += Send(id, W_ACT, b.data(), b.size(), P2P_RELIABLE) ? 1 : 0;
-    MpLog("my Alien attacks -> %d of %d players", ok, int(to.size()));
+    for (const WorldPeer& peer : readyPeers) ok += Send(peer.id, W_ACT, b.data(), b.size(), P2P_RELIABLE, kChan, peer.link) ? 1 : 0;
+    MpLog("my Alien attacks -> %d of %d players", ok, int(readyPeers.size()));
   }
   for (uint64_t who : actRelay) {
     const std::vector<uint8_t> b = actBody(who);
-    for (uint64_t id : to)
-      if (id != who) Send(id, W_ACT, b.data(), b.size(), P2P_RELIABLE);
+    for (const WorldPeer& peer : readyPeers)
+      if (peer.id != who) Send(peer.id, W_ACT, b.data(), b.size(), P2P_RELIABLE, kChan, peer.link);
   }
   {  // хост: какие роли есть в выбранном режиме (миссии, карте) — по моделям уровней, когда выбор сменился
     int mode = 0, mission = 1;
@@ -1518,7 +1744,7 @@ void NetTick() {
   if (body) {  // своё тело (память игры читается здесь, вне s_mx)
     std::vector<uint8_t> st;
     if (PupEncodeLocal(myAvatar, me, lvl, st) && bodies)
-      for (uint64_t id : to) Send(id, W_STATE, st.data(), st.size(), P2P_UNRELIABLE);
+      for (const WorldPeer& peer : readyPeers) Send(peer.id, W_STATE, st.data(), st.size(), P2P_UNRELIABLE, kChan, peer.link);
   }
   if (s_saveReq.exchange(false)) SaveCfg();
 }
@@ -1530,6 +1756,7 @@ DWORD WINAPI NetThread(void*) {
     if (!Safe([] { NetTick(); }) && errs++ < 5) Log("err: mp network tick (memory access)");
     Sleep(15);
   }
+  Safe([] { UpdateLobbyPresence(false); });
   return 0;
 }
 
@@ -1570,6 +1797,28 @@ void KickLocked(uint64_t id, int why) {
 }  // namespace
 
 uint64_t MpParseId(const char* text) { return text ? ParseId(text) : 0; }
+
+void MpOpenInviteOverlay() {  // UI thread, no Steam calls under the multiplayer lock.
+  {
+    Lk l;
+    if (!l.owned || s_mpDisabled || s_role != MP_HOST || !s_lobbyOpen || s_members.size() >= kMpMaxClients) return;
+  }
+  const HMODULE dll = GetModuleHandleA("steam_api.dll");
+  if (!dll) return;
+  const auto clientFn = reinterpret_cast<SteamGetFn>(GetProcAddress(dll, "SteamClient"));
+  const auto userFn = reinterpret_cast<SteamHandleFn>(GetProcAddress(dll, "SteamAPI_GetHSteamUser"));
+  const auto pipeFn = reinterpret_cast<SteamHandleFn>(GetProcAddress(dll, "SteamAPI_GetHSteamPipe"));
+  const addr client = clientFn ? clientFn() : 0;
+  const int user = userFn ? userFn() : 0, pipe = pipeFn ? pipeFn() : 0;
+  if (client && user && pipe) {
+    if (const addr friends = VSlot<SteamGetFriendsFn>(client, kClientGetFriends)(client, user, pipe, "SteamFriends018")) {
+      VSlot<SteamInviteOverlayFn>(friends, kFriends018InviteOverlay)(friends, InviteCommand().c_str());
+      MpLog("Steam invite overlay requested");
+      return;
+    }
+  }
+  MpLog("Steam invite overlay unavailable; in-game friend list available");
+}
 
 void MpSetSurvivorMap(const std::string& id) {
   Lk l;
@@ -1636,28 +1885,60 @@ std::string MpMapName(const std::string& id) {
     if (m.id == id) return m.name;
   return id;
 }
-bool MpGameMenuOn() { return false; }  // parked: retain the backend, expose no multiplayer menus
+bool MpGameMenuOn() { return s_gameMenu && !s_mpDisabled; }
 bool MpDisabled() { return s_mpDisabled.load(); }
-void MpSetDisabled(bool off) {
+bool MpSetDisabled(bool off) {
+  Lk lock;
+  const bool previous = s_mpDisabled.load();
+  if (!lock.owned || previous == off) return previous;
   if (off) {
-    if (!s_mpDisabled.load()) MpCmd(MPA_ROLE, MP_OFF, 0);  // пока сеть жива: лобби закроется, BYE/KICK уйдут пирам
-    s_mpDisabled = true;
-  } else {
-    s_mpDisabled = false;
+    if (s_role == MP_CLIENT && s_state != MPS_IDLE) s_byeTo = s_peer;
+    for (const Member& member : s_members) s_kickQ.push_back({member.id, KICK_CLOSED});
+    s_members.clear();
+    s_lobbyView.clear();
+    s_memberCount = 0;
+    s_role = MP_OFF;
+    s_state = MPS_IDLE;
+    s_lobbyOpen = false;
+    s_started = false;
+    s_avatarDone = false;
+    s_startReq = -1;
+    s_startAt = 0;
+    s_acceptQ.clear();
+    s_actRelay.clear();
+    s_selfReq = false;
+    s_replayQ.clear();
+    s_replayN = 0;
+    s_sendQ.clear();
+    s_forgetQ.clear();
+    s_hostKeys.clear();
+    s_sentKeys.clear();
+    s_rate.clear();
+    s_lastTI = 0;
+    g_forceRetreatRequested = false;
+    PupSetActive(false, s_avatar);
+    PupClear("multiplayer disabled");
   }
+  s_mpDisabled = off;
+  const auto path = Ini();
+  WritePrivateProfileStringW(L"mp", L"role", L"0", path.c_str());
+  WritePrivateProfileStringW(L"mp", L"enabled", off ? L"0" : L"1", path.c_str());
+  return previous;
 }
 int MpRole() { return s_role.load(); }
 int MpState() { return s_state.load(); }
 bool MpMatchActive() {
-  if (s_mpDisabled.load()) return false;
+  if (s_mpDisabled.load() || !s_started) return false;
+  const int role = s_role;
+  if (role == MP_HOST ? !s_lobbyOpen : role != MP_CLIENT || s_state != MPS_CONNECTED) return false;
   Lk l;
-  return s_started && !s_myLevel.empty() &&
-      (s_role == MP_HOST ? s_lobbyOpen.load() : s_role == MP_CLIENT && s_state == MPS_CONNECTED);
+  return !s_mpDisabled.load() && s_started && (!l.owned || !s_myLevel.empty());
 }
 void MpRequestRetreat(uint64_t target) {
   if (s_mpDisabled.load()) return;
   WRetreat packet{};
   uint64_t to = 0;
+  MpWorldLink world;
   {
     Lk l;
     if (!s_started || s_myLevel.empty() || !target || s_avatar != AV_HUMAN) return;
@@ -1666,9 +1947,9 @@ void MpRequestRetreat(uint64_t target) {
       const Member* m = MemberLocked(target);
       if (m && m->avatar == AV_ALIEN) to = target;
     } else if (s_role == MP_CLIENT && s_state == MPS_CONNECTED) to = s_peer;
+    world = LinkForPeerLocked(to);
   }
-  if (to) {
-    Send(to, W_RETREAT, &packet, sizeof packet, P2P_RELIABLE);
+  if (world && Send(to, W_RETREAT, &packet, sizeof packet, P2P_RELIABLE, kChan, world)) {
     MpLog("native fire retreat -> Alien owner %llu", static_cast<unsigned long long>(target));
   }
 }
@@ -1767,21 +2048,43 @@ void MpCmd(int action, int arg, uint64_t id) {
       for (const Member& m : s_members) s_kickQ.push_back({ m.id, KICK_CLOSED });
       s_members.clear(), s_memberCount = 0;
       s_lobbyOpen = false, s_started = false;
+      s_inviteTo = 0;
       MpLog("LOBBY CLOSED");
       Status("лобби закрыто", "the lobby is closed");
+      break;
+    }
+    case MPA_INVITE: {
+      Lk l;
+      if (!l.owned || !s_steamOk || s_role != MP_HOST || !s_lobbyOpen || s_members.size() >= kMpMaxClients ||
+          MemberLocked(id) || BannedLocked(id)) break;
+      const auto it = std::find_if(s_friendList.begin(), s_friendList.end(), [&](const MpFriend& f) { return f.id == id; });
+      if (it != s_friendList.end()) s_inviteTo = id;
       break;
     }
     case MPA_START: {
       Lk l;
       if (s_role != MP_HOST || !s_lobbyOpen) break;
+      if (s_lobbyMode == MPM_SURVIVOR && s_lobbyMap.empty()) break;
+      if (s_lobbyMode == MPM_MISSION) {
+        const uint32_t bit = 1u << s_lobbyMission;
+        if (!(s_myMissions & bit)) {
+          Status("нет своего сохранения: %s", "your save is missing: %s", MpMissionName(s_lobbyMission));
+          break;
+        }
+        const auto missing = std::find_if(s_members.begin(), s_members.end(), [bit](const Member& member) {
+          return !(member.missions & bit);
+        });
+        if (missing != s_members.end()) {
+          Status("у игрока %s нет сохранения выбранной миссии", "%s is missing a save for the selected mission",
+                 missing->name.c_str());
+          break;
+        }
+      }
       s_started = true;
       s_startGen++;
-      s_lobbyLevel.clear();
-      s_lobbyDirty = true;
-      if (s_lobbyMode == MPM_SURVIVOR && s_lobbyMap.empty()) break;  // карта не выбрана
+      InvalidateLocalWorldLocked();
       s_startReq = s_lobbyMode, s_startDiff = s_lobbyDiff, s_startMap = s_lobbyMap, s_startChar = s_myChar;
       s_startMission = s_lobbyMission;
-      s_avatarDone = false;
       s_startAt = NowMs();  // хост запускает сам — тем же путём, что клиенты
       s_sentKeys.clear();
       MpLog("START #%d: %s (%s), %u players", int(s_startGen), MpModeName(s_lobbyMode), MpDiffName(s_lobbyDiff), unsigned(s_members.size()));
@@ -1825,6 +2128,8 @@ void MpCmd(int action, int arg, uint64_t id) {
     case MPA_CONNECT: {
       Lk l;
       if (!id || id == s_me) break;
+      PupClear("joining a lobby");
+      const bool sameHost = s_role == MP_CLIENT && id == s_peer;
       if (s_role == MP_HOST && s_lobbyOpen) {  // был хостом — лобби закрыть
         for (const Member& m : s_members) s_kickQ.push_back({ m.id, KICK_CLOSED });
         s_members.clear(), s_memberCount = 0;
@@ -1832,6 +2137,10 @@ void MpCmd(int action, int arg, uint64_t id) {
       }
       if (s_peer && s_peer != id && s_state != MPS_IDLE) s_byeTo = s_peer;
       s_role = MP_CLIENT;
+      s_hostWorld = 0;
+      if (!sameHost) s_clientBoundWorld = {};
+      s_readySent = {};
+      InvalidateLocalWorldLocked();
       s_peer = id;
       s_state = MPS_CONNECTING;
       s_started = false;
@@ -1945,17 +2254,15 @@ void MpLogStats(int n) {  // отладка (dev\cmd.txt: mpstat): самые ч
 }
 
 void MpLevelReset() {
-  PupClear("level change");
   s_avatarDone = false;
+  s_localActorReady = false;
+  PupResetWorld();
   s_avatarTryAt = NowMs() + 3000;  // уровень грузится — персонажей ищем чуть позже
   Lk l;
-  s_replayQ.clear();
-  s_replayN = 0;
-  s_sendQ.clear();
-  s_forgetQ.clear();
-  s_hostKeys.clear();
-  s_sentKeys.clear();
-  s_rate.clear();
+  if (l.owned) {
+    if (s_role == MP_CLIENT) s_clientBoundWorld = {};
+    InvalidateLocalWorldLocked();
+  }
   s_jr.clear();
   s_lastTI = 0;
 }
@@ -1996,9 +2303,10 @@ int StartMode(int mode, int diff, const std::string& map, int chr, int mission, 
   // Movie главного меню здесь НЕ закрепляем (0.16.1 закреплял — не помогло; запуски 0.16 без этого шли). Зависания при
   // загрузке были из-за кнопок мода в меню игры (gamemenu.cpp держал объекты меню) — отпускаем их до закрытия экрана
   GameMenuReleaseNow("mp start");
-  if (mode == MPM_MISSION) {  // миссия кампании: сохранение её начала, как «Загрузить -> миссия» в меню игры
+  if (mode == MPM_MISSION || (mode == MPM_CAMPAIGN && haveMission)) {
     char nm[16];
-    std::snprintf(nm, sizeof nm, "MSSV%02d", std::clamp(mission, 1, kMpMissionCount));
+    std::snprintf(nm, sizeof nm, "MSSV%02d", mode == MPM_CAMPAIGN ? 1 : std::clamp(mission, 1, kMpMissionCount));
+    Fn<SetDifficultyFn>(va::SetDifficulty)(diff);
     Fn<LoadSaveFn>(va::ScreenLoadSave)(screen, nm);
   } else if (mode == MPM_SURVIVOR) {
     char cid[16];
@@ -2023,7 +2331,7 @@ void OnRunCallbacks(Invocation&) {
   {
     Lk l;
     mode = s_mpDisabled.load() ? -1 : s_startReq, diff = s_startDiff, map = s_startMap, chr = s_startChar, mission = s_startMission;
-    haveMission = (s_myMissions >> std::clamp(mission, 1, kMpMissionCount)) & 1;
+    haveMission = (s_myMissions >> (mode == MPM_CAMPAIGN ? 1 : std::clamp(mission, 1, kMpMissionCount))) & 1;
   }
   if (mode >= 0) {
     int r = START_LATER;
@@ -2040,7 +2348,10 @@ void OnRunCallbacks(Invocation&) {
       s_startReq = -1;
       s_saidNotInMenu = false;
       s_startAt = NowMs();
-      if (mode == MPM_MISSION) MpLog("launched %s (MSSV%02d) the game's own way", MpMissionName(mission), mission);
+      if (mode == MPM_MISSION || (mode == MPM_CAMPAIGN && haveMission)) {
+        int save = mode == MPM_CAMPAIGN ? 1 : mission;
+        MpLog("launched %s (MSSV%02d) the game's own way", MpMissionName(save), save);
+      }
       else if (mode == MPM_SURVIVOR) MpLog("launched survivor map %s as Character%d the game's own way", map.c_str(), chr);
       else MpLog("launched %s (%s) the game's own way", MpModeName(mode), MpDiffName(diff));
     } else if (r == START_NOT_IN_MENU && !s_saidNotInMenu) {
@@ -2052,7 +2363,10 @@ void OnRunCallbacks(Invocation&) {
   }
   if (s_unregReq) {
     if (s_cbReg && s_steamDll)
-      if (auto un = reinterpret_cast<UnregCbFn>(reinterpret_cast<void*>(GetProcAddress(s_steamDll, "SteamAPI_UnregisterCallback")))) un(&s_cb);
+      if (auto un = reinterpret_cast<UnregCbFn>(reinterpret_cast<void*>(GetProcAddress(s_steamDll, "SteamAPI_UnregisterCallback")))) {
+        un(&s_inviteJoinCb);
+        un(&s_cb);
+      }
     s_cbReg = false;
     s_unregDone = true;
     return;
@@ -2060,6 +2374,7 @@ void OnRunCallbacks(Invocation&) {
   if (s_cbReg || !s_net || !s_steamDll || s_stop) return;
   if (auto reg = reinterpret_cast<RegCbFn>(reinterpret_cast<void*>(GetProcAddress(s_steamDll, "SteamAPI_RegisterCallback")))) {
     reg(&s_cb, kCbSessionRequest);
+    reg(&s_inviteJoinCb, kCbInviteJoin);
     s_cbReg = true;
     MpLog("Steam session callback registered (game main thread %lu)", GetCurrentThreadId());
   }
@@ -2077,6 +2392,10 @@ void InstallMp() {
   // горячий (все выходы всех сущностей): без общего замка — только атомики и s_mx
   Attach(VA(va::CallTriggers), OnTrigEnter, OnTrigLeave, false);
   Attach(VA(va::LocoUpdate), OnGameTick, nullptr);
+  if (ResolveNeed("MP save load", {{"LoadSave", va::LoadSave}}))
+    Attach(VA(va::LoadSave), [](Invocation&) {
+      if (s_started && !s_mpDisabled) MpLevelReset();
+    }, nullptr);
   s_thread = CreateThread(nullptr, 0, NetThread, nullptr, 0, nullptr);
 }
 

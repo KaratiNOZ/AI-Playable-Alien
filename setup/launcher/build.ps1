@@ -28,7 +28,8 @@ $arguments = @(
   "/resource:$layout,Launcher.xaml", "/resource:$strings,strings.h", "/resource:$uiStrings,ui.tsv", "/resource:$license,Barlow-OFL.txt",
   "/reference:$wpf\PresentationCore.dll", "/reference:$wpf\PresentationFramework.dll",
   "/reference:$wpf\WindowsBase.dll", "/reference:$framework\System.Xaml.dll", '/reference:System.Windows.Forms.dll',
-  (Join-Path $PSScriptRoot 'Launcher.cs'), (Join-Path $PSScriptRoot 'Radar.cs')
+  '/reference:System.Runtime.Serialization.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll',
+  (Join-Path $PSScriptRoot 'Launcher.cs'), (Join-Path $PSScriptRoot 'Radar.cs'), (Join-Path $PSScriptRoot 'Updater.cs')
 )
 & "$framework\csc.exe" @arguments
 exit $LASTEXITCODE

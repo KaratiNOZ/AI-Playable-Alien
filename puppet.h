@@ -32,12 +32,14 @@ struct PupRow {
 // своё тело: avatar — MpAvatar; false — слать нечего (нет уровня)
 bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t>& out);
 // чужое тело пришло (тело пакета без заголовка WHdr); level — хеш своего уровня
-void PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level);
+bool PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level,
+                uint64_t sender, int senderAvatar);
 void PupForget(uint64_t who);  // игрок вышел
 void PupRemoteAttack(uint64_t who);  // хост: его Чужой ударил (нажал кнопку) — наш Чужой-кукла бьёт здесь
 // кем играю я (подсказка от лобби: кампания — AMANDA, выживание — выбранный персонаж; пусто — узнать по своей модели)
 void PupSetMyIdentity(const char* ident, bool weak);  // weak — только если по своей модели не узнать
-void PupClear(const char* why);  // все куклы — забыть (уровень сменился, вышли из лобби)
+void PupClear(const char* why);  // отход от лобби: отпустить тела в текущем мире
+void PupResetWorld();            // смена уровня: забыть тела до обращения к новому миру
 // идёт ли сейчас игра по сети (тогда своё тело ищется и куклы ведутся); avatar — кем играю я
 void PupSetActive(bool on, int avatar);
 uint16_t PupLevelHash(const std::string& shortLevel);
@@ -48,6 +50,9 @@ void PupSetHumanBody(int mode);
 int PupHumanBody();
 void PupGhost(bool on);  // «зеркало»: своё тело -> кукла в 2.5 м впереди (проверка без второго игрока)
 bool PupGhostOn();
+#ifdef ALIENMOD_DEV_TOOLS
+void PupRequestLocalPeer(int count, bool samplePose);
+#endif
 
 // ---- для других частей мода ----
 bool PupIsBody(addr ch);   // этот персонаж — чья-то кукла (hugger.cpp: ИИ андроида молчит)

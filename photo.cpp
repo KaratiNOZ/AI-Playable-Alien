@@ -329,7 +329,13 @@ static void OnDeltaClampEnter(Invocation& inv) {
 // ---------------- время ----------------
 bool FreezeAvailable() { return true; }
 static void ApplyTime() {
-  const bool want = photo.on && (photo.freeze || std::fabs(photo.timeScale - 1.f) > 0.001f);
+  bool want = photo.on && (photo.freeze || std::fabs(photo.timeScale - 1.f) > 0.001f);
+  if (want && ApiNetworkMatchActive()) {
+    photo.freeze = false;
+    photo.timeScale = 1.f;
+    want = false;
+    Log("photo: time control is disabled during multiplayer");
+  }
   if (want) {
     if (!s_timeSaved) {  // запомнить, что было у игры
       s_timeOnWas = rd<uint8_t>(VA(va::TimeScaleOn)) != 0;
@@ -353,6 +359,10 @@ static void ApplyTime() {
 // игра сама сбрасывает масштаб (FUN_007468d0: конец своего слоу-мо -> флаг 0, масштаб 1) — держим свой
 static void KeepTime() {
   if (!s_timeOn) return;
+  if (ApiNetworkMatchActive()) {
+    ApplyTime();
+    if (!s_timeOn) return;
+  }
   if (rd<uint8_t>(VA(va::TimeScaleOn)) && rd<double>(VA(va::TimeScale)) == s_timeWant) return;
   wr<double>(VA(va::TimeScale), s_timeWant);
   wr<uint8_t>(VA(va::TimeScaleOn), 1);
@@ -370,7 +380,7 @@ void ActFreezeTime(bool on) {
   if (!on && ReplayPlaying()) return;
   photo.freeze = on;
   ApplyTime();
-  Log("photo: time %s", on ? "frozen" : "running");
+  Log("photo: time %s", photo.freeze ? "frozen" : "running");
 }
 void ActTimeScale(float s) {
   if (ReplayPlaying()) return;

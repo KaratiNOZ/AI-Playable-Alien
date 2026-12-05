@@ -915,9 +915,12 @@ ReplayStatus ReplaySnapshot() {
 void ReplayControlTick() {
   const int raw = s_command.exchange(-1);
   if (raw < 0 && !ReplayRecording() && !ReplayPlaying()) return;
-  if (MpMatchActive()) {
+  if (ApiNetworkMatchActive()) {
     if (ReplayPlaying()) FinishPlayback();
-    if (s_mode == ReplayMode::Recording) ReplayReset();
+    if (s_mode == ReplayMode::Recording) {
+      WriteLock lock;
+      EndRecording(ReplayNotice::Multiplayer);
+    }
     if (raw >= 0) s_notice = ReplayNotice::Multiplayer;
     return;
   }

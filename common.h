@@ -128,6 +128,10 @@ inline std::atomic<bool> g_amandaInput{ false };
 
 // горячая клавиша мода (переключатели режимов); движение и модификаторы скорости читаются через Down
 inline bool Hot(int vk) { return g_hotkeysOn && !g_rebinding && Down(vk); }
+bool QuickSaveEnabled();
+inline bool ActionModifiers(int vk) {
+  return (vk != VK_F5 && vk != VK_F6) || !QuickSaveEnabled() || Down(VK_SHIFT);
+}
 // Нажатия клавиш действий ловит отдельный опрос раз в 5 мс (KeyPollTick в ui.cpp) и держит 300 мс: задачи, которые их
 // читают, тикают реже (до 200 мс), и короткое нажатие между их тиками раньше терялось. Старое нажатие не срабатывает
 // «потом», когда действие стало доступно.
@@ -140,14 +144,18 @@ inline bool KeyHit(int act) {
 inline bool HotK(int act) {
   if (g_photoOn && act != K_PHOTO) return false;
   const bool hit = KeyHit(act);  // забираем нажатие в любом случае
-  return g_hotkeysOn && !g_rebinding && (hit || Down(g_keys[act]));
+  const int vk = g_keys[act];
+  return g_hotkeysOn && !g_rebinding && ActionModifiers(vk) && (hit || Down(vk));
 }
 // «дополнительные» клавиши работают всегда: назначенная клавиша должна срабатывать, а «Простое управление» только
 // сокращает подсказки на экране (раньше оно глушило R/F/C/F1/F4/F5/F7/F8 — выглядело как «кнопки не работают»)
 inline bool HotAdv(int vk) { return Hot(vk); }
 inline bool HotAdvK(int act) { return HotK(act); }
 // клавиша, которую держат (осмотреться): без фронта нажатия, просто «зажата ли сейчас»
-inline bool HeldK(int act) { return !g_photoOn && g_hotkeysOn && !g_rebinding && Down(g_keys[act]); }
+inline bool HeldK(int act) {
+  const int vk = g_keys[act];
+  return !g_photoOn && g_hotkeysOn && !g_rebinding && ActionModifiers(vk) && Down(vk);
+}
 inline std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }  // только ASCII
 
 void Log(const char* fmt, ...);

@@ -1,0 +1,5 @@
+#pragma once
+
+#define MP_CONCEPT_ALIEN 201
+#define MP_CONCEPT_TAYLOR 202
+#define MP_CONCEPT_SAMUELS 203

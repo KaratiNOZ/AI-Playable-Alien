@@ -102,6 +102,7 @@ inline std::atomic<addr> g_apiNpc{ 0 }, g_apiPlayer{ 0 }, g_apiLoco{ 0 }, g_apiH
 inline std::atomic<int> g_apiNetwork{ 0 };  // действующий флаг сетевой игры (override или встроенный MP)
 void ApiEvent(uint32_t type, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0, const char* text = nullptr);
 bool ApiNetworkEffective();
+bool ApiNetworkMatchActive();
 void ApiGameTick();
 // Осмотр брошенных предметов (фаер/шумелка): подсказка и приблизительный источник броска.
 inline std::atomic<int> g_itemHintKind{ 0 };      // 0 нет, 1 фаер, 2 шумелка — рядом с Чужим
@@ -468,6 +469,7 @@ bool HugPathFor(addr ch);                 // этот персонаж — на�
 bool HugPathTarget(addr ch, V3& out);
 int HugPathSpeed();
 void HugNodeDestroyed(addr node);
+addr ReadCurrentPlayer();
 void FindPlayer();
 
 void InstallControl();
@@ -477,7 +479,8 @@ void InstallVent();
 void InstallActors();
 void InstallSpawn();
 void InstallInputBlock();
-void InstallGameMenu();   // gamemenu.cpp: пункт «Мультиплеер» в главном меню и меню паузы игры
+void InstallGameMenu();
+void GameMenuPrepareUnload();
 void MenuCursor(bool menuShown);
 
 // ---------- отцепление мода и передача узлов следующей DLL (reload.cpp) ----------

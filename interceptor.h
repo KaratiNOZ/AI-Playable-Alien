@@ -25,7 +25,7 @@ typedef void (*Callback)(Invocation&);
 namespace Interceptor {
 bool Init();
 // до Commit(); lock = брать общий замок (как JS во Frida). Слушатели одного адреса вызываются в порядке установки.
-bool Attach(addr target, Callback onEnter, Callback onLeave, bool lock = true);
+bool Attach(addr target, Callback onEnter, Callback onLeave, bool lock = true, bool observeNested = false);
 bool Commit();
 // поставить хук во время игры (только на новый адрес)
 bool AttachNow(addr target, Callback onEnter, Callback onLeave);

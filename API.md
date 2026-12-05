@@ -123,38 +123,44 @@ you missed events: re-read the state. `seq` resets when a new DLL version is inj
 or queue work for the game thread. The snapshot reads atomics and per-frame mirrors only: `npc/player/
 loco/hugger` are sampled once per main-loop frame and may lag or be stale after level changes — treat
 them as hints and validate before dereferencing. MP fields are best-effort (the MP lock has a 1 s
-bail-out). Event emission happens on the game thread; your polling thread never runs mod code inside
-game hooks.
+bail-out). Events are appended by the producers, including the game loop, the Steam network thread
+and API action setters. Polling copies the buffered events on the caller's thread.
 
 **RU.** Любой экспорт можно звать из любого потока, **кроме `DllMain`** (замок загрузчика). `GetState`
 и `PollEvents` неблокирующие (листовой критический раздел, никогда не игровой замок). Сеттеры — атомарные
 записи или очередь в поток игры. Снапшот читает только атомики и покадровые зеркала: `npc/player/loco/
 hugger` снимаются раз в кадр главного цикла, могут отставать и устаревать после смены уровня — считайте
 их подсказками и проверяйте перед разыменованием. MP-поля best-effort (у замка MP есть выход через 1 с).
-События пишутся в потоке игры; ваш опрашивающий поток никогда не исполняет код мода внутри хуков игры.
+События пишут игровой цикл, сетевой поток Steam и сеттеры API. Опрос копирует события из буфера
+в потоке того, кто вызвал API.
 
 ## 6. Network override & action gating / Флаг сети и запрет действий
 
 **EN.** Inspection cooldowns (2 min per hiding-place group) apply only when `network_effective` is 1.
-By default it follows the built-in MP match. An external multiplayer mod sets
+By default it follows the local Alien's role in the built-in MP match. An external multiplayer mod sets
 `AlienModSetNetworkOverride(1)` while its own match runs and `(0)`/`(-1)` otherwise — cooldowns and
 network-dependent look behavior then follow your flag. `AlienModSetActionsAllowed(0)` gates the
 inspection submission (F) without touching the rest of the mod; both setters return the previous value.
+An active built-in match or override `(1)` also prevents replay recording, playback and photo mode
+time changes. If a match starts during a replay, playback returns to the live scene and an in-progress
+recording ends as a draft.
 
 **RU.** Кулдауны осмотра (2 мин на группу укрытий) действуют только при `network_effective == 1`.
-По умолчанию флаг следует за встроенным MP-матчем. Внешний мультиплеер-мод ставит
+По умолчанию флаг следует за локальной ролью Чужого во встроенном MP-матче. Внешний мультиплеер-мод ставит
 `AlienModSetNetworkOverride(1)` на время своего матча и `(0)`/`(-1)` вне его — кулдауны и сетевое
 поведение взгляда тогда следуют вашему флагу. `AlienModSetActionsAllowed(0)` запрещает осмотр (F),
 не трогая остальной мод; оба сеттера возвращают прежнее значение.
+Активный встроенный матч или override `(1)` также блокирует запись и просмотр повтора и изменение
+скорости времени в фоторежиме. Если матч начался во время повтора, просмотр возвращается в игру,
+а текущая запись завершается как черновик.
 
 ## 7. Built-in MP takeover / Отключение встроенного мультиплеера
 
 **EN.** The mod ships its own Steam P2P multiplayer. To take networking over completely:
 
-- Runtime: `AlienModSetMpEnabled(0)`. The mod first closes its lobby gracefully (BYE/KICK packets to
-  peers, ~100–200 ms grace), then stops all replication, suppression, avatar control and level starts.
-  Hooks stay installed; the network thread idles. Re-enable with `(1)` (role stays off until you use
-  the mod's own menu).
+- Runtime: `AlienModSetMpEnabled(0)` closes the lobby, queues BYE/KICK for its peers, clears pending
+  level starts and world events, and releases network avatars on the game tick. Hooks stay installed
+  for re-enabling with `(1)`, which leaves the role off. The built-in menu is hidden in this build.
 - Install-time: `AlienModUI.ini` → `[mp] enabled=0` (read at startup; the API setter also persists it).
 
 While disabled, `MpAlienGameplay()`-driven behavior (cooldowns, avatar lock, retreat relay) is off;
@@ -162,10 +168,10 @@ use the network override (§6) to drive cooldowns from your own match state.
 
 **RU.** В моде есть свой Steam P2P мультиплеер. Чтобы полностью забрать сеть себе:
 
-- В рантайме: `AlienModSetMpEnabled(0)`. Мод сначала штатно закрывает лобби (пакеты BYE/KICK пирам,
-  ~100–200 мс форы), затем останавливает репликацию, подавление, управление аватаром и запуск уровней.
-  Хуки остаются установленными; сетевой поток простаивает. Включить обратно — `(1)` (роль остаётся
-  выключенной, пока не воспользоваться меню мода).
+- В рантайме `AlienModSetMpEnabled(0)` закрывает лобби, ставит в очередь BYE/KICK для участников,
+  убирает отложенный запуск уровня и сетевые события. Сетевые аватары освобождаются на игровом тике.
+  Хуки остаются установленными для повторного включения через `(1)`. Роль при этом остаётся выключенной.
+  Встроенное меню мультиплеера в этой сборке скрыто.
 - При установке: `AlienModUI.ini` → `[mp] enabled=0` (читается при старте; сеттер API тоже сохраняет его).
 
 Пока выключено, поведение от `MpAlienGameplay()` (кулдауны, замок аватара, ретрансляция отступления)

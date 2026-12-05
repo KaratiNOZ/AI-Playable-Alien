@@ -5,6 +5,8 @@
 #include "interceptor.h"
 #include "state.h"
 #include "mp.h"
+#include "mp_avatar_spawn.h"
+#include "puppet.h"
 #include "motion_math.h"
 #include <algorithm>
 #include <atomic>
@@ -816,13 +818,17 @@ static void OnFaceLeave(Invocation&) {
 }
 
 // настоящий игрок из массива игроков (цель Чужого может быть NPC) — hot.js §1
-void FindPlayer() {
-  Safe([] {
+addr ReadCurrentPlayer() {
+  addr current = 0;
+  Safe([&] {
     addr g = rp(rp(VA(va::GameGlobals)) + 8);
-    if (rd<uint32_t>(g + 0x84) == 0) return;
-    addr p = rp(rp(g + 0x80));
-    if (p) player = p;
+    if (g && rd<uint32_t>(g + 0x84) != 0) current = rp(rp(g + 0x80));
   });
+  return current;
+}
+
+void FindPlayer() {
+  if (const addr current = ReadCurrentPlayer()) player = current;
 }
 
 // ---------------- файловый тестовый драйвер (без фокуса игры) ----------------
@@ -860,6 +866,19 @@ static void TestDriverTick() {
       ls >> value;
       testMoveForward.store(value == "on", std::memory_order_relaxed);
       Log("test-cmd: move %s", value.c_str());
+    } else if (cmd == "mp-avatar") {
+      std::string value;
+      ls >> value;
+      if (value == "on" || value == "off" || value == "rest")
+        RequestMpHumanSpawnProbe(value != "off", value == "rest");
+      else Log("test-cmd: mp-avatar expects on, off or rest");
+    } else if (cmd == "mp-peer") {
+      std::string value;
+      ls >> value;
+      if (value == "on" || value == "off" || value == "pose" || value == "four")
+        PupRequestLocalPeer(value == "off" ? 0 : value == "four" ? kMpMaxClients : 1,
+                            value == "pose" || value == "four");
+      else Log("test-cmd: mp-peer expects on, off, pose or four");
     } else {
       Log("test-cmd: unknown '%s'", line.c_str());
     }
@@ -878,7 +897,7 @@ static void MainTick() {
 #endif
   {  // F6: экспериментальный animation context (ползание в комнате, без входа в вентиляцию)
     static bool was = false;
-    const bool down = HotAdv(VK_F6);
+    const bool down = HotAdv(VK_F6) && ActionModifiers(VK_F6);
     if (down && !was) ActVentCrawl(!ventCrawl.load());
     was = down;
   }

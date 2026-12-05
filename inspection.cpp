@@ -553,11 +553,12 @@ void OnLockerJobCleared(Invocation& inv) {
   lockerFinished = true;
 }
 void OnInspectionCooldownCheck(Invocation& inv) {
+  if (inv.ra != VA(va::RaCooldownCheck) || inv.retval() != 0) return;
   const addr character = lockerActor.load();
   const addr role = lockerRole.load();
   const uint32_t instance = lockerInstance.load();
-  if (!character || !role || !instance || inv.cpu->esi != role ||
-      (inv.cpu->eax & 0xffu) || unloading.load() || !allowActions.load() || lockerFinished.load()) return;
+  if (!character || !role || !instance || inv.ecx != role + 0x94 || inv.cpu->esi != role ||
+      unloading.load() || !allowActions.load() || lockerFinished.load()) return;
   const addr manager = rp(character + 0x34dc);
   if (!OwnLockerJob(manager, instance) || !inv.cpu->edi) return;
   const addr task = rp(inv.cpu->edi);
@@ -567,7 +568,7 @@ void OnInspectionCooldownCheck(Invocation& inv) {
 
   // Test of the role-wide cooldown after the normal region and task checks.
   // The per-spot multiplayer cooldown is checked before the F job is queued.
-  inv.cpu->eax |= 1u;
+  inv.replaceRet(1u);
   if (!(lockerSelectionTrace.fetch_or(4u) & 4u))
     Log("inspection-tree: manual inspection %08X bypassed native role cooldown (%.1f s left)",
         instance, double(rf(role + 0x98)) - rd<double>(VA(va::GameTimeD)));
@@ -730,6 +731,30 @@ void InspectionSetActions(bool on) {
 }
 void InspectionPrepareUnload() { unloading=true; }
 void InspectionRestorePaused() { unloading=true; }
+
+static void InstallInspectionCooldownHook() {
+  const addr returnSite = VA(va::RaCooldownCheck);
+  uint8_t opcode = 0, field = 0;
+  int32_t displacement = 0;
+  uint32_t prologue = 0;
+  if (!returnSite || !SafeRead(returnSite - 5, opcode) || opcode != 0xE8 ||
+      !SafeRead(returnSite - 4, displacement)) {
+    Log("inspection-tree: native cooldown call not found");
+    return;
+  }
+  const addr timer = returnSite + displacement;
+  // The byte at returnSite + 4 is also a native branch target. Hook the
+  // called function and use returnSite only to identify the relevant caller.
+  if (!InGame(timer) || !SafeRead(timer, prologue) || prologue != 0x41100FF3u ||
+      !SafeRead(timer + 4, field) || field != 0x0C ||
+      !Interceptor::Attach(timer, nullptr, OnInspectionCooldownCheck, false)) {
+    Log("inspection-tree: native cooldown hook unavailable");
+    return;
+  }
+  Log("inspection-tree: native cooldown hook at %08X, caller %08X",
+      unsigned(ToVA(timer)), unsigned(va::RaCooldownCheck));
+}
+
 void InstallInspection(bool actions) {
   if (!ResolveNeed("Inspection", {{"GateTest", va::GateTest}, {"RolePick", va::RolePick}, {"ClearJob", va::ClearJob}, {"RoleShutdown", va::RoleShutdown}, {"RaJobResolved", va::RaJobResolved}, {"RaTaskEligibility", va::RaTaskEligibility}, {"RaCooldownCheck", va::RaCooldownCheck}, {"NativeTurn", va::NativeTurn}, {"NativeIntro", va::NativeIntro}, {"NativeStage", va::NativeStage}, {"TaskRegistry", va::TaskRegistry}, {"TaskSetupA", va::TaskSetupA}, {"TaskSetupB", va::TaskSetupB}, {"RegisterTask", va::RegisterTask}, {"QueueJob", va::QueueJob}, {"RaJobCleared", va::RaJobCleared}, {"RaItemTurn", va::RaItemTurn}, {"RaItemIntro", va::RaItemIntro}, {"RaItemStageA", va::RaItemStageA}, {"RaItemStageB", va::RaItemStageB}, {"GameTimeD", va::GameTimeD}})) return;
 
@@ -740,7 +765,7 @@ void InstallInspection(bool actions) {
       Interceptor::Attach(VA(va::RoleShutdown), OnLockerRoleShutdown, nullptr);
   Interceptor::Attach(VA(va::RaJobResolved), OnLockerJobResolved, nullptr);
   Interceptor::Attach(VA(va::RaTaskEligibility), OnLockerTaskEligibility, nullptr);
-  Interceptor::Attach(VA(va::RaCooldownCheck), OnInspectionCooldownCheck, nullptr);
+  InstallInspectionCooldownHook();
   Interceptor::Attach(VA(va::NativeTurn), OnNativeItemTurnEnter, nullptr);
   Interceptor::Attach(VA(va::NativeIntro), OnNativeItemIntroEnter, nullptr);
   Interceptor::Attach(VA(va::NativeStage), OnNativeItemStageEnter, OnNativeItemStageLeave);

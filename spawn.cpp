@@ -9,6 +9,7 @@
 // Источник: hot.js ct2, sp4, sp5 (finished_spawning), lockCtl, cname, лимит пула.
 #include "game.h"
 #include "interceptor.h"
+#include "mp_avatar_spawn.h"
 #include "state.h"
 #include <algorithm>
 #include <atomic>
@@ -16,10 +17,22 @@
 #include <cwchar>
 #include <map>
 
+std::string LevelCurrentName();
+const std::wstring& ModBase();
+
+// Drop the extra reference returned by FindEntity while the level owns the entity.
+void ReleaseRef(addr handle) {
+  volatile LONG* count = reinterpret_cast<volatile LONG*>(handle + 4);
+  for (LONG value = *count; value > 1; value = *count)
+    if (InterlockedCompareExchange(count, value - 1, value) == value) return;
+}
+
 static ms_t s_startAt = 0;
 static uint32_t s_guidFinished = 0;  // ShortGuid("finished_spawning"), передаётся игре по ссылке
 static bool s_guidsReady = false;
+static bool s_mpHumansEnabled = false;
 static addr s_eiThis = 0, s_ctEcx = 0, s_lastTI = 0;
+static ms_t s_lastTriggerAt = 0;
 
 struct SpawnObj {
   addr o, h;         // объект сущности и её handle
@@ -38,6 +51,7 @@ static std::atomic<int> s_scanPct{ -1 };  // -1 — поиск не идёт
 static long s_scanGen = 0;               // меняется при сбросе уровня: результаты старого поиска выбрасываем
 static bool s_scanDone = false;
 static bool s_autoScanned = false;
+static std::string s_scannedLevel;
 static ms_t s_keysAt = 0, s_recentUntil = 0, s_msgUntil = 0;
 static std::string s_msg;
 
@@ -54,6 +68,92 @@ static std::vector<FinPend> s_finQ;
 static std::vector<LabelPend> s_labelQ;
 struct CorePend { addr h; std::vector<addr> before; ms_t at; ms_t deadline; };
 static std::vector<CorePend> s_coreQ;  // естественные спавны уровня; доступ под JsLock
+
+struct MpHumanSpawn {
+  bool wanted = false;
+  bool spawned = false;
+  bool retiring = false;
+  bool bound = false;
+  ms_t retryAt = 0;
+};
+static std::array<MpHumanSpawn, kMpHumanAvatarIds.size()> s_mpHumans;
+#ifdef ALIENMOD_DEV_TOOLS
+static bool s_mpProbeWanted = false, s_mpProbeOwnsSlot = false;
+static bool s_mpProbeReferencePose = false;
+static addr s_mpProbeActor = 0;
+static ms_t s_mpProbeReportAt = 0;
+static V3 s_mpProbePosition{};
+static float s_mpProbeYaw = 0;
+static ms_t s_mpProbeNextPlace = 0;
+static unsigned s_mpProbePlaceCount = 0;
+static constexpr addr kCreateCharacter = 0x00490e30, kResolveDisplayModel = 0x004907f0;
+static constexpr addr kResolveSpawnProfile = 0x008ecc40, kQueueNewCharacter = 0x007a7a20, kQueueLinkedCharacter = 0x007a7a80;
+static constexpr addr kFindCompositeByName = 0x00922520, kLookupEntityParameter = 0x008bda00;
+static std::atomic<unsigned> s_mpBaselineSamples{0};
+static thread_local bool s_mpProbeCallingSpawn = false;
+static thread_local const char* s_mpFactoryTrace = nullptr;
+
+static void OnMpFactoryEnter(Invocation& inv) {
+  uint32_t entity = 0;
+  const bool avatar = s_mpProbeCallingSpawn || (SafeRead(inv.ecx + 0xC, entity) &&
+      std::find(kMpHumanAvatarIds.begin(), kMpHumanAvatarIds.end(), entity) != kMpHumanAvatarIds.end());
+  if (!avatar && (s_mpBaselineSamples.load(std::memory_order_relaxed) >= 8 ||
+      s_mpBaselineSamples.fetch_add(1, std::memory_order_relaxed) >= 8)) return;
+  inv.text[0] = 1;
+  s_mpFactoryTrace = avatar ? "avatar" : "native";
+  Log("mp spawn trace: %s factory enter", s_mpFactoryTrace);
+}
+
+static void OnMpFactoryLeave(Invocation& inv) {
+  if (!inv.text[0] || !s_mpFactoryTrace) return;
+  Log("mp spawn trace: %s factory result=%u", s_mpFactoryTrace, unsigned(uint8_t(inv.retval())));
+  s_mpFactoryTrace = nullptr;
+}
+
+static void OnMpResolveProfileLeave(Invocation& inv) {
+  if (s_mpFactoryTrace)
+    Log("mp spawn trace: %s profile=%08X", s_mpFactoryTrace, unsigned(inv.retval()));
+}
+
+static void OnMpResolveModelLeave(Invocation& inv) {
+  uint32_t model = 0;
+  if (s_mpFactoryTrace && SafeRead(inv.arg[1], model))
+    Log("mp spawn trace: %s display model found=%u key=%08X", s_mpFactoryTrace, unsigned(uint8_t(inv.retval())), model);
+}
+
+static void OnMpFindComposite(Invocation& inv) {
+  if (!s_mpFactoryTrace || !inv.arg[1]) return;
+  char name[96]{};
+  for (size_t i = 0; i + 1 < sizeof name; ++i) {
+    if (!SafeRead(inv.arg[1] + i, name[i])) return;
+    if (!name[i]) break;
+  }
+  if (strncmp(name, "DisplayModel:", 13) == 0) Log("mp spawn trace: %s lookup %s", s_mpFactoryTrace, name);
+}
+
+static void OnMpLookupParameterLeave(Invocation& inv) {
+  if (!s_mpFactoryTrace) return;
+  uint32_t key = 0;
+  if (!SafeRead(inv.arg[1], key) || (key != 0xC2F24F61u && key != 0x0714F57Cu)) return;
+  uint32_t words[3]{};
+  const addr parameter = inv.retval();
+  if (parameter) for (size_t i = 0; i < 3; ++i) SafeRead(parameter + i * 4, words[i]);
+  Log("mp spawn trace: %s param=%08X storage=%08X words=%08X/%08X/%08X",
+      s_mpFactoryTrace, key, unsigned(parameter), words[0], words[1], words[2]);
+}
+static void OnMpQueueNew(Invocation&) {
+  if (s_mpFactoryTrace) Log("mp spawn trace: %s queued new character", s_mpFactoryTrace);
+}
+
+static void OnMpQueueLinked(Invocation&) {
+  if (s_mpFactoryTrace) Log("mp spawn trace: %s queued linked character", s_mpFactoryTrace);
+}
+#endif
+static size_t PendingMpHumanSpawns() {
+  return size_t(std::count_if(s_mpHumans.begin(), s_mpHumans.end(), [](const MpHumanSpawn& request) {
+    return request.spawned && !request.bound;
+  }));
+}
 
 // ---- подписи: один подтверждённый спавн именует всю группу ----
 // Игра не отдаёт имя дескриптора до спавна (проверено: FindParamString пуст, GUID архетипа не резолвится
@@ -93,11 +193,272 @@ void SpawnReset() {
   s_scanPct = -1;
   s_scanDone = false;
   s_autoScanned = false;
+  s_scannedLevel.clear();
   s_spawnQ.clear();
   s_finQ.clear();
   s_labelQ.clear();
   s_coreQ.clear();
+  s_mpHumans = {};
+#ifdef ALIENMOD_DEV_TOOLS
+  s_mpProbeWanted = s_mpProbeOwnsSlot = false;
+  SetMpHumanProbeReferencePose(0);
+  s_mpProbeActor = 0;
+  s_mpProbeReportAt = 0;
+#endif
+  s_lastTI = 0;
+  s_lastTriggerAt = 0;
 }
+
+static std::string SpawnLevelName() {
+  auto level = LevelCurrentName();
+  if (_strnicmp(level.c_str(), "Production\\", 11) == 0) level.erase(0, 11);
+  return level;
+}
+
+static bool IsSpawnLevel(const char* expected) {
+  return _stricmp(SpawnLevelName().c_str(), expected) == 0;
+}
+
+bool MpHumanAvatarMap() {
+  const auto level = SpawnLevelName();
+  return _stricmp(level.c_str(), "BSP_Torrens") == 0 || _stricmp(level.c_str(), "SCI_Hub") == 0 ||
+      (s_mpHumansEnabled && _stricmp(level.c_str(), "SCI_HospitalLower") == 0);
+}
+#ifdef ALIENMOD_DEV_TOOLS
+const char* MpHumanPeerProbeLevel() {
+  if (s_mpProbeWanted || s_mpProbeOwnsSlot) return nullptr;
+  for (const char* level : {"BSP_Torrens", "SCI_Hub"}) {
+    if (IsSpawnLevel(level)) return level;
+  }
+  return nullptr;
+}
+#endif
+
+// Called on the game thread under the same lock as the ordinary spawn list.
+static bool MpHumanEntity(size_t slot, SpawnObj& result, uint32_t& instance) {
+  if (slot >= kMpHumanAvatarIds.size() || !s_scanDone) return false;
+  for (const SpawnObj& object : s_objs) {
+    if (object.gone || !ObjValid(object)) continue;
+    uint32_t key[2]{};
+    if (!Safe([&] { Fn<GetEntityHandleFn>(va::GetEntityHandle)(object.o, key); })) continue;
+    if (key[0] != kMpHumanAvatarIds[slot]) continue;
+    result.o = object.o;
+    result.h = object.h;
+    instance = key[1];
+    return true;
+  }
+  return false;
+}
+
+static addr FindMpHumanActor(size_t slot, uint32_t instance, const std::vector<addr>& active) {
+  for (addr actor : active) {
+    uint32_t entity = 0, context = 0;
+    if (actor != player && actor != npc && SafeRead(actor + 0x54, entity) &&
+        SafeRead(actor + 0x58, context) && entity == kMpHumanAvatarIds[slot] && context == instance)
+      return actor;
+  }
+  return 0;
+}
+
+static bool RequestMpHumanAction(const SpawnObj& object, size_t slot, uint32_t instance, addr action) {
+  addr trigger = s_lastTI;
+  if (!trigger || NowMs() - s_lastTriggerAt > 500) return false;
+  const uint32_t key[2]{kMpHumanAvatarIds[slot], instance};
+  addr ownedHandle = 0, controller = 0;
+  const bool resolved = Safe([&] {
+    if (const addr manager = rp(VA(va::EntityManagerPtr)))
+      Fn<FindEntityFn>(va::FindEntity)(manager, &ownedHandle, key);
+    if (ownedHandle) controller = rp(ownedHandle + 0xC);
+  });
+  if (!resolved || controller != object.o) {
+    if (ownedHandle) Safe([&] { ReleaseRef(ownedHandle); });
+    return false;
+  }
+  // Character+8 refers to its containing composite. Spawn needs the Character itself.
+  addr handle = ownedHandle;
+  using NativeAction = uint8_t(__thiscall*)(addr, addr, addr);
+  uint8_t accepted = 0;
+  const addr self = object.o + 0x14;
+  uint32_t flagsBefore = 0, triggerFlags = 0;
+  const bool spawnStateAlreadySet = action == va::SpawnImpl &&
+      SafeRead(handle + 0xC, controller) && controller &&
+      SafeRead(controller + 4, flagsBefore) && (flagsBefore & 0x40000u) &&
+      SafeRead(trigger + 0x20, triggerFlags) && !(triggerFlags & 0x08000000u);
+#ifdef ALIENMOD_DEV_TOOLS
+  uint32_t before = 0;
+  const bool trace = s_mpProbeOwnsSlot && SafeRead(self + 0xDC, before) &&
+      SafeRead(handle + 0xC, controller) && controller && SafeRead(controller + 4, flagsBefore) &&
+      SafeRead(trigger + 0x20, triggerFlags);
+  s_mpProbeCallingSpawn = trace && action == va::SpawnImpl;
+#endif
+  [[maybe_unused]] bool dispatched = false;
+  const bool ok = Safe([&] {
+    accepted = Fn<NativeAction>(action)(self, addr(&handle), addr(&trigger));
+    // SpawnImpl only dispatches a state change when it sets a new flag.
+    if (accepted && spawnStateAlreadySet && rd<uint32_t>(self + 0xDC) == 0) {
+      dispatched = true;
+      accepted = Fn<NativeAction>(va::CharacterSpawnState)(self, addr(&handle), addr(&trigger));
+    }
+  });
+#ifdef ALIENMOD_DEV_TOOLS
+  s_mpProbeCallingSpawn = false;
+  s_mpFactoryTrace = nullptr;
+  uint32_t after = 0, flagsAfter = 0, serial = 0;
+  if (trace && SafeRead(self + 0xDC, after) && SafeRead(controller + 4, flagsAfter) && SafeRead(object.o + 0xD4, serial))
+    Log("mp avatar probe: native action=%08X ok=%u result=%u dispatch=%u phase=%u->%u flags=%08X->%08X triggerFlags=%08X serial=%u",
+        unsigned(action), unsigned(ok), unsigned(accepted), unsigned(dispatched), before, after, flagsBefore, flagsAfter, triggerFlags, serial);
+#endif
+  Safe([&] { ReleaseRef(ownedHandle); });
+  return ok && accepted != 0;
+}
+
+addr SpawnOrFindMpHuman(size_t slot) {
+  if (slot >= s_mpHumans.size()) return 0;
+  const auto level = SpawnLevelName();
+  if (level.empty()) return 0;
+  if (_stricmp(level.c_str(), s_scannedLevel.c_str()) != 0) {
+    // Some in-game mission loads replace the world without invoking HardReset.
+    ActSpawnScan();
+    return 0;
+  }
+  SpawnObj object{};
+  uint32_t instance = 0;
+  if (!MpHumanEntity(slot, object, instance)) return 0;
+  auto& request = s_mpHumans[slot];
+  const auto active = ActiveChars();
+  const ms_t now = NowMs();
+  if (request.retiring) {
+    if (now < request.retryAt || FindMpHumanActor(slot, instance, active)) return 0;
+    request.retiring = false;
+  }
+  if (request.spawned && !request.wanted) return 0;
+  request.wanted = true;
+  if (const addr existing = FindMpHumanActor(slot, instance, active)) {
+    request.spawned = true;
+    request.bound = true;
+    return existing;
+  }
+  if (!request.spawned && now >= request.retryAt && active.size() + s_spawnQ.size() + PendingMpHumanSpawns() < 16 &&
+      s_lastTI && now - s_lastTriggerAt <= 500) {
+    request.retryAt = now + 5000;
+    if (RequestMpHumanAction(object, slot, instance, va::SpawnImpl)) {
+      request.spawned = true;
+      request.retryAt = 0;
+      Log("mp avatar: requested dedicated human %08X:%08X", unsigned(kMpHumanAvatarIds[slot]), unsigned(instance));
+    }
+  }
+  return 0;
+}
+
+void ReleaseMpHuman(size_t slot) {
+#ifdef ALIENMOD_DEV_TOOLS
+  if (slot == 0 && s_mpProbeOwnsSlot) return;
+#endif
+  if (slot < s_mpHumans.size()) s_mpHumans[slot].wanted = false;
+}
+
+static void MpHumanDespawnTick() {
+  const ms_t now = NowMs();
+  for (size_t slot = 0; slot < s_mpHumans.size(); ++slot) {
+    auto& request = s_mpHumans[slot];
+    if (request.wanted || !request.spawned || now < request.retryAt ||
+        !s_lastTI || now - s_lastTriggerAt > 500) continue;
+    if (_stricmp(SpawnLevelName().c_str(), s_scannedLevel.c_str()) != 0) return;
+    SpawnObj object{};
+    uint32_t instance = 0;
+    if (!MpHumanEntity(slot, object, instance)) continue;
+    request.retryAt = now + 5000;
+    if (RequestMpHumanAction(object, slot, instance, va::DespawnImpl)) {
+      request.spawned = false;
+      request.retiring = true;
+      request.bound = false;
+      request.retryAt = now + 1500;
+      Log("mp avatar: requested release of dedicated human %08X:%08X", unsigned(kMpHumanAvatarIds[slot]), unsigned(instance));
+    }
+  }
+}
+
+#ifdef ALIENMOD_DEV_TOOLS
+void RequestMpHumanSpawnProbe(bool enabled, bool referencePose) {
+  s_mpProbeWanted = enabled;
+  s_mpProbeReferencePose = referencePose;
+  SetMpHumanProbeReferencePose(referencePose ? s_mpProbeActor : 0);
+  s_mpProbeReportAt = 0;
+  Log("mp avatar probe: %s", enabled ? "start requested" : "stop requested");
+}
+
+static void MpHumanSpawnProbeTick() {
+  if (!s_mpProbeWanted && !s_mpProbeOwnsSlot) return;
+  auto& request = s_mpHumans[0];
+  const bool probeLevel = IsSpawnLevel("SCI_HospitalLower") || IsSpawnLevel("ENG_ALIEN_NEST") ||
+      IsSpawnLevel("SCI_Hub") || IsSpawnLevel("Solace") || IsSpawnLevel("BSP_Torrens");
+  if (s_mpProbeWanted && probeLevel && !ApiNetworkMatchActive()) {
+    if (!s_mpProbeOwnsSlot && (request.wanted || request.spawned || request.retiring)) return;
+    s_mpProbeOwnsSlot = true;
+    const addr actor = SpawnOrFindMpHuman(0);
+    if (s_mpProbeReferencePose) SetMpHumanProbeReferencePose(actor);
+    if (request.spawned && !actor && !s_mpProbeReportAt) s_mpProbeReportAt = NowMs() + 2500;
+    if (!actor && s_mpProbeReportAt > 1 && NowMs() >= s_mpProbeReportAt) {
+      s_mpProbeReportAt = 1;
+      for (addr active : ActiveChars()) {
+        uint32_t key[2]{};
+        if (SafeRead(active + 0x54, key[0]) && SafeRead(active + 0x58, key[1]))
+          Log("mp avatar probe: active=%08X key=%08X:%08X (%s)", unsigned(active), key[0], key[1], CharName(active).c_str());
+      }
+    }
+    if (actor && actor != s_mpProbeActor) {
+      s_mpProbeActor = actor;
+      Log("mp avatar probe: registered actor=%08X (%s)", unsigned(actor), CharName(actor).c_str());
+      s_mpProbePlaceCount = 0;
+      if (player) Safe([&] {
+        const V3 at = rv3(player + 0x70);
+        float yaw = rf(player + 0x174);
+        if (const addr camera = rp(CamG() + 0x1d8)) {
+          const float qx = rf(camera + 4), qy = rf(camera + 8), qz = rf(camera + 12), qw = rf(camera + 16);
+          const float x = 2.f * (qx * qz + qw * qy), z = 1.f - 2.f * (qx * qx + qy * qy);
+          if (x * x + z * z > 0.1f) yaw = std::atan2(x, z);
+        }
+        if (!std::isfinite(yaw) || !std::isfinite(at.x) || !std::isfinite(at.y) || !std::isfinite(at.z)) return;
+        const float x = at.x + 1.6f * std::sin(yaw), z = at.z + 1.6f * std::cos(yaw);
+        float floor = at.y;
+        float hit = 0;
+        if (RayDown(x, at.y + 0.8f, z, 2.f, hit) && std::fabs(hit - at.y) < 0.65f) floor = hit;
+        s_mpProbePosition = {x, floor + 0.04f, z};
+        s_mpProbeYaw = WrapPi(yaw + kPi);
+        s_mpProbeNextPlace = NowMs();
+        s_mpProbePlaceCount = 8;
+      });
+    }
+    if (actor && s_mpProbePlaceCount && NowMs() >= s_mpProbeNextPlace) {
+      s_mpProbeNextPlace = NowMs() + 100;
+      const auto target = s_mpProbePosition;
+      Safe([&] {
+        const V3 from = rv3(actor + 0x70);
+        const bool rigidBody = TpMove(actor, target.x, target.y, target.z);
+        wf(actor + 0x174, s_mpProbeYaw);
+        if (s_mpProbePlaceCount == 8 || s_mpProbePlaceCount == 1)
+          Log("mp avatar probe: place %.2f %.2f %.2f -> %.2f %.2f %.2f rigid=%u",
+              from.x, from.y, from.z, target.x, target.y, target.z, unsigned(rigidBody));
+      });
+      --s_mpProbePlaceCount;
+    }
+    return;
+  }
+  if (!s_mpProbeOwnsSlot) return;
+  SetMpHumanProbeReferencePose(0);
+  request.wanted = false;
+  if (request.spawned) return;
+  SpawnObj object{};
+  uint32_t instance = 0;
+  if (request.retiring && (!MpHumanEntity(0, object, instance) || NowMs() < request.retryAt ||
+      FindMpHumanActor(0, instance, ActiveChars()))) return;
+  request = {};
+  s_mpProbeActor = 0;
+  s_mpProbeOwnsSlot = false;
+  s_mpProbeWanted = false;
+  Log("mp avatar probe: stopped, slot is empty");
+}
+#endif
 
 static void GuidsTick() {
   // .asi грузится при старте игры (а не в главном меню, как инжектор): ждём, пока появятся глобалы игры
@@ -112,7 +473,7 @@ static void GuidsTick() {
     }
   }
   // автоскан при появлении персонажей уровня: список готов без Ctrl+F7
-  if (!s_autoScanned && s_guidsReady && (npc || player)) { s_autoScanned = true; ActSpawnScan(); }
+  if (!s_autoScanned && s_guidsReady && (npc || player)) ActSpawnScan();
 }
 
 // this нужных объектов игры ловим с живых вызовов
@@ -141,8 +502,11 @@ static void OnFindParamStringEnter(Invocation& inv) {
 // Для диагностики достаточно enter-хука; leave-хук не устанавливаем.
 // call_triggers: thiscall(this = EntityInterface, &ent, &guid, &TriggerInfo*, double) — берём живой TriggerInfo
 static void OnCallTriggersEnter(Invocation& inv) {
+  uint32_t output = 0;
+  if (SafeRead(inv.arg[1], output) && (output == kMpAvatarSpawnOut || output == kMpAvatarDespawnOut)) return;
   s_ctEcx = inv.ecx;
   s_lastTI = rp(inv.arg[2]);
+  s_lastTriggerAt = s_lastTI ? NowMs() : 0;
 }
 // ядро спавна (0x939dc0): param_1 = &handle. Ловим все спавны — и ручные, и естественные уровня.
 static int s_coreLogs = 0;
@@ -251,14 +615,27 @@ static DWORD WINAPI ScanThread(void* param) {
 // ---------------- действия (клавиши и кнопки ImGui) ----------------
 void ActSpawnScan() {
   if (s_scanPct >= 0) return;
+  auto level = SpawnLevelName();
+  if (_stricmp(level.c_str(), s_scannedLevel.c_str()) != 0) {
+    s_mpHumans = {};
+    s_lastTI = 0;
+    s_lastTriggerAt = 0;
+  }
+  s_scannedLevel = std::move(level);
   s_objs.clear();
   s_scanDone = false;
   s_scanPct = 0;
   s_scanGen++;
   s_recentUntil = NowMs() + 8000;
   HANDLE t = CreateThread(nullptr, 0, ScanThread, reinterpret_cast<void*>(intptr_t(s_scanGen)), 0, nullptr);
-  if (t) CloseHandle(t), Log("scan start");
-  else s_scanPct = -1;
+  if (t) {
+    s_autoScanned = true;
+    CloseHandle(t);
+    Log("scan start (%s)", s_scannedLevel.c_str());
+  } else {
+    s_scanPct = -1;
+    s_scannedLevel.clear();
+  }
 }
 void ActSpawnSelect(int i) {
   if (i < 0 || size_t(i) >= s_objs.size()) return;
@@ -283,7 +660,8 @@ void ActSpawn(bool again) {
         return Say(TR("копия ещё жива — повтор заблокирован (лицехватов можно плодить)", "a copy is still alive — repeat blocked (facehuggers can be multiplied)"));
   }
   std::vector<addr> active = ActiveChars();
-  if (active.size() + s_spawnQ.size() >= 16) return Say(TR("лимит: 16 персонажей (дальше игра падает)", "limit: 16 characters (the game crashes beyond)"));
+  if (active.size() + s_spawnQ.size() + PendingMpHumanSpawns() >= 16)
+    return Say(TR("лимит: 16 персонажей (дальше игра падает)", "limit: 16 characters (the game crashes beyond)"));
   // спавн создаёт новые деревья: наши узлы/рубильники закрепляем, иначе они «переедут» на клона -> вылет
   if (!locked && gate && moveNode) {
     locked = true;
@@ -398,6 +776,10 @@ static void PlaceTick() {  // 30 мс, под замком
   }
 }
 static void OnLocoUpdateSpawn(Invocation&) {
+#ifdef ALIENMOD_DEV_TOOLS
+  MpHumanSpawnProbeTick();
+#endif
+  MpHumanDespawnTick();
   if (!s_spawnQ.empty()) {
     SpawnPend p = s_spawnQ.front();
     s_spawnQ.erase(s_spawnQ.begin());
@@ -407,7 +789,7 @@ static void OnLocoUpdateSpawn(Invocation&) {
       if (o.o == p.o) valid = ObjValid(o);
     if (!valid) {
       Log("spawn skipped: obj %08X gone", unsigned(p.o));
-    } else if (act >= 16) {
+    } else if (act + PendingMpHumanSpawns() >= 16) {
       Log("spawn blocked: pool limit");
     } else {
       addr hh = p.h, tt = s_lastTI;
@@ -526,7 +908,9 @@ void ActSpawnPreview() {
 }
 
 void InstallSpawn() {
-  if (!ResolveNeed("Spawn", {{"FindParamString", va::FindParamString}, {"CallTriggers", va::CallTriggers}, {"LocoUpdate", va::LocoUpdate}, {"SpawnCore", va::SpawnCore}, {"SpawnImpl", va::SpawnImpl}, {"ShortGuid", va::ShortGuid}, {"VT_ENT", va::VT_ENT}, {"VT_ENT_IFACE", va::VT_ENT_IFACE}, {"EntityManagerPtr", va::EntityManagerPtr}, {"GetEntityHandle", va::GetEntityHandle}, {"FindEntity", va::FindEntity}})) return;
+  if (!ResolveNeed("Spawn", {{"FindParamString", va::FindParamString}, {"CallTriggers", va::CallTriggers}, {"LocoUpdate", va::LocoUpdate}, {"SpawnCore", va::SpawnCore}, {"SpawnImpl", va::SpawnImpl}, {"DespawnImpl", va::DespawnImpl}, {"CharacterSpawnState", va::CharacterSpawnState}, {"ShortGuid", va::ShortGuid}, {"VT_ENT", va::VT_ENT}, {"VT_ENT_IFACE", va::VT_ENT_IFACE}, {"EntityManagerPtr", va::EntityManagerPtr}, {"GetEntityHandle", va::GetEntityHandle}, {"FindEntity", va::FindEntity}})) return;
+  const auto config = ModBase() + L".ini";
+  s_mpHumansEnabled = GetPrivateProfileIntW(L"mp", L"experimental_spawned_humans", 0, config.c_str()) != 0;
 
   using Interceptor::Attach;
   s_startAt = NowMs();
@@ -534,6 +918,19 @@ void InstallSpawn() {
   Attach(VA(va::SpawnCore), OnSpawnCoreEnter, nullptr, false);  // ядро спавна: все спавны уровня
   Attach(VA(va::CallTriggers), OnCallTriggersEnter, nullptr, false);  // горячий (все выходы всех сущностей): без замка
   Attach(VA(va::LocoUpdate), OnLocoUpdateSpawn, nullptr);
+#ifdef ALIENMOD_DEV_TOOLS
+  if (ResolveNeed("mp spawn trace", {{"CreateCharacter", kCreateCharacter}, {"ResolveDisplayModel", kResolveDisplayModel},
+      {"ResolveSpawnProfile", kResolveSpawnProfile}, {"QueueNewCharacter", kQueueNewCharacter}, {"QueueLinkedCharacter", kQueueLinkedCharacter},
+      {"FindCompositeByName", kFindCompositeByName}, {"LookupEntityParameter", kLookupEntityParameter}})) {
+    Attach(VA(kCreateCharacter), OnMpFactoryEnter, OnMpFactoryLeave, false, true);
+    Attach(VA(kResolveDisplayModel), nullptr, OnMpResolveModelLeave, false, true);
+    Attach(VA(kResolveSpawnProfile), nullptr, OnMpResolveProfileLeave, false, true);
+    Attach(VA(kQueueNewCharacter), OnMpQueueNew, nullptr, false, true);
+    Attach(VA(kQueueLinkedCharacter), OnMpQueueLinked, nullptr, false, true);
+    Attach(VA(kFindCompositeByName), OnMpFindComposite, nullptr, false, true);
+    Attach(VA(kLookupEntityParameter), nullptr, OnMpLookupParameterLeave, false, true);
+  }
+#endif
   Every(100, "guids", GuidsTick);
   Every(60, "spawn-keys", SpawnKeysTick);
   Every(100, "spawn-label", LabelTick);

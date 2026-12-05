@@ -29,6 +29,8 @@
 #include "game.h"
 #include "interceptor.h"
 #include "mp.h"
+#include "mp_world.h"
+#include "mp_avatar_spawn.h"
 #include "pose_math.h"
 #include "state.h"
 #include <algorithm>
@@ -41,7 +43,9 @@ void MpNote(const char* fmt, ...);  // mp.cpp: строка в AlienModUI.mp.log
 namespace {
 
 constexpr int kMaxB = 256;
-constexpr int kSlots = 5;            // до 4 игроков + «зеркало»
+constexpr int kSlots = kMpMaxClients + 1;  // remote participants plus the local mirror
+static_assert(kMpHumanAvatarIds.size() == kMpMaxClients);
+static_assert(kMpMaxClients == kMpHumanAvatarIds.size());
 constexpr int kFr = 4;               // кадров на игрока (между ними — интерполяция)
 constexpr ms_t kDelayMs = 100;       // показываем чуть в прошлом — между двумя пришедшими кадрами
 constexpr ms_t kStaleMs = 3000;      // столько нет пакетов — кукла отпускается
@@ -222,7 +226,7 @@ struct Frame {
   uint8_t has[kMaxB];
   Q q[kMaxB];
 };
-enum BodyKind { BK_NONE = 0, BK_ALIEN, BK_ANDROID, BK_NPC, BK_PLAYER, BK_SAME, BK_HUGGER };
+enum BodyKind { BK_NONE = 0, BK_ALIEN, BK_ANDROID, BK_NPC, BK_PLAYER, BK_SAME, BK_HUGGER, BK_MP_HUMAN };
 struct Slot {
   bool used = false, ghost = false, forget = false;
   uint64_t who = 0;
@@ -319,7 +323,7 @@ int SlotOf(uint64_t who, bool alloc) {  // под s_lock (исключитель
     if (s_slot[i].used && s_slot[i].who == who) return i;
   if (!alloc) return -1;
   for (int i = 0; i < kSlots; i++)
-    if (!s_slot[i].used && !s_slot[i].body) {
+    if ((i == kSlots - 1) == (who == kGhostId) && !s_slot[i].used && !s_slot[i].body) {
       Slot& s = s_slot[i];
       s.used = true, s.ghost = who == kGhostId, s.forget = false;
       s.who = who, s.count = 0, s.head = -1, s.offOk = false, s.pk = 0, s.fps = 0, s.lastRecv = 0;
@@ -328,13 +332,34 @@ int SlotOf(uint64_t who, bool alloc) {  // под s_lock (исключитель
     }
   return -1;
 }
+#ifdef ALIENMOD_DEV_TOOLS
+thread_local Frame s_tmp;  // The local peer also decodes on the game thread.
+#else
 Frame s_tmp;  // разбор пакета — только сетевой поток
-void OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost) {
-  if (n < sizeof(WState)) return;
+#endif
+bool OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost,
+             uint64_t sender = 0, int senderAvatar = -1) {
+  if (n < sizeof(WState)) return false;
   WState h;
   memcpy(&h, b, sizeof h);
-  if (!ghost && (h.who == me || h.who <= kGhostId)) return;
-  if (h.level != level || h.nb > kMaxB || h.avatar >= AV_COUNT) return;
+  if (!ghost && (h.who == me || h.who <= kGhostId)) return false;
+  if (sender && (h.who != sender || h.avatar != senderAvatar)) return false;
+  if (h.level != level || h.nb > kMaxB || h.avatar >= AV_COUNT) return false;
+  for (int i = 0; i < 3; ++i)
+    if (!std::isfinite(h.pos[i]) || !std::isfinite(h.wt[i])) return false;
+  if (!std::isfinite(h.yaw)) return false;
+
+  const bool posed = (h.flags & F_POSE) != 0;
+  const size_t maskN = (size_t(h.nb) + 7) / 8, idxN = (size_t(h.nb) + 3) / 4;
+  if (posed != (h.nb != 0)) return false;
+  if (posed) {
+    const size_t prefix = sizeof h + maskN + idxN;
+    if (n < prefix) return false;
+    const uint8_t* mask = b + sizeof h;
+    size_t present = 0;
+    for (int i = 0; i < h.nb; ++i) present += (mask[i >> 3] >> (i & 7)) & 1;
+    if (n - prefix != present * 6) return false;
+  } else if (n != sizeof h) return false;
   Frame& f = s_tmp;
   f.ts = h.ts, f.recv = NowMs(), f.flags = h.flags, f.avatar = h.avatar, f.ent = h.ent, f.inst = h.inst;
   memcpy(f.pos, h.pos, sizeof f.pos);
@@ -348,15 +373,10 @@ void OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
   memcpy(f.ident, h.ident, sizeof f.ident);
   f.ident[sizeof f.ident - 1] = 0;
   memset(f.has, 0, sizeof f.has);
-  if (f.flags & F_POSE) {
-    const size_t maskN = (size_t(f.nb) + 7) / 8, idxN = (size_t(f.nb) + 3) / 4;
+  if (posed) {
     const uint8_t* mask = b + sizeof h;
     const uint8_t* idx = mask + maskN;
     const uint8_t* comp = idx + idxN;
-    if (sizeof h + maskN + idxN > n) return;
-    size_t present = 0;
-    for (int i = 0; i < f.nb; i++) present += (mask[i >> 3] >> (i & 7)) & 1;
-    if (comp + present * 6 > b + n) return;
     for (int i = 0; i < f.nb; i++) {
       if (!((mask[i >> 3] >> (i & 7)) & 1)) continue;
       int16_t c[3];
@@ -373,7 +393,7 @@ void OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
   }
   Excl l;
   const int si = SlotOf(who, true);
-  if (si < 0) return;
+  if (si < 0) return true;  // Valid for peers even if the local puppet slots are full.
   Slot& s = s_slot[si];
   s.avatar = f.avatar;
   s.head = (s.head + 1) % kFr;
@@ -385,6 +405,7 @@ void OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
   else if (f.recv - s.offRelaxAt > 500) s.off += 2, s.offRelaxAt = f.recv;  // часы плывут / был редкий быстрый пакет
   s.pk++;
   if (f.recv - s.fpsAt >= 1000) s.fps = s.pk, s.pk = 0, s.fpsAt = f.recv;
+  return true;
 }
 
 // ---------------- подмена позы (рабочие потоки рендера) ----------------
@@ -401,7 +422,7 @@ struct Target {
 };
 bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (разделяемо)
   Moment m;
-  if (!s.body || !s.sk.n || s.attacking || !Interp(s, now, m)) return false;
+  if (!s.body || s.forget || !s.sk.n || s.attacking || !Interp(s, now, m)) return false;
   T.n = s.sk.n;
   memcpy(T.par, s.sk.par, sizeof(int16_t) * size_t(T.n));
   memset(T.has, 0, size_t(T.n));
@@ -434,14 +455,68 @@ bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (раз
   return true;
 }
 struct X { float t[3]; Q q; float s[3]; };
-void ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
+#ifdef ALIENMOD_DEV_TOOLS
+std::atomic<addr> s_probeRestAnim{0};
+std::atomic<bool> s_probeRestReported{false};
+
+bool ApplyProbeReferencePose(addr anim) {
+  const addr pose = rp(anim + 0x24c);
+  if (!pose) return false;
+  const addr skeleton = rp(pose);
+  if (!skeleton) return false;
+  const int count = rd<int>(skeleton + 0x1c);
+  const addr parents = rp(skeleton + 0xc), rest = rp(skeleton + 0x24);
+  if (!parents || !rest || count <= 0 || count > kMaxB || rd<int>(skeleton + 0x28) != count) return false;
+
+  X model[kMaxB];
+  for (int i = 0; i < count; ++i) {
+    const addr bone = rest + addr(i) * 0x30;
+    const int parent = rd<int16_t>(parents + i * 2);
+    if (parent < -1 || parent >= i) return false;
+    X local{{rf(bone), rf(bone + 4), rf(bone + 8)},
+            {rf(bone + 0x10), rf(bone + 0x14), rf(bone + 0x18), rf(bone + 0x1c)},
+            {rf(bone + 0x20), rf(bone + 0x24), rf(bone + 0x28)}};
+    for (int axis = 0; axis < 3; ++axis)
+      if (!std::isfinite(local.t[axis]) || !std::isfinite(local.s[axis])) return false;
+    if (!std::isfinite(local.q.x) || !std::isfinite(local.q.y) || !std::isfinite(local.q.z) || !std::isfinite(local.q.w)) return false;
+    local.q = QNorm(local.q);
+    model[i] = local;
+    if (parent < 0) continue;
+    const X& p = model[parent];
+    X& m = model[i];
+    float scaled[3], rotated[3];
+    for (int axis = 0; axis < 3; ++axis) scaled[axis] = p.s[axis] * local.t[axis];
+    QRot(p.q, scaled, rotated);
+    for (int axis = 0; axis < 3; ++axis) {
+      m.t[axis] = p.t[axis] + rotated[axis];
+      m.s[axis] = p.s[axis] * local.s[axis];
+    }
+    m.q = QNorm(QMul(p.q, local.q));
+  }
+
+  const addr header = Fn<PoseSyncFn>(kPoseSync)(pose);
+  const addr output = header ? rp(header) : 0;
+  if (!output || rd<int>(header + 4) != count || s_probeRestAnim.load() != anim) return false;
+  for (int i = 0; i < count; ++i) {
+    const addr bone = output + addr(i) * 0x30;
+    const X& m = model[i];
+    for (int axis = 0; axis < 3; ++axis) {
+      wf(bone + addr(axis) * 4, m.t[axis]);
+      wf(bone + 0x20 + addr(axis) * 4, m.s[axis]);
+    }
+    wf(bone + 0x10, m.q.x), wf(bone + 0x14, m.q.y), wf(bone + 0x18, m.q.z), wf(bone + 0x1c, m.q.w);
+  }
+  return true;
+}
+#endif
+bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
   const addr P7 = rp(anim + 0x24c);
-  if (!P7) return;
+  if (!P7) return false;
   const addr hdr = Fn<PoseSyncFn>(kPoseSync)(P7);  // синхронизировать позу модели (игра сделает то же сразу после)
-  if (!hdr) return;
+  if (!hdr) return false;
   const addr arr = rp(hdr);
   const int n = rd<int>(hdr + 4);
-  if (!arr || n != T.n) return;
+  if (!arr || n != T.n) return false;
   float a[16];
   for (int k = 0; k < 16; k++) a[k] = rf(anim + 0x10 + addr(k) * 4);
   const Q qw = QFromRowMatrix(a);
@@ -456,11 +531,11 @@ void ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
       wf(b, tc[0]), wf(b + 4, tc[1]), wf(b + 8, tc[2]);
       wf(b + 0x20, 0.f), wf(b + 0x24, 0.f), wf(b + 0x28, 0.f);
     }
-    return;
+    return true;
   }
   static thread_local X* L = nullptr;  // своя поза в локальном виде (у каждого рабочего потока свой буфер)
   if (!L) L = static_cast<X*>(HeapAlloc(GetProcessHeap(), 0, sizeof(X) * kMaxB));
-  if (!L) return;
+  if (!L) return false;
   auto load = [&](int i, X& x) {
     const addr b = arr + addr(i) * 0x30;
     x.t[0] = rf(b), x.t[1] = rf(b + 4), x.t[2] = rf(b + 8);
@@ -512,9 +587,18 @@ void ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
     wf(b, o[0] + tc[0]), wf(b + 4, o[1] + tc[1]), wf(b + 8, o[2] + tc[2]);
     wf(b + 0x10, q.x), wf(b + 0x14, q.y), wf(b + 0x18, q.z), wf(b + 0x1c, q.w);
   }
+  return true;
 }
 void OnAnimWorldLeave(Invocation& inv) {  // горячий: все персонажи, рабочие потоки
   const addr anim = inv.ecx;
+#ifdef ALIENMOD_DEV_TOOLS
+  if (anim && s_probeRestAnim.load() == anim) {
+    bool applied = false;
+    if (Safe([&] { applied = ApplyProbeReferencePose(anim); }) && applied && !s_probeRestReported.exchange(true))
+      Log("mp avatar probe: skeleton reference pose applied");
+    return;
+  }
+#endif
   int si = -1;
   for (int i = 0; i < kSlots; i++)
     if (anim && s_animKey[i].load(std::memory_order_relaxed) == anim) {
@@ -534,8 +618,11 @@ void OnAnimWorldLeave(Invocation& inv) {  // горячий: все персон
   if (!ok) return;
   bool pose = false;
   for (int i = 0; i < T->n && !pose; i++) pose = T->has[i] != 0;
-  if (Safe([&] { ApplyTarget(anim, *T); })) s_applied[si].fetch_add(1, std::memory_order_relaxed);
-  s_poseOk[si].store(pose, std::memory_order_relaxed);
+  bool applied = false;
+  if (Safe([&] { applied = ApplyTarget(anim, *T); }) && applied) {
+    s_applied[si].fetch_add(1, std::memory_order_relaxed);
+  }
+  s_poseOk[si].store(applied && pose, std::memory_order_relaxed);
 }
 
 // ---------------- удар только по кнопке ----------------
@@ -647,6 +734,7 @@ const char* KindName(int k) {
     case BK_NPC: return TR("NPC", "NPC");
     case BK_SAME: return TR("он же (3-е лицо)", "same character (3rd person)");
     case BK_HUGGER: return TR("лицехват", "facehugger");
+    case BK_MP_HUMAN: return TR("отдельный сетевой персонаж", "dedicated network character");
     case BK_PLAYER: return TR("своя Аманда (без головы)", "own Amanda (no head)");
     default: return "";
   }
@@ -720,7 +808,7 @@ addr PickBody(int avatar, const Frame& f, addr mine, const std::vector<addr>& ta
   return 0;
 }
 
-void Release(Slot& s, const char* why) {  // поток игры, общий замок мода; s_lock — НЕ держим
+void Release(Slot& s, const char* why, bool present) {  // поток игры, общий замок мода; s_lock — НЕ держим
   if (!s.body) return;
   const addr b = s.body;
   {
@@ -733,10 +821,10 @@ void Release(Slot& s, const char* why) {  // поток игры, общий з�
   s.attacking = false;
   if (s.aiTaken) {
     s.aiTaken = false;
-    if (npc == b && aiMode == 0 && s.aiWas != 0) ActSetAi(s.aiWas);
+    if (present && npc == b && aiMode == 0 && s.aiWas != 0) ActSetAi(s.aiWas);
   }
   if (b == player) s_ownsPlayer = false;
-  MpNote("puppet of %llu: body %s released (%s)", static_cast<unsigned long long>(s.who), CharName(b).c_str(), why);
+  MpNote("puppet of %llu: body %08X released (%s)", static_cast<unsigned long long>(s.who), unsigned(b), why);
 }
 
 addr MyBody() {
@@ -748,13 +836,134 @@ addr MyBody() {
   return player;
 }
 
+#ifdef ALIENMOD_DEV_TOOLS
+constexpr uint64_t kLocalPeerId = 2;
+bool IsLocalPeer(uint64_t who) { return who >= kLocalPeerId && who < kLocalPeerId + kMpMaxClients; }
+struct LocalPeer {
+  int requested = 0, joined = 0;
+  bool samplePose = false;
+  ms_t joinedAt = 0, sentAt = 0;
+  std::array<ms_t, kMpMaxClients> reportAt{};
+  uint16_t level = 0;
+  V3 origin{};
+  float viewYaw = 0;
+};
+LocalPeer s_localPeer;
+const char* s_localPeerMap = nullptr;
+ms_t s_localPeerReadyAt = 0;
+
+const char* LocalPeerLevel() {
+  if (!s_localPeer.requested || s_active || ApiNetworkMatchActive()) return nullptr;
+  return MpHumanPeerProbeLevel();
+}
+
+bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
+  auto& peer = s_localPeer;
+  const uint16_t level = map ? PupLevelHash(map) : 0;
+  if (!map || (peer.joinedAt && peer.level != level)) {
+    if (peer.joinedAt) {
+      for (int i = 0; i < peer.joined; ++i) PupForget(kLocalPeerId + i);
+      peer.joined = 0;
+      peer.joinedAt = 0;
+      Log("mp local peer: left");
+    }
+    return false;
+  }
+  if (!peer.joinedAt) {
+    if (!currentPlayer || !Safe([&] {
+          peer.origin = rv3(currentPlayer + 0x70);
+          peer.viewYaw = rf(currentPlayer + 0x174);
+          if (const addr camera = rp(CamG() + 0x1d8)) {
+            const float qx = rf(camera + 4), qy = rf(camera + 8), qz = rf(camera + 12), qw = rf(camera + 16);
+            const float x = 2.f * (qx * qz + qw * qy), z = 1.f - 2.f * (qx * qx + qy * qy);
+            if (x * x + z * z > 0.1f) peer.viewYaw = std::atan2(x, z);
+          }
+          peer.origin.x += 1.6f * std::sin(peer.viewYaw);
+          peer.origin.z += 1.6f * std::cos(peer.viewYaw);
+        })) return false;
+    peer.level = level;
+    peer.joinedAt = now;
+    peer.sentAt = 0;
+    peer.reportAt.fill(0);
+    Log("mp local peer: joined level=%s count=%d bones=%s", map, peer.requested,
+        peer.samplePose ? "Amanda" : "native");
+  }
+  for (int i = peer.requested; i < peer.joined; ++i) PupForget(kLocalPeerId + i);
+  peer.joined = peer.requested;
+  if (now - peer.sentAt < 50) return true;
+  peer.sentAt = now;
+  const float seconds = float(now - peer.joinedAt) / 1000.f;
+  const float step = std::clamp((seconds - 4.f) / 2.f, 0.f, 1.f);
+  const float turn = std::clamp((seconds - 8.f) / 2.f, 0.f, 1.f);
+  static std::vector<uint8_t> packet;
+  WState frame{};
+  if (peer.samplePose && PupEncodeLocal(AV_HUMAN, kLocalPeerId, peer.level, packet)) {
+    memcpy(&frame, packet.data(), sizeof frame);
+    frame.flags &= (F_POSE | F_HIPS);
+  } else {
+    packet.resize(sizeof frame);
+  }
+  frame.ts = uint32_t(now);
+  frame.level = peer.level;
+  frame.avatar = AV_HUMAN;
+  frame.ent = frame.inst = 0;
+  memcpy(frame.ident, "TAYLOR", sizeof "TAYLOR");
+  frame.yaw = WrapPi(peer.viewYaw + kPi - 0.5f * kPi * turn);
+  frame.wq[0] = frame.wq[2] = 0;
+  frame.wq[1] = int16_t(std::lround(32767.f * std::sin(frame.yaw * 0.5f)));
+  frame.wq[3] = int16_t(std::lround(32767.f * std::cos(frame.yaw * 0.5f)));
+  for (int i = 0; i < peer.joined; ++i) {
+    frame.who = kLocalPeerId + i;
+    const float lateral = (peer.joined == 1 ? 0.f : (i % 2 == 0 ? -.48f : .48f)) + .8f * step;
+    const float forward = float(i / 2) * 1.05f;
+    frame.pos[0] = peer.origin.x + lateral * std::cos(peer.viewYaw) + forward * std::sin(peer.viewYaw);
+    frame.pos[1] = peer.origin.y + 0.04f;
+    frame.pos[2] = peer.origin.z - lateral * std::sin(peer.viewYaw) + forward * std::cos(peer.viewYaw);
+    memcpy(frame.wt, frame.pos, sizeof frame.wt);
+    memcpy(packet.data(), &frame, sizeof frame);
+    if (!PupOnState(packet.data(), packet.size(), 0, peer.level, frame.who, AV_HUMAN)) {
+      Log("mp local peer: state frame rejected (slot %d)", i);
+      peer.requested = 0;
+      break;
+    }
+  }
+  return true;
+}
+#endif
+
 ms_t s_tickAt = 0;
 void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий замок мода): раз в ~10 мс
   const ms_t now = NowMs();
   if (now - s_tickAt < 10) return;
   s_tickAt = now;
+#ifdef ALIENMOD_DEV_TOOLS
+  const char* localPeerLevel = nullptr;
+  addr localPlayer = 0;
+  if (s_localPeer.requested || s_localPeer.joined) {
+    int state = 0;
+    Safe([&] {
+      const addr game = rp(rp(VA(va::GameGlobals)) + 0x48);
+      if (game) state = rd<int>(game + 8);
+    });
+    const char* map = state == 4 || state == 5 ? MpHumanPeerProbeLevel() : nullptr;
+    if (map != s_localPeerMap) {
+      if (s_localPeerMap) PupResetWorld();
+      s_localPeerMap = map;
+      s_localPeerReadyAt = now + 2000;
+    }
+    if (map && now >= s_localPeerReadyAt && LocalPeerLevel()) {
+      localPlayer = ReadCurrentPlayer();
+      if (localPlayer && (s_localPeer.joined || ReadLook(localPlayer).parts > 0)) localPeerLevel = map;
+    }
+  } else {
+    s_localPeerMap = nullptr;
+  }
+#endif
   // своё тело и его скелет
-  const addr mine = MyBody();
+  addr mine = MyBody();
+#ifdef ALIENMOD_DEV_TOOLS
+  if (localPeerLevel) mine = localPlayer;
+#endif
   {
     addr curCh, curSkel;
     {
@@ -782,6 +991,11 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
                ok && !sk.fromNames ? " (game lookup)" : "", ok ? sk.hips : -1, double(ok ? sk.restHips : 0.f));
     }
   }
+  bool active = s_active;
+#ifdef ALIENMOD_DEV_TOOLS
+  const bool localPeer = LocalPeerTick(now, localPeerLevel, localPlayer);
+  active = active || localPeer;
+#endif
   // куклы: что известно о каждом игроке (под замком — копия), решения и перенос — без него
   struct Info { bool used, forget, stale, nobody; int avatar; addr body; Frame last; };
   static Info info[kSlots];
@@ -796,18 +1010,19 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       in.nobody = s.count && (in.last.flags & F_NOBODY);
     }
   }
-  const bool active = s_active;
   const std::vector<addr> act = ActiveChars();
+  const bool dedicatedHumans = active && MpHumanAvatarMap();
   auto fits = [](int avatar, int kind) {
     return avatar == AV_ALIEN        ? kind == BK_ALIEN
          : avatar == AV_ANDROID     ? kind == BK_ANDROID
          : avatar == AV_FACEHUGGER  ? kind == BK_HUGGER
-                                    : kind == BK_ANDROID || kind == BK_NPC || kind == BK_PLAYER || kind == BK_SAME;
+                                    : kind == BK_ANDROID || kind == BK_NPC || kind == BK_PLAYER || kind == BK_SAME || kind == BK_MP_HUMAN;
   };
   for (int i = 0; i < kSlots; i++) {
     Slot& s = s_slot[i];
     const Info& in = info[i];
     const bool drop = !in.used || in.forget || in.stale || !active || (s.ghost && !s_ghost);
+    if (drop || in.nobody || in.avatar != AV_HUMAN) ReleaseMpHuman(size_t(i));
     if (in.body) {
       const addr b = in.body;
       const bool present = b == npc || b == player || std::find(act.begin(), act.end(), b) != act.end();
@@ -817,17 +1032,20 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
                         : b == mine                                       ? "it's my body now"
                         : !alive                                          ? "body gone or dead"
                         : !fits(in.avatar, s.kind)                        ? "avatar changed"
-                        : in.avatar == AV_HUMAN && s.kind != BK_SAME && s.pref != s_humanBody ? "body choice changed"
+                        : in.avatar == AV_HUMAN && s.kind != BK_SAME && s.kind != BK_MP_HUMAN && s.pref != s_humanBody ? "body choice changed"
                                                                           : nullptr;
       // изображает не он сам, а тот же персонаж в третьем лице появился (скрипт уровня) — пересесть в него
-      if (!why && in.avatar == AV_HUMAN && s.kind != BK_SAME && in.last.ident[0] && now - s.sameCheckAt > 5000) {
+      if (!why && in.avatar == AV_HUMAN && s.kind != BK_SAME && s.kind != BK_MP_HUMAN && in.last.ident[0] && now - s.sameCheckAt > 5000) {
         s.sameCheckAt = now;
         std::vector<addr> taken;
         for (int j = 0; j < kSlots; j++)
           if (s_slot[j].body) taken.push_back(s_slot[j].body);
         if (FindSame(in.last, mine, taken)) why = "the same character in third person is here", s.pickTryAt = 0;
       }
-      if (why) Release(s, why);
+      if (why) {
+        if (s.kind == BK_MP_HUMAN) ReleaseMpHuman(size_t(i));
+        Release(s, why, present);
+      }
     }
     if (drop) {
       if (in.used && (in.forget || (s.ghost && !s_ghost) || !active || now - s.lastRecv > kStaleMs * 4)) {
@@ -851,7 +1069,12 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       if (now - s.pickTryAt < 1000) continue;
       s.pickTryAt = now;
       int kind = BK_NONE;
-      const addr b = PickBody(in.avatar, in.last, mine, taken, kind);
+      bool ownCharacter = dedicatedHumans && !s.ghost && in.avatar == AV_HUMAN;
+#ifdef ALIENMOD_DEV_TOOLS
+      if (localPeer && IsLocalPeer(s.who)) ownCharacter = true;
+#endif
+      const addr b = ownCharacter ? SpawnOrFindMpHuman(size_t(i)) : PickBody(in.avatar, in.last, mine, taken, kind);
+      if (ownCharacter) kind = BK_MP_HUMAN;
       if (!b) continue;
       static Skel sk;
       if (!ReadSkel(b, sk)) continue;
@@ -864,6 +1087,7 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
         s.same = kind == BK_SAME;
         s.attacking = false;
         s.body = b, s.kind = kind, s.sk = sk, s.worldLogged = false, s.moves = 0, s.ventTryAt = 0, s.reportAt = 0;
+        s_poseOk[i].store(false, std::memory_order_relaxed);
         s_animKey[i] = b + 0x3f0;
       }
       MpNote("puppet of %llu (%s %s): body %s %08X (%s), skeleton %d bones, %d by name, hips %d (%.2f m)", static_cast<unsigned long long>(s.who),
@@ -941,6 +1165,17 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
     }
     TpMove(b, m.pos[0], m.pos[1], m.pos[2]);
     Safe([&] { wf(b + 0x174, m.yaw); });
+#ifdef ALIENMOD_DEV_TOOLS
+    if (localPeer && IsLocalPeer(s.who) && now - s_localPeer.reportAt[s.who - kLocalPeerId] >= 1000) {
+      s_localPeer.reportAt[s.who - kLocalPeerId] = now;
+      Safe([&] {
+        const V3 at = rv3(b + 0x70);
+        Log("mp local peer: slot=%d actor=%08X elapsed=%llu pos=%.2f %.2f %.2f yaw=%.2f model_yaw=%.2f bones=%d",
+            i, unsigned(b), static_cast<unsigned long long>(now - s_localPeer.joinedAt), at.x, at.y, at.z,
+            rf(b + 0x174), std::atan2(rf(b + 0x420), rf(b + 0x428)), int(s_poseOk[i].load()));
+      });
+    }
+#endif
     if (haveMe) s.dist = std::sqrt((me.x - m.pos[0]) * (me.x - m.pos[0]) + (me.y - m.pos[1]) * (me.y - m.pos[1]) + (me.z - m.pos[2]) * (me.z - m.pos[2]));
     if (!s.worldLogged && ++s.moves >= 30) {  // проверка раскладки мира модели: перенос (+0x40) — у ног персонажа
       s.worldLogged = true;
@@ -973,6 +1208,17 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
 }
 
 }  // namespace
+
+#ifdef ALIENMOD_DEV_TOOLS
+void SetMpHumanProbeReferencePose(addr actor) {
+  const addr anim = actor ? actor + 0x3f0 : 0;
+  if (s_probeRestAnim.exchange(anim) != anim) s_probeRestReported.store(false);
+}
+void PupRequestLocalPeer(int count, bool samplePose) {
+  s_localPeer.requested = std::clamp(count, 0, kMpMaxClients);
+  s_localPeer.samplePose = samplePose;
+}
+#endif
 
 // ---------------- API ----------------
 const char* PupHumanBodyName(int i) {
@@ -1037,8 +1283,46 @@ void PupClear(const char* why) {
   if (n) Log("puppet: all %d forgotten (%s)", n, why);
 }
 
+void PupResetWorld() {
+  Excl l;
+  int bodies = 0;
+  for (int i = 0; i < kSlots; ++i) {
+    bodies += s_slot[i].body != 0;
+    s_animKey[i] = 0;
+    s_poseOk[i] = false;
+    s_slot[i].body = 0;
+    s_slot[i].kind = BK_NONE;
+    s_slot[i].aiTaken = false;
+    s_slot[i].attacking = false;
+    s_slot[i].used = false;
+    s_slot[i].count = 0;
+  }
+  s_mine.ch = 0;
+  s_mine.sk.n = 0;
+  s_mine.sk.skel = 0;
+  s_mine.fp[0] = 0;
+  s_myChar = 0;
+  s_ownsPlayer = false;
+  s_meleeAllowUntil = 0;
+#ifdef ALIENMOD_DEV_TOOLS
+  s_localPeer.joined = 0;
+  s_localPeer.joinedAt = 0;
+  s_localPeerMap = nullptr;
+  s_localPeerReadyAt = 0;
+#endif
+  if (bodies) Log("puppet: dropped %d bindings for level change", bodies);
+}
+
 bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t>& out) {  // сетевой поток
+#ifdef ALIENMOD_DEV_TOOLS
+  static thread_local Mine m;
+  static thread_local Q q[kMaxB];
+  static thread_local uint8_t has[kMaxB];
+#else
   static Mine m;
+  static Q q[kMaxB];
+  static uint8_t has[kMaxB];
+#endif
   char ident[12];
   {
     Shared l;
@@ -1052,8 +1336,6 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
   h.who = me, h.ts = uint32_t(NowMs()), h.level = level, h.avatar = uint8_t(avatar);
   h.wq[3] = 32767;
   uint8_t flags = 0;
-  static Q q[kMaxB];
-  static uint8_t has[kMaxB];
   int nb = 0;
   if (!m.ch) {
     flags |= F_NOBODY;
@@ -1078,7 +1360,7 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
       h.wt[0] = a[12], h.wt[1] = a[13], h.wt[2] = a[14];
       if (dead) flags |= F_DEAD;
       if (avatar == AV_ALIEN && alienBackstage) flags |= F_HIDDEN;
-      const bool index = avatar != AV_HUMAN;  // Чужой и андроид — та же сущность у всех: скелет тот же
+      const bool index = avatar != AV_HUMAN && MpPoseFitsDatagram(sizeof(WState), size_t(m.sk.n));
       if (m.sk.n) {
         const uint32_t s0 = g_palEditSeq.load();
         float hips[3] = { 0, 0, 0 };
@@ -1134,7 +1416,9 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
   if (s_ghost && m.ch) OnState(out.data(), out.size(), me, level, true);
   return true;
 }
-void PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level) { OnState(body, n, me, level, false); }
+bool PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level, uint64_t sender, int senderAvatar) {
+  return OnState(body, n, me, level, false, sender, senderAvatar);
+}
 
 std::vector<PupRow> PupSnapshot() {
   std::vector<PupRow> r;
@@ -1166,4 +1450,11 @@ void InstallPuppet() {
   Attach(VA(kAnimWorldUpd), nullptr, OnAnimWorldLeave, false);  // горячий (все персонажи, рабочие потоки): без замка
   Attach(VA(va::LocoUpdate), nullptr, OnGameTick);               // поток игры, общий замок
   Attach(VA(kMeleeStart), OnMeleeStartEnter, nullptr, false);     // удар только по кнопке
+#ifdef ALIENMOD_DEV_TOOLS
+  // Загрузка сохранения из меню может начаться без вызова HardReset.
+  if (ResolveNeed("Puppet load probe", {{"LoadSave", va::LoadSave}}))
+    Attach(VA(va::LoadSave), [](Invocation&) {
+      if (s_localPeer.joined) PupResetWorld();
+    }, nullptr);
+#endif
 }
