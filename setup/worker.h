@@ -48,7 +48,7 @@ static void LogReport(const std::wstring& path, const wchar_t* action, const std
   WriteBytes(path, message.data(), DWORD(message.size()), true);
 }
 
-static Report Elevated(const std::wstring& game, Operation op, unsigned components, int language) {
+static Report Elevated(const std::wstring& game, const wchar_t* action, unsigned components, int language) {
   wchar_t tempFolder[MAX_PATH]{}, name[MAX_PATH]{}, self[MAX_PATH]{};
   Report result;
   auto fail = [&](DWORD error) {
@@ -60,7 +60,7 @@ static Report Elevated(const std::wstring& game, Operation op, unsigned componen
     return result;
   }
   GetModuleFileNameW(nullptr, self, MAX_PATH);
-  const std::wstring args = std::wstring(op == Operation::Restore ? L"--uninstall" : L"--install") +
+  const std::wstring args = std::wstring(action) +
       L" \"" + game + L"\" --report \"" + name + L"\" --lang " + std::to_wstring(language) +
       L" --components " + std::to_wstring(components);
   SHELLEXECUTEINFOW request{sizeof request};

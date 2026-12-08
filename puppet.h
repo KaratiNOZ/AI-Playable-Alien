@@ -47,11 +47,13 @@ uint16_t PupLevelHash(const std::string& shortLevel);
 // ---- меню / отладка ----
 std::vector<PupRow> PupSnapshot();
 void PupSetHumanBody(int mode);
+void PupPreferSamuels(bool enabled);
 int PupHumanBody();
 void PupGhost(bool on);  // «зеркало»: своё тело -> кукла в 2.5 м впереди (проверка без второго игрока)
 bool PupGhostOn();
 #ifdef ALIENMOD_DEV_TOOLS
-void PupRequestLocalPeer(int count, bool samplePose);
+void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook = false, bool mixedAppearances = false);
+bool PupLocalPeerTestActive();
 #endif
 
 // ---- для других частей мода ----

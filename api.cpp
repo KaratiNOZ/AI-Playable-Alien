@@ -72,7 +72,7 @@ bool ApiNetworkEffective() {
 }
 
 bool ApiNetworkMatchActive() {
-  return s_netOverride.load() == 1 || MpMatchActive();
+  return s_netOverride.load() == 1 || MpSessionInProgress();
 }
 
 // Из OnGameFrame (поток игры, после JsUnlock): переходы состояния → события, зеркало имени уровня.

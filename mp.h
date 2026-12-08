@@ -20,7 +20,7 @@ struct MpFriend { uint64_t id = 0; std::string name; bool lobbyOpen = false; };
 enum MpRole { MP_OFF = 0, MP_HOST = 1, MP_CLIENT = 2 };
 // за кого играет игрок — и клиент, и хост (выбирает до начала; после загрузки уровня мод сам отдаёт ему управление).
 // Человек — свой человек (Аманда в своей копии игры): мод ничего не перехватывает
-enum MpAvatar { AV_HUMAN = 0, AV_ALIEN = 1, AV_ANDROID = 2, AV_FACEHUGGER = 3, AV_COUNT };
+enum MpAvatar { AV_HUMAN = 0, AV_ALIEN = 1, AV_ANDROID = 2, AV_FACEHUGGER = 3, AV_SPECTATOR = 4, AV_COUNT };
 const char* MpAvatarName(int a);
 // клиент: в лобби ещё нет (подключаюсь), в лобби, связь с хостом пропала
 enum MpState { MPS_IDLE = 0, MPS_CONNECTING = 1, MPS_CONNECTED = 2, MPS_LOST = 3 };
@@ -126,6 +126,9 @@ bool MpGameMenuOn();   // gamemenu.cpp: вставлять ли пункт в м
 bool MpAvatarLocked();
 bool MpAlienGameplay();  // active network match, local player controls the Alien
 bool MpMatchActive();
+bool MpSessionInProgress();
+bool MpSpectating();
+bool MpCanChangeCameraView();
 bool MpDisabled();             // встроенный MP выключен: takeover внешним модом или [mp] enabled=0
 bool MpSetDisabled(bool off);  // Returns the previous disabled flag. Re-enabling leaves the role off.
 int MpRole();                  // атомик роли для снапшота публичного API (alienmod_api.h)
@@ -133,6 +136,9 @@ int MpState();
 void MpRequestRetreat(uint64_t alienOwner);  // native retreat gauge reached on a local replica
 void MpSetSurvivorMap(const std::string& id);  // хост: карта выживания
 void MpCmd(int action, int arg, uint64_t id);
+#ifdef ALIENMOD_DEV_TOOLS
+void MpRequestLocalMission(int mission);
+#endif
 
 // SteamID64 из того, что вставил игрок: сам ID, ссылка на профиль или код друга (ID аккаунта); 0 — не ID
 uint64_t MpParseId(const char* text);

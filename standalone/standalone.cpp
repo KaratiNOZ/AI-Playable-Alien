@@ -77,6 +77,7 @@ static std::string Current() {
   return m && SafeRead(m + 0x40, l) ? Name(l) : std::string();
 }
 static bool Load(addr level) {
+  if (ApiNetworkMatchActive()) return false;
   addr m = Manager();
   if (!m || !level) return false;
   AlienMod::OnLevelChange("menu: load level");
@@ -131,6 +132,10 @@ static const char* Hint(const std::string& n) {
 std::string LevelCurrentName() { return lv::Current(); }
 
 static void DrawLevelsBody() {
+  if (ApiNetworkMatchActive()) {
+    BUI::Hint("%s", TR("Загрузка уровней из меню недоступна во время матча.", "Level loading from this menu is unavailable during a match."));
+    return;
+  }
   static std::vector<lv::Entry> levels;
   static double at = -100;
   static int sel = -1;

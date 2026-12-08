@@ -62,8 +62,8 @@ struct Packfile {
 
   bool Open(View entry) {
     size_t header = 0;
-    while (header < 16 && Read<uint64_t>(entry, header) != HavokMagic) ++header;
-    if (header == 16) return false;
+    while (header < 64 && Read<uint64_t>(entry, header) != HavokMagic) ++header;
+    if (header == 64) return false;
     const View bytes = entry.substr(header);
     if (Read<uint32_t>(bytes, 12) != 9 || Read<uint32_t>(bytes, 16) != 0x01000104 ||
         Read<uint32_t>(bytes, 20) != 3 || CString(bytes, 64) != "__classnames__" ||
@@ -160,9 +160,9 @@ std::vector<uint32_t> ReadOffsets(View table, uint32_t count, uint32_t first, ui
   return offsets;
 }
 
-bool ParseArchive(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
+bool ReadPackDirectory(std::ifstream& file, std::unordered_map<std::string, Range>& entries) {
   if (!file) return false;
+  file.seekg(0, std::ios::end);
   const auto fileSize = static_cast<uint64_t>(file.tellg());
   const auto headerBytes = ReadRange(file, {0, 16});
   const View header = AsView(headerBytes);
@@ -175,14 +175,26 @@ bool ParseArchive(const std::filesystem::path& path) {
   const auto offsets = ReadOffsets(AsView(tableBytes), count, 16 + nameSize + count * 4, fileSize);
   if (offsets.empty()) return false;
 
-  Range alien{}, global{}, debug{}, rig{};
-  std::unordered_map<uint32_t, Range> sections;
   size_t nameAt = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const View name = CString(names, nameAt);
     if (name.empty()) return false;
     nameAt += name.size() + 1;
     const Range range{offsets[i], offsets[i+1] - offsets[i]};
+    entries.emplace(std::string(name), range);
+  }
+  return true;
+}
+
+bool ParseArchive(const std::filesystem::path& path) {
+  std::ifstream file(path, std::ios::binary);
+  std::unordered_map<std::string, Range> entriesByName;
+  if (!ReadPackDirectory(file, entriesByName)) return false;
+  Range alien{}, global{}, debug{}, rig{};
+  std::unordered_map<uint32_t, Range> sections;
+  for (const auto& entry : entriesByName) {
+    const View name = entry.first;
+    const Range range = entry.second;
     if (name == "DATA\\ANIM_SYS\\4020659628_ANIM_CLIP_DB.BIN") alien = range;
     if (name == "DATA\\ANIM_SYS\\ANIM_CLIP_DB.BIN") global = range;
     if (name == "DATA\\ANIM_SYS\\ANIM_STRING_DB_DEBUG.BIN") debug = range;
@@ -192,7 +204,10 @@ bool ParseArchive(const std::filesystem::path& path) {
     const View number = name.substr(prefix.size(), name.size() - prefix.size() - 4);
     uint32_t key{};
     const auto parsed = std::from_chars(number.data(), number.data() + number.size(), key);
-    if (parsed.ec == std::errc{} && parsed.ptr == number.data() + number.size()) sections.emplace(key, range);
+    if (parsed.ec == std::errc{} && parsed.ptr == number.data() + number.size()) {
+      auto [it, inserted] = sections.emplace(key, range);
+      if (!inserted && range.start < it->second.start) it->second = range;
+    }
   }
   if (!alien.size || !global.size || !debug.size || !rig.size) return false;
   const auto rigBytes = ReadRange(file, rig);
@@ -311,37 +326,33 @@ int FindClip(std::string_view name) {
 
 int HandClip(int pose) { return pose > 0 && pose < int(s_hands.size()) ? s_hands[pose] : -1; }
 
-bool Load(int index, Clip& out) {
-  if (index < 0 || index >= int(s_locations.size())) return false;
-  const auto& location = s_locations[index];
-  CachedPack& cached = location.binding == WholeSection ? s_streamed : s_resident;
-  if (!cached.Get(location.section)) return false;
-  const auto& pack = cached.pack;
+static bool ReadClipBinding(const Packfile& pack, uint32_t number, View rig, uint32_t bones, Clip& out) {
+  if (!bones || bones > out.tracks.size()) return false;
   const uint32_t container = pack.Object("hkaAnimationContainer");
   if (container == WholeSection) return false;
   const uint32_t count = Read<uint32_t>(pack.data, container + 0x24);
   const uint32_t array = pack.Pointer(container + 0x20);
-  const uint32_t number = location.binding == WholeSection ? 0 : location.binding;
   if (array == WholeSection || count > 4096 || number >= count) return false;
   const uint32_t binding = pack.Pointer(array + number * 4);
-  if (!pack.Is(binding, "hkaAnimationBinding") || CString(pack.data, pack.Pointer(binding + 8)) != "ALIEN" ||
-      Read<uint32_t>(pack.data, binding + 0x14) != BoneCount) return false;
+  if (!pack.Is(binding, "hkaAnimationBinding") || CString(pack.data, pack.Pointer(binding + 8)) != rig ||
+      Read<uint32_t>(pack.data, binding + 0x14) != bones) return false;
   const uint32_t animation = pack.Pointer(binding + 0xc);
-  if (Read<uint32_t>(pack.data, animation + 0x10) != BoneCount) return false;
-  const View tracks = Sub(pack.data, pack.Pointer(binding + 0x10), sizeof(out.tracks));
+  if (Read<uint32_t>(pack.data, animation + 0x10) != bones) return false;
+  const View tracks = Sub(pack.data, pack.Pointer(binding + 0x10), bones * sizeof(out.tracks[0]));
   if (tracks.empty()) return false;
   Clip clip;
   std::memcpy(clip.tracks.data(), tracks.data(), tracks.size());
-  for (auto bone : clip.tracks) if (bone < -1 || bone >= BoneCount) return false;
+  for (uint32_t i = 0; i < bones; ++i)
+    if (clip.tracks[i] < -1 || clip.tracks[i] >= int(bones)) return false;
   clip.additive = Read<uint8_t>(pack.data, binding + 0x34) != 0;
   clip.duration = Read<float>(pack.data, animation + 0x0c);
   if (!std::isfinite(clip.duration) || clip.duration < 0.f || clip.duration > 3600.f) return false;
   if (pack.Is(animation, "hkaInterleavedUncompressedAnimation")) {
     const uint32_t transforms = Read<uint32_t>(pack.data, animation + 0x2c);
-    if (!transforms || transforms % BoneCount || transforms > 600000) return false;
+    if (!transforms || transforms % bones || transforms > 600000) return false;
     const View stream = Sub(pack.data, pack.Pointer(animation + 0x28), transforms * sizeof(Bone));
     if (stream.empty()) return false;
-    clip.frames = int(transforms / BoneCount);
+    clip.frames = int(transforms / bones);
     clip.interleaved.resize(transforms);
     std::memcpy(clip.interleaved.data(), stream.data(), stream.size());
     out = std::move(clip);
@@ -374,9 +385,15 @@ bool Load(int index, Clip& out) {
   return true;
 }
 
-static bool SampleSpline(const Clip& clip, int frame, Pose& tracks) {
-  const float time = clip.frames == 1 ? 0.f :
-      std::clamp(frame, 0, clip.frames - 1) * clip.duration / (clip.frames - 1);
+bool Load(int index, Clip& out) {
+  if (index < 0 || index >= int(s_locations.size())) return false;
+  const auto& location = s_locations[index];
+  CachedPack& cached = location.binding == WholeSection ? s_streamed : s_resident;
+  return cached.Get(location.section) && ReadClipBinding(cached.pack,
+      location.binding == WholeSection ? 0 : location.binding, "ALIEN", BoneCount, out);
+}
+
+static bool SampleSplineAt(const Clip& clip, float time, Bone* tracks) {
   alignas(16) auto object = clip.object;
   alignas(16) std::array<float, 1024> floats{};
   // The native sampler reads aligned 16-byte transforms and blocks. Keep a private aligned buffer.
@@ -391,7 +408,7 @@ static bool SampleSpline(const Clip& clip, int frame, Pose& tracks) {
   // hkaSplineCompressedAnimation::sampleTracks. Called only from the game's camera submission thread.
   using SampleFn = void(__thiscall*)(void*, float, void*, float*);
   const auto sample = reinterpret_cast<SampleFn>(VA(va::SampleTracks));
-  return Safe([&] { sample(object.data(), time, tracks.data(), floats.data()); });
+  return Safe([&] { sample(object.data(), time, tracks, floats.data()); });
 }
 
 bool Sample(const Clip& clip, int frame, Pose& local, const Pose* additiveBase) {
@@ -400,7 +417,8 @@ bool Sample(const Clip& clip, int frame, Pose& local, const Pose* additiveBase) 
   alignas(16) Pose tracks{};
   if (!clip.interleaved.empty()) {
     std::copy_n(clip.interleaved.data() + frame * BoneCount, BoneCount, tracks.data());
-  } else if (clip.compressed.empty() || !SampleSpline(clip, frame, tracks)) {
+  } else if (clip.compressed.empty() || !SampleSplineAt(
+      clip, clip.frames == 1 ? 0.f : frame * clip.duration / (clip.frames - 1), tracks.data())) {
     return false;
   }
   local = clip.additive && additiveBase ? *additiveBase : s_rest;
@@ -422,6 +440,186 @@ bool Sample(const Clip& clip, int frame, Pose& local, const Pose* additiveBase) 
   }
   return true;
 }
+
+#ifdef ALIENMOD_DEV_TOOLS
+// These four Havok reference skeletons share the same pelvis and leg chains.
+constexpr int humanoidPelvis = 2;
+constexpr int humanoidLegs[] = {3, 4, 5, 6, 7, 8, 9, 10};
+struct HumanoidRig {
+  uint32_t id, bones;
+  View name;
+  std::array<int16_t, 256> parents{};
+  std::array<Bone, 256> rest{};
+  std::array<Bone, 256> modelRest{};
+};
+static HumanoidRig s_humanoidRigs[]{
+  {3442653200u, 72, "MALE"},
+  {2259870681u, 68, "FEMALE"},
+  {132373458u, 155, "TAYLOR"},
+  {3214638963u, 158, "SAMUELS"},
+};
+struct HumanoidClip {
+  int rig;
+  uint32_t section;
+  uint32_t binding;
+  Clip clip{};
+};
+static HumanoidClip s_humanoidClips[]{
+  {2, 1682214697u, WholeSection}, {3, 3240776244u, WholeSection},
+  {0, 887851004u, 157}, {0, 887851004u, 506}, {0, 887851004u, 138},
+  {0, 887851004u, 578}, {0, 887851004u, 414}, {0, 887851004u, 295},
+  {1, 887851004u, 508},
+};
+static_assert(std::size(s_humanoidClips) == size_t(HumanoidMotion::Count));
+
+static bool LoadHumanoidArchive() {
+  wchar_t exe[MAX_PATH]{};
+  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (!length || length >= MAX_PATH) return false;
+  std::ifstream file(std::filesystem::path(exe).parent_path() / "DATA" / "GLOBAL" / "ANIMATION.PAK", std::ios::binary);
+  std::unordered_map<std::string, Range> directory;
+  if (!ReadPackDirectory(file, directory)) return false;
+  const auto entry = [&](const std::string& path) {
+    const auto it = directory.find(path);
+    return it == directory.end() ? Bytes{} : ReadRange(file, it->second);
+  };
+  for (HumanoidRig& rig : s_humanoidRigs) {
+    const auto bytes = entry("DATA\\ANIM_SYS\\SKELE\\SK\\" + std::to_string(rig.id));
+    Packfile pack;
+    if (!pack.Open(AsView(bytes))) return false;
+    const uint32_t skeleton = pack.Object("hkaSkeleton");
+    if (skeleton == WholeSection || CString(pack.data, pack.Pointer(skeleton + 8)) != rig.name ||
+        Read<uint32_t>(pack.data, skeleton + 0x10) != rig.bones ||
+        Read<uint32_t>(pack.data, skeleton + 0x28) != rig.bones) return false;
+    const auto parents = Sub(pack.data, pack.Pointer(skeleton + 0xc), rig.bones * sizeof(rig.parents[0]));
+    const auto rest = Sub(pack.data, pack.Pointer(skeleton + 0x24), rig.bones * sizeof(Bone));
+    if (parents.empty() || rest.empty()) return false;
+    memcpy(rig.parents.data(), parents.data(), parents.size());
+    memcpy(rig.rest.data(), rest.data(), rest.size());
+    for (uint32_t i = 0; i < rig.bones; ++i) {
+      const int parent = rig.parents[i];
+      if (parent < -1 || parent >= int(i) || !SaneBone(rig.rest[i])) return false;
+      if (parent < 0) rig.modelRest[i] = rig.rest[i];
+      else Compose(rig.modelRest[parent], rig.rest[i], rig.modelRest[i]);
+    }
+    for (int i = 0; i < 8; ++i) {
+      const int parent = (i % 4 == 0) ? humanoidPelvis : humanoidLegs[i - 1];
+      if (rig.parents[humanoidLegs[i]] != parent) return false;
+    }
+  }
+  uint32_t loadedSection = 0;
+  Bytes bytes;
+  Packfile pack;
+  for (auto& motion : s_humanoidClips) {
+    if (loadedSection != motion.section) {
+      bytes = entry(std::string(motion.binding == WholeSection ? StreamedPrefix : ResidentPrefix) +
+          std::to_string(motion.section) + ".BIN");
+      pack = {};
+      if (!pack.Open(AsView(bytes))) return false;
+      loadedSection = motion.section;
+    }
+    const auto& rig = s_humanoidRigs[motion.rig];
+    if (!ReadClipBinding(pack, motion.binding == WholeSection ? 0 : motion.binding, rig.name, rig.bones, motion.clip) ||
+        motion.clip.additive || motion.clip.duration <= 0.f) return false;
+  }
+  return true;
+}
+
+bool SampleHumanoid(HumanoidMotion motion, float seconds, bool mirror, HumanoidPose& pose) {
+  static const bool ready = LoadHumanoidArchive();
+  if (!ready) return false;
+  const auto& spec = s_humanoidClips[size_t(motion)];
+  const auto& rig = s_humanoidRigs[spec.rig];
+  const Clip& clip = spec.clip;
+  alignas(16) std::array<Bone, 256> tracks{};
+  const float time = motion == HumanoidMotion::Crouch ? clip.duration : std::fmod(seconds, clip.duration);
+  if (!clip.interleaved.empty()) {
+    const int frame = std::clamp(int(time * (clip.frames - 1) / clip.duration), 0, clip.frames - 1);
+    std::copy_n(clip.interleaved.data() + frame * rig.bones, rig.bones, tracks.data());
+  } else if (!SampleSplineAt(clip, time, tracks.data())) return false;
+  auto locals = rig.rest;
+  for (uint32_t i = 0; i < rig.bones; ++i) {
+    const int bone = clip.tracks[i];
+    if (bone < 0) continue;
+    if (!SaneBone(tracks[i])) return false;
+    locals[bone] = tracks[i];
+  }
+  std::array<Bone, 256> model{};
+  for (uint32_t i = 0; i < rig.bones; ++i) {
+    const int parent = rig.parents[i];
+    if (parent < 0) model[i] = locals[i];
+    else Compose(model[parent], locals[i], model[i]);
+  }
+  pose = {};
+  for (int i = 10; i <= 17; ++i) {
+    const int from = !mirror ? i : i < 14 ? i + 4 : i - 4;
+    const int src = humanoidLegs[from - 10];
+    const int parent = rig.parents[src];
+    if (parent < 0) continue;
+    const Q parentRest = rig.modelRest[parent].rotation;
+    const Q localDelta = QMul(locals[src].rotation, QConj(rig.rest[src].rotation));
+    Q delta = QMul(QMul(parentRest, localDelta), QConj(parentRest));
+    if (mirror) delta = {delta.x, -delta.y, -delta.z, delta.w};
+    pose.rotation[i] = QNorm(delta);
+    pose.has[i] = true;
+  }
+  constexpr int hips = 1;
+  // The resident walk/run clips use the MALE rig. The arm lists follow
+  // shoulder, upper arm, roll, forearm, two rolls and hand in kNames order.
+  if (spec.rig == 0) {
+    constexpr int spine[]{11, 14, 15, 16};
+    constexpr int arms[2][7]{{17,18,19,20,21,22,23}, {43,44,45,46,47,48,49}};
+    const auto sampleUpper = [&](int named, int bone) {
+      Q delta = QMul(model[bone].rotation, QConj(rig.modelRest[bone].rotation));
+      if (mirror) delta = {delta.x, -delta.y, -delta.z, delta.w};
+      pose.rotation[named] = QNorm(delta);
+      pose.has[named] = true;
+    };
+    for (int i = 0; i < 4; ++i) sampleUpper(2+i, spine[i]);
+    for (int side = 0; side < 2; ++side)
+      for (int i = 0; i < 7; ++i)
+        sampleUpper(18+side*7+i, arms[mirror ? 1-side : side][i]);
+    pose.upperWeight = 1.f;
+  }
+  for (int side = 0; side < 2; ++side) {
+    const int foot = humanoidLegs[2 + 4 * (mirror ? 1 - side : side)];
+    for (int axis = 0; axis < 3; ++axis)
+      pose.ankles[side][axis] = model[foot].translation[axis] - model[hips].translation[axis];
+    if (mirror) pose.ankles[side][0] *= -1.f;
+  }
+  if (motion == HumanoidMotion::Crouch)
+    pose.hipsHeight = std::clamp(model[hips].translation[1] - rig.modelRest[hips].translation[1], -.55f, 0.f);
+  return true;
+}
+
+float HumanoidStrideSpeed(HumanoidMotion motion) {
+  static std::array<float, size_t(HumanoidMotion::Count)> cache{};
+  auto& speed = cache[size_t(motion)];
+  if (speed != 0.f) return speed;
+  HumanoidPose previous{}, next{};
+  if (!SampleHumanoid(motion, 0.f, false, previous)) return 0.f;
+  const float duration = s_humanoidClips[size_t(motion)].clip.duration;
+  const Q firstArm = previous.rotation[19];
+  float minArmDot = 1.f;
+  const int axis = motion == HumanoidMotion::Strafe || motion == HumanoidMotion::RunStrafe ? 0 : 2;
+  float travel = 0.f;
+  constexpr int intervals = 24;
+  for (int i = 1; i <= intervals; ++i) {
+    if (!SampleHumanoid(motion, duration * i / intervals, false, next)) return 0.f;
+    const Q arm = next.rotation[19];
+    minArmDot = std::min(minArmDot, std::fabs(firstArm.x*arm.x + firstArm.y*arm.y + firstArm.z*arm.z + firstArm.w*arm.w));
+    const auto& a = previous.ankles;
+    const auto& b = next.ankles;
+    const int foot = a[1][1] + b[1][1] < a[0][1] + b[0][1] ? 1 : 0;
+    travel += b[foot][axis] - a[foot][axis];
+    previous = next;
+  }
+  speed = std::fabs(travel) / duration;
+  Log("mp local peer: clip %d stride %.3f m in %.3f s, upper arm excursion %.1f deg",
+      int(motion), std::fabs(travel), duration, 114.59156f * std::acos(minArmDot));
+  return speed;
+}
+#endif
 
 void ToLocal(const Bone* model, Pose& local) {
   for (int i = 0; i < BoneCount; ++i) {

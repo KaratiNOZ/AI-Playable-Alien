@@ -92,7 +92,7 @@ internal static class Updater
         return candidate;
     }
 
-    internal static string Prepare(string installed, Action downloading)
+    internal static string Prepare(string installed, Action<int> progress)
     {
         Version current = ParseVersion(installed);
         if (current == null) return null;
@@ -130,14 +130,14 @@ internal static class Updater
                     packageAsset = asset;
                 }
                 if (next == null) return cached;
-                downloading();
-                return Download(next.Tag, packageAsset);
+                progress(0);
+                return Download(next.Tag, packageAsset, progress);
             }
             finally { mutex.ReleaseMutex(); }
         }
     }
 
-    private static string Download(string tag, Asset asset)
+    private static string Download(string tag, Asset asset, Action<int> progress)
     {
         var version = tag.TrimStart('v');
         var packageName = Prefix + version;
@@ -156,11 +156,16 @@ internal static class Updater
                 var buffer = new byte[65536];
                 int count;
                 long length = 0;
+                int lastPercent = 0;
                 while ((count = input.Read(buffer, 0, buffer.Length)) != 0)
                 {
                     length += count;
                     if (length > asset.Size) throw new IOException("The update exceeded its advertised size.");
                     output.Write(buffer, 0, count);
+                    int percent = (int)(length * 100 / asset.Size);
+                    if (percent == lastPercent) continue;
+                    lastPercent = percent;
+                    progress(percent);
                 }
                 if (length != asset.Size) throw new IOException("The update download is incomplete.");
             }

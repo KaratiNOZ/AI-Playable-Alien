@@ -55,6 +55,15 @@ static void Push(CmdId id, int i = 0, addr a = 0, const float* v = nullptr, int 
 }
 
 static void RunCmd(const Cmd& c) {
+  if (ApiNetworkMatchActive()) {
+    switch (c.id) {
+      case C_HUGGER: case C_HUG_NEXT: case C_HUG_AI: case C_ANDROID_AI:
+      case C_PHOTO: case C_PHOTO_FRAME: case C_PHOTO_CAPTURE: case C_PHOTO_GAZE:
+      case C_PHOTO_RECORD: case C_PHOTO_SOURCE: case C_PHOTO_TO_PLAYER:
+      case C_KILL_ANDROIDS: case C_ANDROID_MODE: return;
+      default: break;
+    }
+  }
   switch (c.id) {
     case C_CAM: ActCamera(c.i); break;
     case C_STRAFE: ActSetStrafe(c.i != 0); break;
@@ -1526,7 +1535,11 @@ static bool AiSegmented(const char* id, int* mode, const char* ru1, const char* 
   const char* en[] = { "Manual", en1, "Full AI" };
   const int kVal[] = { 0, 3, 2 };
   int sel = *mode == 3 ? 1 : *mode == 2 ? 2 : *mode < 0 ? -1 : 0;  // -1 — у типов разные режимы: не подсвечен ни один
-  if (!BUI::Segmented(id, g_lang ? en : ru, 3, &sel, ImGui::GetContentRegionAvail().x)) return false;
+  const bool restricted = ApiNetworkMatchActive();
+  BUI::PushDisabled(restricted);
+  const bool changed = BUI::Segmented(id, g_lang ? en : ru, 3, &sel, ImGui::GetContentRegionAvail().x);
+  BUI::PopDisabled();
+  if (!changed || restricted) return false;
   *mode = kVal[sel];
   return true;
 }
@@ -1640,7 +1653,7 @@ static void PageMain(const Snap& s) {
   // ---------------- главное — большими кнопками ----------------
   const bool asAlien = s.cam != 0;
   if (BigBtn(asAlien ? Lbl(TR("Вернуться к Аманде", "Back to Amanda"), K_SWAP, "bplay")
-                     : Lbl(TR("Играть за Чужого", "Play as the Alien"), K_SWAP, "bplay"), alien, asAlien))
+                     : Lbl(TR("Играть за Чужого", "Play as the Alien"), K_SWAP, "bplay"), alien && !ApiNetworkMatchActive(), asAlien))
     Push(C_CAM, asAlien ? 3 : 2);
   BUI::SameLine();
   const char* ventLbl = busy ? Lbl(TR("Отменить", "Cancel"), K_VENT, "bvent")
@@ -1656,11 +1669,11 @@ static void PageMain(const Snap& s) {
   }
   if (!s.hugs.empty()) {  // лицехваты и андроиды на уровне
     if (BigBtn(s.hugCtl ? Lbl(TR("Следующий", "Next one"), K_HUGGER, "bhug")
-                        : Lbl(TR("Играть за лицехвата / андроида", "Play as a facehugger / android"), K_HUGGER, "bhug"), true, s.hugCtl))
+                        : Lbl(TR("Играть за лицехвата / андроида", "Play as a facehugger / android"), K_HUGGER, "bhug"), !ApiNetworkMatchActive(), s.hugCtl))
       Push(C_HUG_NEXT);
     if (s.hugCtl && !alien) {  // с Чужим на уровне эта кнопка уже есть выше
       BUI::SameLine();
-      if (BigBtn(Lbl(TR("Вернуться к Аманде", "Back to Amanda"), K_SWAP, "bhugb"), true)) Push(C_HUGGER, 0, 0);
+      if (BigBtn(Lbl(TR("Вернуться к Аманде", "Back to Amanda"), K_SWAP, "bhugb"), !ApiNetworkMatchActive())) Push(C_HUGGER, 0, 0);
     }
   }
   BUI::Hint("%s", TR("Дальше всё само: внизу экрана подсказка, какие клавиши работают прямо сейчас.",
@@ -1711,11 +1724,13 @@ static void PageCamera(const Snap& s) {
   const bool busy = s.ventGo || s.ventCome;
   (void)lvl, (void)alien, (void)pal, (void)busy;
   const float w3 = RowW(3);
-  if (BUI::ToggleButton(Lbl(TR("Аманда", "Amanda"), K_SWAP, "c0"), s.cam == 0, alien, w3)) Push(C_CAM, 3);
+  const bool match = ApiNetworkMatchActive();
+  const bool views = alien && (!match || (s.cam != 0 && MpCanChangeCameraView()));
+  if (BUI::ToggleButton(Lbl(TR("Аманда", "Amanda"), K_SWAP, "c0"), s.cam == 0, alien && !match, w3)) Push(C_CAM, 3);
   BUI::SameLine();
-  if (BUI::ToggleButton(Lbl(TR("За спиной", "Behind"), K_VIEW, "c2"), s.cam == 2, alien, w3)) Push(C_CAM, 2);
+  if (BUI::ToggleButton(Lbl(TR("За спиной", "Behind"), K_VIEW, "c2"), s.cam == 2, views, w3)) Push(C_CAM, 2);
   BUI::SameLine();
-  if (BUI::ToggleButton(Lbl(TR("Из головы", "Head"), K_VIEW, "c1"), s.cam == 1, alien, w3)) Push(C_CAM, 1);
+  if (BUI::ToggleButton(Lbl(TR("Из головы", "Head"), K_VIEW, "c1"), s.cam == 1, views, w3)) Push(C_CAM, 1);
   BUI::Hint("%s", TR("В игре: колесо — ближе/дальше, Shift+колесо — выше/ниже, Ctrl+колесо — левее/правее,",
                      "In game: wheel — closer/farther, Shift+wheel — up/down, Ctrl+wheel — left/right,"));
   BUI::Hint("%s", TR("средняя кнопка — сброс. Запоминается само.", "middle button — reset. Saved automatically."));
@@ -2004,7 +2019,7 @@ static void PageHuggers(const Snap& s) {
     ImGui::PushID(int(i));
     BUI::Row(left, dist);
     std::snprintf(right, sizeof right, "%s###hugp", r.controlled ? TR("Играю", "Playing") : TR("Играть", "Play"));
-    if (BUI::ToggleButton(right, r.controlled, true, 140.f)) Push(C_HUGGER, 0, r.controlled ? 0 : r.e);
+    if (BUI::ToggleButton(right, r.controlled, !ApiNetworkMatchActive(), 140.f)) Push(C_HUGGER, 0, r.controlled ? 0 : r.e);
     ImGui::PopID();
   }
   BUI::Separator(TR("ИИ остальных лицехватов", "AI of the other facehuggers"));
@@ -2146,13 +2161,17 @@ static void PageSpawn(const Snap& s) {
       std::snprintf(left, sizeof left, "%s%s", r.name.c_str(),
                     r.isPlayer ? TR("  (Аманда)", "  (Amanda)") : r.isNpc ? TR("  (управляемый)", "  (controlled)") : "");
       BUI::Row(left, dist);
-      if (BUI::Button(TR("Чужой сюда###tp", "Alien here###tp"), BUI::BtnTinted, alien && !r.isNpc, w2)) Push(C_TP_TO, 0, r.e);
+      if (BUI::Button(TR("Чужой сюда###tp", "Alien here###tp"), BUI::BtnTinted, alien && !r.isNpc && !ApiNetworkMatchActive(), w2)) Push(C_TP_TO, 0, r.e);
       BUI::SameLine();
-      if (BUI::Button(TR("Притащить###br", "Bring###br"), BUI::BtnTinted, alien && !r.isNpc, w2)) Push(C_TP_BRING, 0, r.e);
+      if (BUI::Button(TR("Притащить###br", "Bring###br"), BUI::BtnTinted, alien && !r.isNpc && !ApiNetworkMatchActive(), w2)) Push(C_TP_BRING, 0, r.e);
       ImGui::PopID();
     }
   }
   BUI::Separator(TR("Спавн", "Spawn"));
+  if (ApiNetworkMatchActive()) {
+    BUI::Hint("%s", TR("Спавн отключён во время матча.", "Spawning is disabled during a match."));
+    return;
+  }
   const SpawnInfo& sp = s.spawn;
   unsigned act = unsigned(s.chars.size());
   const char* scanLbl = sp.scanning ? TR("Ищу...###sc", "Searching...###sc")
@@ -3084,6 +3103,10 @@ static void DrawCameraSmoothing(const Snap& snap, int replay) {
 }
 
 void DrawReplayBody() {
+  if (ApiNetworkMatchActive()) {
+    BUI::Hint("%s", TR("Повторы недоступны во время матча.", "Replays are unavailable during a match."));
+    return;
+  }
   const ReplayStatus clip = ReplaySnapshot();
   static int fileIndex = 0;
   static bool scanned = false;
@@ -3831,6 +3854,11 @@ static void DrawPhotoFog(const Snap& snap) {
 }
 
 void DrawPhotoBody() {
+  if (ApiNetworkMatchActive()) {
+    BUI::Hint("%s", MpSpectating() ? TR("Камера наблюдателя уже активна.", "The spectator camera is active.")
+                                : TR("Свободная камера доступна в роли наблюдателя.", "Free camera is available to spectators."));
+    return;
+  }
   Snap s = GetSnap();
   const BUI::Palette& pal = BUI::P();
   BUI::SetFilter("");  // поиск — только на странице «Управление»

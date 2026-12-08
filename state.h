@@ -325,7 +325,7 @@ inline bool autoOutPending;      // автовыход ещё не удался 
 // ---------- действия (одни и те же для клавиш и для кнопок ImGui) — зовутся под общим замком ----------
 // Раскладка: B — Чужой <-> Аманда; за Чужого: WASD, Shift бег, Ctrl тихо, ЛКМ атака, ПКМ цель, E вентиляция,
 // Q вылезти у Аманды, V вид, R стрейф, F Аманда следует; F1 персонажи, F4 ИИ, F5 сброс, F7/F8 спавн
-void ActCamera(int want);        // 1 голова, 2 за спиной, 3 вернуть Аманде
+void ActCamera(int want, bool assignedRole = false); // 1 голова, 2 за спиной, 3 вернуть Аманде
 void ActCameraToggle(int want);  // включить эту камеру, повторно — вернуть Аманде
 void ActSwap();                  // B: играть за Чужого (последний вид) / вернуться к Аманде
 void ActSwitchView();            // V: вид за спиной <-> из головы
@@ -352,7 +352,7 @@ bool ExitBusy();                 // идёт выход из вентиляци�
 void ActAttack();                // ЛКМ
 void ActAttackTarget(addr target);  // мультиплеер: Чужой-кукла бьёт эту цель (Аманду хоста), как удар по андроиду
 void ActNextTarget();            // ПКМ
-void ActSetAi(int mode);         // 0 ручное, 3 охотится не на Аманду, 2 полный ИИ
+void ActSetAi(int mode, bool replication = false); // 0 ручное, 3 охотится не на Аманду, 2 полный ИИ
 void ActCycleAi();               // F4: ручное -> охотится не на Аманду -> полный ИИ -> ручное
 void ActPanic();                 // F5
 void ActCamCfg(const CamCfg& c);  // из меню
@@ -412,6 +412,9 @@ bool NavClear(const V3& from, const V3& to);                      // по нав
 bool RayHit(const V3& from, const V3& to, V3& hit);                // Havok-луч: первая точка попадания (поток игры)
 // ---------- actors.cpp ----------
 bool TpMove(addr e, float x, float y, float z);
+#ifdef ALIENMOD_DEV_TOOLS
+bool HoldAmandaHorizontal(addr actor, float x, float z);
+#endif
 std::vector<addr> ActiveChars();
 std::string CharName(addr e);
 // ---------- spawn.cpp ----------
@@ -448,7 +451,7 @@ inline bool hugNoBranch = false;      // у лицехвата нет ветки
 inline ms_t hugMsgAt = 0;             // «прыгнуть не на кого, кроме Аманды» — время для HUD
 std::vector<HugRow> HuggerList();
 bool IsHugger(addr e);
-void ActHugger(addr e);   // играть за этого лицехвата (0 — вернуться к Аманде)
+void ActHugger(addr e, bool assignedRole = false);
 void ActHuggerNext();     // H: следующий лицехват (ближе к Аманде — раньше)
 void HuggerReset();       // смена уровня
 void HugOnDtor(addr ch);
@@ -479,6 +482,8 @@ void InstallVent();
 void InstallActors();
 void InstallSpawn();
 void InstallInputBlock();
+void ResetPauseMenuMouse();
+void GameMenuPauseBack();
 void InstallGameMenu();
 void GameMenuPrepareUnload();
 void MenuCursor(bool menuShown);

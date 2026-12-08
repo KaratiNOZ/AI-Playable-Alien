@@ -30,6 +30,7 @@ const std::wstring& ModBase();  // runtime.cpp
 #include "photo_light.h"
 #include "camera_smoothing.h"
 #include "replay.h"
+#include "mp.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -421,7 +422,9 @@ void ActPhotoParams(float fov, float rollDeg) {
   if (!s_motionReady) photo.roll = s_rollTarget;
 }
 
+static bool s_spectatorCamera = false;
 void ActPhoto(bool on) {
+  if (on && ApiNetworkMatchActive() && !MpSpectating()) return;
   if (!on && ReplayPlaying()) {
     ReplayRequest(ReplayCommand::Stop);
     return;
@@ -431,6 +434,7 @@ void ActPhoto(bool on) {
     if (!player) FindPlayer();  // уровень без Чужого: Аманду мог ещё не найти никто
     if (!player) return Log("photo: no player yet");
     addr G = CamG(), follow = rp(G + 0x1dc), cur = rp(G + 0x1d8);
+    if (!follow || !cur) return;
     if (!camSaved) camSaved = cur;  // чтобы потом вернуть камеру Аманды
     // старт — из текущей камеры игры: её позиция, курс и тангаж из кватерниона, её FOV
     V3 start = rv3(player + 0x70);
@@ -458,7 +462,7 @@ void ActPhoto(bool on) {
     // follow-камера над Амандой (она в мире — движок камеру обновляет; над Чужим за кулисами кадр чернеет)
     Fn<CamSetEntityFn>(va::CamSetEntity)(follow, player);
     if (cur != follow) Fn<CamActivateFn>(va::CamActivate)(G, follow);
-    if (photoLocked && !ReplayPlaying()) {
+    if (!MpSpectating() && photoLocked && !ReplayPlaying()) {
       photo.pos = s_lockedFrame.pos;
       photo.yaw = s_lockedFrame.yaw;
       photo.pitch = s_lockedFrame.pitch;
@@ -467,7 +471,8 @@ void ActPhoto(bool on) {
     }
     photo.on = true;
     g_photoOn = true;
-    if (photoActor.load() != PA_CAMERA) photoActor = hugger ? PA_NPC : PA_ALIEN;  // стрелки — тому, за кого играешь
+    s_spectatorCamera = MpSpectating();
+    if (!s_spectatorCamera && photoActor.load() != PA_CAMERA) photoActor = hugger ? PA_NPC : PA_ALIEN;
     photoMouseDX = photoMouseDY = photoWheel = 0;
     PhotoResetCameraMotion();
     ApplyTime();
@@ -476,6 +481,7 @@ void ActPhoto(bool on) {
     PhotoRecordAnimation(false);
     photo.on = false;
     g_photoOn = false;
+    s_spectatorCamera = false;
     ApplyTime();  // вернуть время игры
     if (s_prevCam == 0) CamRestore("photo off");
     else ActCamera(s_prevCam);
@@ -490,7 +496,7 @@ static std::atomic<ms_t> s_toastAt{ 0 };
 static void Toast(int kind) { s_toastKind = kind, s_toastAt = NowMs(); }
 static addr ActorEntity(int a) { return a == PA_ALIEN ? npc : a == PA_NPC ? hugger : 0; }
 int PhotoActorNow() {
-  if (!photo.on) return PA_CAMERA;
+  if (!photo.on || MpSpectating()) return PA_CAMERA;
   int a = photoActor.load();
   if (a == PA_NPC && !hugger) a = npc ? PA_ALIEN : PA_CAMERA;  // выбранного нет — стрелки у того, кто есть
   if (a == PA_ALIEN && !npc) a = hugger ? PA_NPC : PA_CAMERA;
@@ -605,7 +611,9 @@ static void PhotoTick() {  // 16 мс
   ms_t t = NowMs();
   const float dt = std::min(0.05f, float(t - (s_last ? s_last : t)) / 1000.f);
   s_last = t;
-  if (HotK(K_PHOTO) && t - s_keyAt > 400) {
+  const bool inMatch = ApiNetworkMatchActive(), spectator = MpSpectating();
+  if (photo.on && ((inMatch && !spectator) || (s_spectatorCamera && !spectator))) ActPhoto(false);
+  if (!inMatch && HotK(K_PHOTO) && t - s_keyAt > 400) {
     s_keyAt = t;
     ActPhoto(!photo.on);
   }
@@ -628,7 +636,7 @@ static void PhotoTick() {  // 16 мс
     photoMouseDX = photoMouseDY = photoWheel = 0;
     return;
   }
-  if (!replay && !g_photoPlacement && Hot('X') && t - s_freezeKeyAt > 400) {
+  if (!inMatch && !replay && !g_photoPlacement && Hot('X') && t - s_freezeKeyAt > 400) {
     s_freezeKeyAt = t;
     ActFreezeTime(!photo.freeze);
   }
@@ -644,10 +652,10 @@ static void PhotoTick() {  // 16 мс
   }
   KeepTime();
   if (!replay) {
-    ActorKeys(t);
-    if (lockHit && g_hotkeysOn && !g_rebinding && !g_uiKeysBlocked && GameFocused())
+    if (!spectator) ActorKeys(t);
+    if (!spectator && lockHit && g_hotkeysOn && !g_rebinding && !g_uiKeysBlocked && GameFocused())
       ActPhotoLock(!photoLocked);
-    if (photoLocked) {
+    if (!spectator && photoLocked) {
       s_followInit = false;
       photoMouseDX = photoMouseDY = photoWheel = 0;
       return;
@@ -661,7 +669,7 @@ static void PhotoTick() {  // 16 мс
     s_rollTarget = photo.roll;
     s_motionReady = true;
   }
-  const int follow = replay || g_photoPlacement ? 0 : photoFollow.load();
+  const int follow = replay || spectator || g_photoPlacement ? 0 : photoFollow.load();
   // взгляд: мышь (Raw Input перехвачен в input_block.cpp) и стрелки (если они не у персонажа). Камера смотрит на
   // персонажа — мышь сдвигает взгляд относительно него
   const int mx = photoMouseDX.exchange(0), my = photoMouseDY.exchange(0), wheel = photoWheel.exchange(0);

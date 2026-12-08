@@ -872,13 +872,18 @@ static void TestDriverTick() {
       if (value == "on" || value == "off" || value == "rest")
         RequestMpHumanSpawnProbe(value != "off", value == "rest");
       else Log("test-cmd: mp-avatar expects on, off or rest");
+    } else if (cmd == "mp-mission") {
+      int mission = 0;
+      if (ls >> mission) MpRequestLocalMission(mission);
+      else Log("test-cmd: mp-mission expects a mission number");
     } else if (cmd == "mp-peer") {
       std::string value;
       ls >> value;
-      if (value == "on" || value == "off" || value == "pose" || value == "four")
-        PupRequestLocalPeer(value == "off" ? 0 : value == "four" ? kMpMaxClients : 1,
-                            value == "pose" || value == "four");
-      else Log("test-cmd: mp-peer expects on, off, pose or four");
+      const bool duo = value == "duo";
+      if (value == "on" || value == "off" || value == "pose" || value == "four" || value == "look" || duo)
+        PupRequestLocalPeer(value == "off" ? 0 : value == "four" ? kMpMaxClients : duo ? 2 : 1,
+                            value == "pose" || value == "four" || value == "look" || duo, value == "look", duo);
+      else Log("test-cmd: mp-peer expects on, off, pose, four, look or duo");
     } else {
       Log("test-cmd: unknown '%s'", line.c_str());
     }
@@ -1143,13 +1148,90 @@ static void DuctGateTick() { SetGate(pathGate, autoDuctPath); }
 // звать апдейт персонажей; игра пошла дальше — блок ввода возвращается сам. Esc не открыл паузу — через 1.5 с тоже.
 static uint32_t PauseBits() {
   uint32_t v = 0;
-  SafeRead(VA(va::PauseBits), v);
+  addr pause = 0;
+  if (SafeRead(VA(va::PauseBits), pause) && pause) SafeRead(pause, v);
   return v;
+}
+static constexpr uint32_t kEscPauseMask = 0x401;
+static std::atomic<addr> s_mpCursorScene{0};
+static void OnPauseApplyEnter(Invocation& inv) {
+  inv.text[0] = 0;
+  inv.text[1] = 0;
+  bool live = MpSessionInProgress();
+#ifdef ALIENMOD_DEV_TOOLS
+  live = live || PupLocalPeerTestActive();
+#endif
+  if (!live || !inv.ecx) {
+    if (g_mpPauseMenuOpen.exchange(false)) inv.text[1] = 2;
+    return;
+  }
+  Safe([&] {
+    const addr globals = rp(VA(va::GameGlobals));
+    const addr game = globals ? rp(globals + 0x48) : 0;
+    if (!game || rd<int>(game + 8) != 4 || inv.ecx != rp(VA(va::PauseBits))) {
+      if (g_mpPauseMenuOpen.exchange(false)) inv.text[1] = 2;
+      return;
+    }
+    const uint32_t requested = rd<uint32_t>(inv.ecx);
+    const bool menu = (requested & kEscPauseMask) == kEscPauseMask;
+    if (g_mpPauseMenuOpen.exchange(menu) != menu) {
+      ResetPauseMenuMouse();
+      inv.text[1] = menu ? 1 : 2;
+    }
+    if (!menu) return;
+    // Hide the Esc request only from the native audio/simulation transition.
+    // The menu still sees the request before and after this routine.
+    wr<uint32_t>(inv.ecx, requested & ~kEscPauseMask);
+    inv.text[0] = 1;
+  });
+}
+static void OnPauseApplyLeave(Invocation& inv) {
+  if (!inv.text[0] && !inv.text[1]) return;
+  Safe([&] {
+    if (inv.ecx != rp(VA(va::PauseBits))) return;
+    if (inv.text[0]) wr<uint32_t>(inv.ecx, rd<uint32_t>(inv.ecx) | kEscPauseMask);
+    if (inv.text[1] == 1 || (inv.text[1] == 2 && rd<uint32_t>(inv.ecx + 4) == 0)) {
+      const bool open = inv.text[1] == 1;
+      constexpr addr inputManager = 0x01759b44, setInputPause = 0x00977030;
+      using PauseInputFn = void(__thiscall*)(addr, unsigned, bool);
+      if (const addr input = rp(VA(inputManager))) Fn<PauseInputFn>(setInputPause)(input, 1, open);
+    }
+    static ms_t lastCursorCheck = 0;
+    const ms_t now = NowMs();
+    const bool open = g_mpPauseMenuOpen;
+    if (!inv.text[1] && (!open || now - lastCursorCheck < 200)) return;
+    if (!open && rd<uint32_t>(inv.ecx + 4) != 0) {
+      s_mpCursorScene = 0;
+      return;
+    }
+    lastCursorCheck = now;
+    using FindCursorSceneFn = addr(__thiscall*)(addr, const char*);
+    using CursorSceneFn = void(__thiscall*)(addr);
+    const addr manager = rp(VA(0x0174a78c));
+    const auto cursorName = reinterpret_cast<const char*>(VA(0x012f330c));
+    const addr cursor = manager ? Fn<FindCursorSceneFn>(0x00810420)(manager, cursorName) : 0;
+    s_mpCursorScene = open ? cursor : 0;
+    if (cursor && (!open || !rd<uint8_t>(cursor + 0x30)))
+      Fn<CursorSceneFn>(open ? 0x008060c0 : 0x00804f30)(cursor);
+#ifdef ALIENMOD_DEV_TOOLS
+    if (inv.text[1]) Log("mp pause: menu=%d cursor_scene=%08X active=%d visible=%d", int(open), unsigned(cursor),
+        cursor ? rd<uint8_t>(cursor + 0xc) : 0, cursor ? rd<uint8_t>(cursor + 0x30) : 0);
+#endif
+  });
+}
+static void OnPauseCursorHide(Invocation& inv) {
+  if (!g_mpPauseMenuOpen || !inv.ecx || inv.ecx != s_mpCursorScene) return;
+  inv.skip = true;
+}
+static void OnPauseCameraInput(Invocation& inv) {
+  if (!g_mpPauseMenuOpen) return;
+  inv.skip = true;
+  inv.skipPop = 4;
 }
 static int s_escState = 0;  // 0 — играем, 1 — нажали Esc, ждём паузу, 2 — игра на паузе
 static uint32_t s_runBits = 0;
 static std::atomic<uint32_t> s_bitsWhileRunning{ 0 };
-bool GameMenuPaused() { return GameStalled() && PauseBits() != s_bitsWhileRunning.load(); }  // биты паузы, пока игра шла (пауза без Esc — alt-tab — сравнивается с ними)
+bool GameMenuPaused() { return g_mpPauseMenuOpen || (GameStalled() && PauseBits() != s_bitsWhileRunning.load()); }
 static ms_t s_escAt = 0, s_runAt = 0;
 static uint32_t s_pauseBase = 0;
 static bool GameStopped() { return NowMs() - g_gameTickAt.load() > 250 || PauseBits() != s_pauseBase; }
@@ -1160,11 +1242,28 @@ static void EscEnd(const char* why) {
 }
 static void EscTick() {
   static bool was = false;
+  static bool mpBackArmed = false;
   if (!GameStalled()) s_bitsWhileRunning = PauseBits();  // биты паузы, пока игра идёт (GameMenuPaused)
   const ms_t t = NowMs();
   // Down на паузе молчит — Esc читаем напрямую (при переназначении клавиш Esc — только отмена)
   const bool esc = GameFocused() && !g_rebinding && !g_uiKeysBlocked && (GetAsyncKeyState(VK_ESCAPE) & 0x8000), press = esc && !was;
   was = esc;
+  if (!g_mpPauseMenuOpen) mpBackArmed = false;
+  else if (!esc) mpBackArmed = true;
+  else if (press && mpBackArmed) GameMenuPauseBack();
+#ifdef ALIENMOD_DEV_TOOLS
+  static uint32_t lastPauseRequested = 0, lastPauseApplied = 0;
+  Safe([&] {
+    const addr pause = rp(VA(va::PauseBits));
+    if (!pause) return;
+    const uint32_t requested = rd<uint32_t>(pause), applied = rd<uint32_t>(pause + 4);
+    if (press || requested != lastPauseRequested || applied != lastPauseApplied) {
+      Log("pause trace: esc=%d requested=%08X applied=%08X", int(press), unsigned(requested), unsigned(applied));
+      lastPauseRequested = requested;
+      lastPauseApplied = applied;
+    }
+  });
+#endif
   const bool playing = (camMode != 0 || camWant == 1 || camWant == 2) && !photo.on;  // фоторежим Esc не трогает (выход — F9)
   if (s_escState && !playing) return EscEnd("camera is not on the alien any more");
   switch (s_escState) {
@@ -1207,10 +1306,11 @@ static void EscTick() {
 
 // ---------------- действия для клавиш и кнопок ImGui ----------------
 static int s_alienView = 2;  // последний вид за Чужого (2 за спиной, 1 из головы) — B возвращает в него
-void ActCamera(int want) {
-  if (want == 3 && MpAvatarLocked()) {  // по сети играешь Чужим / лицехватом / андроидом — к Аманде не переключиться
+void ActCamera(int want, bool assignedRole) {
+  if (!assignedRole && ApiNetworkMatchActive() &&
+      !(camMode != 0 && (want == 1 || want == 2) && MpCanChangeCameraView())) {
     static ms_t saidAt = 0;
-    if (NowMs() - saidAt > 3000) saidAt = NowMs(), Log("multiplayer: your role is not Amanda — switching to her is off");
+    if (NowMs() - saidAt > 3000) saidAt = NowMs(), Log("multiplayer: switching playable characters is disabled");
     return;
   }
   if (want == 1 || want == 2) s_alienView = want, g_amandaInput = false;
@@ -1399,6 +1499,19 @@ void InstallControl() {
   Attach(VA(va::LoadLevel2), OnLevel<2>, nullptr);
   Attach(VA(va::TreeNodeDestroy), OnTreeDestroy, nullptr);
   Attach(VA(va::ConditionEval), OnConditionEval, nullptr, false);
+  if (ResolveSteam()) {
+    constexpr addr pauseApply = 0x0078f7e0;
+    uint32_t prologue = 0;
+    if (SafeRead(VA(pauseApply), prologue) && prologue == 0x8B565553u) {
+      Attach(VA(pauseApply), OnPauseApplyEnter, OnPauseApplyLeave, false);
+      constexpr addr playerCameraInput = 0x00431cf0;
+      if (SafeRead(VA(playerCameraInput), prologue) && prologue == 0x5350EC83u)
+        Attach(VA(playerCameraInput), OnPauseCameraInput, nullptr, false);
+      constexpr addr nativeCursorHide = 0x00804f30;
+      if (SafeRead(VA(nativeCursorHide), prologue) && prologue == 0x80F18B56u)
+        Attach(VA(nativeCursorHide), OnPauseCursorHide, nullptr, false);
+    }
+  }
   Every(50, "find-alien", FindAlienTick);
   Every(16, "main", MainTick);
   // Аманда — на любом уровне, и без Чужого (фоторежиму и лицехватам она нужна всегда)

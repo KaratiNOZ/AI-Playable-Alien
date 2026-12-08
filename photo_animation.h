@@ -25,7 +25,7 @@ struct Clip {
   std::vector<uint8_t> compressed;
   std::vector<ReplayPose::Bone> interleaved;
   std::vector<uint32_t> blocks, floatBlocks;
-  std::array<int16_t, BoneCount> tracks{};
+  std::array<int16_t, 256> tracks{};
 };
 
 bool Open(const std::filesystem::path& archive);
@@ -36,6 +36,19 @@ int FindClip(std::string_view name);
 int HandClip(int pose);
 bool Load(int index, Clip& clip);
 bool Sample(const Clip& clip, int frame, Pose& local, const Pose* additiveBase = nullptr);
+#ifdef ALIENMOD_DEV_TOOLS
+enum class HumanoidMotion { TaylorIdle, SamuelsIdle, Walk, Back, Strafe, Run, RunStrafe, Sprint, Crouch, Count };
+struct HumanoidPose {
+  static constexpr size_t Count = 32;
+  std::array<PoseMath::Q, Count> rotation{};
+  std::array<bool, Count> has{};
+  float hipsHeight{};
+  float upperWeight{};
+  std::array<std::array<float, 3>, 2> ankles{};
+};
+bool SampleHumanoid(HumanoidMotion motion, float seconds, bool mirror, HumanoidPose& pose);
+float HumanoidStrideSpeed(HumanoidMotion motion);
+#endif
 void ToLocal(const ReplayPose::Bone* model, Pose& local);
 void ToModel(const Pose& local, Pose& model);
 void SetHand(Pose& local, const Pose& fingers, bool right);

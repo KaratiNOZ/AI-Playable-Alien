@@ -22,7 +22,8 @@ set(IMGUI libs/imgui)
 set_property(SOURCE mp_concept_portraits.rc PROPERTY OBJECT_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/data/UI/DLC/MP_CONCEPT_ALIEN.DDS"
   "${CMAKE_CURRENT_SOURCE_DIR}/data/UI/DLC/MP_CONCEPT_TAYLOR.DDS"
-  "${CMAKE_CURRENT_SOURCE_DIR}/data/UI/DLC/MP_CONCEPT_SAMUELS.DDS")
+  "${CMAKE_CURRENT_SOURCE_DIR}/data/UI/DLC/MP_CONCEPT_SAMUELS.DDS"
+  "${CMAKE_CURRENT_SOURCE_DIR}/data/UI/DLC/MP_CONCEPT_WORKING_JOE.DDS")
 add_library(AlienMod SHARED ${MOD_SRC} standalone/standalone.cpp mp_concept_portraits.rc
   ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp ${IMGUI}/imgui_demo.cpp
   ${IMGUI}/backends/imgui_impl_dx11.cpp ${IMGUI}/backends/imgui_impl_win32.cpp
@@ -46,10 +47,10 @@ set(setup_ui "${CMAKE_CURRENT_SOURCE_DIR}/setup/launcher")
 add_custom_command(OUTPUT "${ALIENMOD_BINARY_DIR}/AlienModSetup.exe"
   COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${setup_ui}/build.ps1"
     -Output "${ALIENMOD_BINARY_DIR}/AlienModSetup.exe" -Intermediate "${CMAKE_CURRENT_BINARY_DIR}/setup-ui"
-  DEPENDS "${setup_ui}/build.ps1" "${setup_ui}/Launcher.cs" "${setup_ui}/Radar.cs" "${setup_ui}/Launcher.xaml"
-    "${setup_ui}/Updater.cs"
+  DEPENDS "${setup_ui}/build.ps1" "${setup_ui}/Launcher.cs" "${setup_ui}/Launcher.xaml"
+    "${setup_ui}/Updater.cs" "${CMAKE_CURRENT_SOURCE_DIR}/version.h"
     "${setup_ui}/launcher.manifest" "${CMAKE_CURRENT_SOURCE_DIR}/setup/strings.h" "${setup_ui}/ui.tsv"
-    "${setup_ui}/assets/tunnel.jpg" "${setup_ui}/assets/BarlowSemiCondensed-Bold.ttf"
+    "${setup_ui}/assets/launcher-hero.jpg" "${setup_ui}/assets/BarlowSemiCondensed-Bold.ttf"
     "${setup_ui}/assets/OFL.txt" "${setup_ui}/assets/launcher.ico"
   VERBATIM)
 add_custom_target(AlienModSetup ALL DEPENDS "${ALIENMOD_BINARY_DIR}/AlienModSetup.exe")

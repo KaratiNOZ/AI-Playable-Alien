@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
@@ -144,13 +145,14 @@ internal sealed class Launcher
     private enum Page { Home, Setup, Logs, Links }
 
     private static readonly string[] Languages = { "English", "Русский", "Español", "日本語", "简体中文", "Français" };
-    private static readonly string[] ThemeNames = { "Amber", "Terminal", "Ice" };
-    private static readonly string[] PaletteKeys = { "Canvas", "Rail", "CardFill", "ControlFill", "FieldFill", "SelectedFill", "Line", "Accent" };
+    private static readonly string[] ThemeNames = { "Amber", "Terminal", "Ice", "Containment" };
+    private static readonly string[] PaletteKeys = { "Canvas", "Rail", "ControlFill", "FieldFill", "SelectedFill", "Line", "Accent" };
     private static readonly string[][] Palettes =
     {
-        new[] { "#111615", "#171C19", "#1D2421", "#252D29", "#131917", "#36392F", "#45483D", "#FFB77D" },
-        new[] { "#0C1915", "#10211B", "#132A22", "#19372A", "#0D2118", "#234436", "#35604E", "#91E5A8" },
-        new[] { "#101722", "#141E2A", "#192432", "#213041", "#131D2A", "#25394C", "#364A5E", "#A1D8FF" }
+        new[] { "#111615", "#171C19", "#252D29", "#131917", "#36392F", "#45483D", "#FFB77D" },
+        new[] { "#0C1915", "#10211B", "#19372A", "#0D2118", "#234436", "#35604E", "#91E5A8" },
+        new[] { "#101722", "#141E2A", "#213041", "#131D2A", "#25394C", "#364A5E", "#A1D8FF" },
+        new[] { "#0A0D0B", "#0F1411", "#1D261E", "#101611", "#26352A", "#425345", "#A1BF96" }
     };
     private static readonly Dictionary<string, string> Links = new Dictionary<string, string>
     {
@@ -159,7 +161,6 @@ internal sealed class Launcher
         { "ReleasesLink", "https://github.com/KaratiNOZ/AI-Playable-Alien/releases" },
         { "DiscordLink", "https://discord.gg/tNUWtQ6m9m" },
         { "VideoLink", "https://www.youtube.com/@pirlet8014" },
-        { "PhotoLink", "https://unsplash.com/photos/a-dark-tunnel-with-a-light-at-the-end-YUf4j-ktQJg" },
         { "FontLink", "https://github.com/jpt/barlow" }
     };
     private readonly Dictionary<string, string[]> strings = ReadStrings();
@@ -168,13 +169,16 @@ internal sealed class Launcher
     private readonly Window window;
     private readonly DispatcherTimer pathDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly StringBuilder errors = new StringBuilder();
-    private readonly Radar radar = new Radar();
     private GameStatus game = new GameStatus();
     private Page page;
     private int language, theme, stateRevision;
     private bool busy, checking, updatingPath, componentsInitialized, showErrors;
+    private bool checkingForUpdate;
+    private int updatePercent = -1;
     private string statusKey = "Finding";
     private readonly string version;
+    private readonly string launcherVersion = ((AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+        Assembly.GetExecutingAssembly(), typeof(AssemblyInformationalVersionAttribute))).InformationalVersion;
     private bool? verified;
     private string verifiedFolder;
     private int verifiedComponents;
@@ -197,7 +201,7 @@ internal sealed class Launcher
         if (!int.TryParse(ReadSetting("language"), out language) || language < 0 || language >= Languages.Length)
             language = Math.Max(0, localized);
         theme = Array.IndexOf(ThemeNames, ReadSetting("theme"));
-        if (theme < 0) theme = 2;
+        if (theme < 0) theme = 3;
         logPath = FindLog();
         var versionPath = Path.Combine(Worker.Root, "data", "setup-version.txt");
         version = File.Exists(versionPath) ? File.ReadAllText(versionPath).Trim() : "";
@@ -242,12 +246,25 @@ internal sealed class Launcher
     internal void Bind()
     {
         var pack = new Uri("pack://application:,,,/AlienModSetup;component/");
-        var display = new FontFamily(pack, "./assets/#Barlow Semi Condensed");
         window.Icon = BitmapFrame.Create(new Uri(pack, "assets/launcher.ico"));
-        Element<TextBlock>("HeroTitle").FontFamily = display;
-        Element<TextBlock>("Brand").FontFamily = display;
-        Element<ImageBrush>("HeroPhoto").ImageSource = new BitmapImage(new Uri(pack, "assets/tunnel.jpg"));
-        Element<ContentControl>("Radar").Content = radar;
+        Element<ImageBrush>("HeroPhoto").ImageSource = new BitmapImage(new Uri(pack, "assets/launcher-hero.jpg"));
+        var minimize = Button("MinimizeWindow");
+        var maximize = Button("MaximizeWindow");
+        var close = Button("CloseWindow");
+        minimize.Click += (sender, args) => SystemCommands.MinimizeWindow(window);
+        maximize.Click += (sender, args) =>
+        {
+            if (window.WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(window);
+            else SystemCommands.MaximizeWindow(window);
+        };
+        close.Click += (sender, args) => SystemCommands.CloseWindow(window);
+        window.StateChanged += (sender, args) =>
+        {
+            bool maximized = window.WindowState == WindowState.Maximized;
+            Element<Border>("WindowFrame").Margin = new Thickness(maximized ? 0 : 9);
+            maximize.Tag = Geometry.Parse(maximized ? "M 1,4 H 12 V 15 H 1 Z M 4,4 V 1 H 15 V 12 H 12" : "M 1,1 H 15 V 15 H 1 Z");
+            AutomationProperties.SetName(maximize, Text(maximized ? "RestoreWindow" : "MaximizeWindow"));
+        };
         var selector = Element<ComboBox>("Language");
         selector.ItemsSource = Languages;
         selector.SelectedIndex = language;
@@ -263,6 +280,23 @@ internal sealed class Launcher
         Button("NavSetup").Click += (sender, args) => Show(Page.Setup);
         Button("NavLogs").Click += (sender, args) => Show(Page.Logs);
         Button("NavLinks").Click += (sender, args) => Show(Page.Links);
+        Button("HomePlay").Click += async (sender, args) =>
+        {
+            if (!game.Installed) Show(Page.Setup);
+            else await Perform("--play");
+        };
+        Button("HomeSettings").Click += (sender, args) => Show(Page.Setup);
+        Button("HomeAbout").Click += (sender, args) => Show(Page.Links);
+        Button("HomeExit").Click += (sender, args) => window.Close();
+        var skipIntro = Element<CheckBox>("SkipIntro");
+        skipIntro.IsChecked = ReadSetting("skip_intro") == "1";
+        RoutedEventHandler saveIntro = (sender, args) =>
+        {
+            try { SaveSetting("skip_intro", skipIntro.IsChecked == true ? "1" : "0"); }
+            catch (Exception error) { AddError(error.ToString()); }
+        };
+        skipIntro.Checked += saveIntro;
+        skipIntro.Unchecked += saveIntro;
         foreach (var link in Links)
         {
             var button = Button(link.Key);
@@ -278,11 +312,7 @@ internal sealed class Launcher
             try { SaveSetting("theme", ThemeNames[theme]); }
             catch (Exception error) { AddError(error.ToString()); }
         };
-        Button("Primary").Click += async (sender, args) =>
-        {
-            if (page == Page.Home && !game.Installed) Show(Page.Setup);
-            else await Perform(page == Page.Home ? "--play" : "--install");
-        };
+        Button("Primary").Click += async (sender, args) => await Perform("--install");
         Button("Find").Click += async (sender, args) => await Discover();
         Button("Browse").Click += (sender, args) =>
         {
@@ -292,6 +322,7 @@ internal sealed class Launcher
         Button("Verify").Click += async (sender, args) => await Perform("--verify");
         Button("Restore").Click += async (sender, args) => await Perform("--uninstall");
         Button("Play").Click += async (sender, args) => await Perform("--play");
+        Button("CheckUpdates").Click += async (sender, args) => await CheckForUpdate(true);
         Button("OpenLogs").Click += (sender, args) => Open(Worker.Root);
         Button("OpenInstallerLog").Click += (sender, args) => Open(logPath);
         Button("ToggleErrors").Click += (sender, args) => { showErrors = !showErrors; RefreshDetails(); };
@@ -318,7 +349,6 @@ internal sealed class Launcher
         pathDelay.Tick += async (sender, args) => { pathDelay.Stop(); await Inspect(PathBox.Text, true, false); };
         window.Loaded += async (sender, args) =>
         {
-            UpdateRadar();
             var saved = ReadSetting("game");
             if (saved.Length == 0) await Discover();
             else
@@ -329,43 +359,41 @@ internal sealed class Launcher
             }
             if (!await CheckForUpdate()) await ApplyDownloadedUpdate();
         };
-        window.StateChanged += (sender, args) => UpdateRadar();
         window.SourceInitialized += (sender, args) => ApplyCaption();
-        window.SizeChanged += (sender, args) => ResizeComponents();
         window.Closing += (sender, args) => { if (busy) args.Cancel = true; };
-        window.Closed += (sender, args) => { radar.Active = false; pathDelay.Stop(); };
+        window.Closed += (sender, args) => pathDelay.Stop();
         ApplyTheme();
         Relabel();
         Show(Page.Home);
-        ResizeComponents();
-    }
-
-    private void ResizeComponents()
-    {
-        Element<UniformGrid>("ComponentGrid").Columns = window.ActualWidth >= 1030 ? 3 : 1;
     }
 
     private void Relabel()
     {
         window.Title = Program.Name;
+        AutomationProperties.SetName(Button("MinimizeWindow"), Text("MinimizeWindow"));
+        AutomationProperties.SetName(Button("MaximizeWindow"), Text(window.WindowState == WindowState.Maximized ? "RestoreWindow" : "MaximizeWindow"));
+        AutomationProperties.SetName(Button("CloseWindow"), Text("CloseWindow"));
         Element<Label>("LanguageLabel").Content = Text("Language");
         Element<Label>("ThemeLabel").Content = Text("Theme");
         var themes = Element<ComboBox>("Theme");
         themes.ItemsSource = ThemeNames.Select(Text).ToArray();
         themes.SelectedIndex = theme;
         Element<Label>("GameLabel").Content = Text("Game");
-        Element<TextBlock>("Version").Text = version.Length == 0 ? Text("Local") : version;
-        Element<TextBlock>("SetupTitle").Text = Text("Actions");
+        var versionLabel = Element<TextBlock>("Version");
+        versionLabel.Text = (version.Length == 0 ? Text("Local") : "v" + version) + "  /  " + launcherVersion;
+        versionLabel.ToolTip = Text("ModVersion") + " / " + Text("InstallerVersion");
+        Button("CheckUpdates").Content = Text("CheckUpdates");
+        AutomationProperties.SetName(Button("CheckUpdates"), Text("CheckUpdates"));
+        Element<TextBlock>("SetupTitle").Text = Text("HomeSettings");
         Element<TextBlock>("LogsTitle").Text = Text("Logs");
-        Element<TextBlock>("LinksTitle").Text = Text("Links");
-        Element<TextBlock>("CreditsTitle").Text = Text("Credits");
+        Element<TextBlock>("LinksTitle").Text = Text("HomeAbout");
+        Element<TextBlock>("AppearanceTitle").Text = Text("Appearance");
+        Element<TextBlock>("CreditsTitle").Text = Text("Typography");
         Element<TextBlock>("ComponentTitle").Text = Text("Components");
         foreach (var key in new[] { "Tree", "Levels", "Shortcut" })
             Element<TextBlock>(key + "Title").Text = Text(key);
         var labels = new Dictionary<string, string>
         {
-            { "HomeIntro", "HeroDescription" }, { "HomeGameLabel", "GameDetection" },
-            { "HomeModLabel", "ModState" }, { "HomeFilesLabel", "FileHealth" }, { "HomeVersionLabel", "ModVersion" },
             { "TreeDesc", "TreeAbout" }, { "LevelsDesc", "LevelsAbout" }, { "ShortcutDesc", "ShortcutAbout" },
             { "MaintenanceTitle", "Maintenance" }, { "MaintenanceIntro", "MaintenanceAbout" },
             { "LogsIntro", "DiagnosticsAbout" }, { "DiagGameLabel", "GameDetection" }, { "DiagPathLabel", "Game" },
@@ -374,11 +402,16 @@ internal sealed class Launcher
         };
         foreach (var label in labels) Element<TextBlock>(label.Key).Text = Text(label.Value);
         Button("NavHome").Content = Text("Home");
-        Button("NavSetup").Content = Text("Actions");
+        Button("NavSetup").Content = Text("HomeSettings");
         Button("NavLogs").Content = Text("Diagnostics");
-        Button("NavLinks").Content = Text("Links");
+        Button("NavLinks").Content = Text("HomeAbout");
+        Button("HomeSettings").Content = Text("HomeSettings").ToUpperInvariant();
+        Button("HomeAbout").Content = Text("HomeAbout").ToUpperInvariant();
+        Button("HomeExit").Content = Text("HomeExit").ToUpperInvariant();
+        Element<TextBlock>("SkipIntroLabel").Text = Text("SkipIntro");
+        Element<TextBlock>("SkipIntroHint").Text = Text("SkipIntroHint");
         Button("ReleasesLink").Content = Text("Releases");
-        foreach (var item in new[] { "Nexus", "Repo", "Release", "Discord", "Video", "Photo", "Font" })
+        foreach (var item in new[] { "Nexus", "Repo", "Release", "Discord", "Video", "Font" })
             Button((item == "Release" ? "Releases" : item) + "Link").Tag = Text(item + "About");
         Button("Find").Content = Text("Detect");
         Button("OpenLogs").Content = Text("Open");
@@ -395,6 +428,11 @@ internal sealed class Launcher
     {
         bool changed = page != target;
         page = target;
+        var home = target == Page.Home;
+        Element<Border>("WorkspaceNav").Visibility = home ? Visibility.Collapsed : Visibility.Visible;
+        Element<Border>("WorkspaceScrim").Visibility = home ? Visibility.Collapsed : Visibility.Visible;
+        Element<ScrollViewer>("PageScroll").Visibility = home ? Visibility.Collapsed : Visibility.Visible;
+        SetStatus(statusKey);
         foreach (var item in new[] { "Home", "Setup", "Logs", "Links" })
         {
             bool selected = item == target.ToString();
@@ -407,12 +445,6 @@ internal sealed class Launcher
         Element<ScrollViewer>("PageScroll").ScrollToTop();
         UpdateControls();
         if (page == Page.Logs) RefreshDetails();
-        UpdateRadar();
-    }
-
-    private void UpdateRadar()
-    {
-        radar.Active = page == Page.Home && window.WindowState != WindowState.Minimized && window.IsLoaded;
     }
 
     private void ApplyTheme()
@@ -424,12 +456,6 @@ internal sealed class Launcher
             brush.Freeze();
             window.Resources[PaletteKeys[i]] = brush;
         }
-        var backdrop = ((SolidColorBrush)window.Resources["CardFill"]).Color;
-        backdrop.A = 218;
-        var radarFill = new SolidColorBrush(backdrop);
-        radarFill.Freeze();
-        window.Resources["RadarFill"] = radarFill;
-        radar.Accent = ((SolidColorBrush)window.Resources["Accent"]).Color;
         ApplyCaption();
     }
 
@@ -447,14 +473,17 @@ internal sealed class Launcher
 
     private void UpdateControls()
     {
+        Button("CheckUpdates").IsEnabled = !busy && !checking && Updater.ParseVersion(version) != null;
+        RefreshUpdateProgress();
         bool ready = !busy && !checking && game.Valid;
         bool components = Components() != 0;
         bool runtimeAvailable = !game.PackageKnown || (game.Library && game.Injector);
-        Button("Primary").Visibility = page == Page.Home || page == Page.Setup ? Visibility.Visible : Visibility.Collapsed;
-        Button("Primary").Content = Text(page == Page.Home ? (game.Installed ? "Play" : "Actions") :
-            (game.Installed || game.Backup ? "Update" : "Install"));
-        Button("Primary").IsEnabled = page == Page.Home ?
-            !busy && (!game.Installed || (ready && runtimeAvailable)) : ready && components && runtimeAvailable;
+        Button("Primary").Visibility = page == Page.Setup ? Visibility.Visible : Visibility.Collapsed;
+        Element<TextBlock>("Version").Visibility = page == Page.Setup ? Visibility.Collapsed : Visibility.Visible;
+        Button("Primary").Content = Text(game.Installed || game.Backup ? "Update" : "Install");
+        Button("Primary").IsEnabled = ready && components && runtimeAvailable;
+        Button("HomePlay").Content = Text(game.Installed ? "HomeStart" : "Install").ToUpperInvariant();
+        Button("HomePlay").IsEnabled = !busy && (!game.Installed || (ready && runtimeAvailable));
         Button("Verify").IsEnabled = ready && components;
         Button("Restore").IsEnabled = ready && game.Restore;
         Button("Play").IsEnabled = ready;
@@ -526,11 +555,7 @@ internal sealed class Launcher
 
     private void UpdateGameViews()
     {
-        SetIndicator("HomeGame", GameState());
         SetIndicator("SetupGameState", GameState());
-        SetIndicator("HomeMod", InstallationState());
-        SetIndicator("HomeFiles", FileState());
-        Element<TextBlock>("HomeVersion").Text = version.Length == 0 ? Text("Local") : version;
         SetIndicator("DiagGame", GameState());
         SetIndicator("DiagPath", PathState());
         SetIndicator("DiagTree", InstallationState());
@@ -552,10 +577,10 @@ internal sealed class Launcher
     {
         statusKey = key;
         var label = Element<TextBlock>("Status");
-        label.Text = Text(key);
+        label.Text = Text(page == Page.Home && key == "Installed" ? "ReadyToPlay" : key);
         if (key == "Failed") label.Foreground = Brushes.LightSalmon;
         else label.SetResourceReference(TextBlock.ForegroundProperty,
-            key == "MissingGame" || key == "Different" || key == "MissingRequired" ? "Warning" : "Muted");
+            key == "Installed" ? "Accent" : key == "MissingGame" || key == "Different" || key == "MissingRequired" ? "Warning" : "Muted");
     }
 
     private async Task<bool> Inspect(string path, bool reportLocation, bool normalize)
@@ -634,10 +659,21 @@ internal sealed class Launcher
         }
     }
 
-    private async Task<bool> CheckForUpdate()
+    private void RefreshUpdateProgress()
     {
-        if (Updater.ParseVersion(version) == null) return false;
+        Button("CheckUpdates").Visibility = checkingForUpdate ? Visibility.Collapsed : Visibility.Visible;
+        var label = Element<TextBlock>("UpdateProgress");
+        label.Visibility = checkingForUpdate ? Visibility.Visible : Visibility.Collapsed;
+        label.Text = updatePercent < 0 ? Text("CheckingUpdate") :
+            string.Format(CultureInfo.CurrentCulture, Text("DownloadingUpdate"), updatePercent);
+    }
+
+    private async Task<bool> CheckForUpdate(bool manual = false)
+    {
+        if (busy || checking || Updater.ParseVersion(version) == null) return false;
         string previousStatus = statusKey;
+        checkingForUpdate = true;
+        updatePercent = -1;
         busy = true;
         UpdateControls();
         SetStatus("CheckingUpdate");
@@ -645,9 +681,14 @@ internal sealed class Launcher
         progress.IsIndeterminate = true;
         try
         {
-            string package = await Task.Run(() => Updater.Prepare(version,
-                () => window.Dispatcher.BeginInvoke(new Action(() => SetStatus("DownloadingUpdate")))));
-            if (package == null) { SetStatus(previousStatus); return false; }
+            IProgress<int> downloadProgress = new Progress<int>(percent =>
+            {
+                if (!checkingForUpdate) return;
+                updatePercent = percent;
+                RefreshUpdateProgress();
+            });
+            string package = await Task.Run(() => Updater.Prepare(version, downloadProgress.Report));
+            if (package == null) { SetStatus(manual ? "NoUpdates" : previousStatus); return false; }
             Updater.Launch(package, game.Valid && game.Installed);
             busy = false;
             window.Close();
@@ -656,6 +697,7 @@ internal sealed class Launcher
         catch (Exception error) { AddError(Text("UpdateFailed") + "\n" + error); return false; }
         finally
         {
+            checkingForUpdate = false;
             busy = false;
             progress.IsIndeterminate = false;
             UpdateControls();
@@ -706,6 +748,8 @@ internal sealed class Launcher
             var args = new List<string> { action, path, "--lang", language.ToString(),
                 "--components", (action == "--uninstall" ? 3 : selection).ToString(), "--managed", "1",
                 "--shortcut", shortcut ? "1" : "0" };
+            if (action == "--play")
+                args.AddRange(new[] { "--skip-intro", Element<CheckBox>("SkipIntro").IsChecked == true ? "1" : "0" });
             if (writing || verifying)
             {
                 progressPath = Path.GetTempFileName();
@@ -789,6 +833,7 @@ internal sealed class Launcher
         var report = new StringBuilder();
         report.AppendLine(Program.Name);
         report.AppendLine(Text("ModVersion") + ": " + (version.Length == 0 ? Text("Local") : version));
+        report.AppendLine(Text("InstallerVersion") + ": " + launcherVersion);
         report.AppendLine(Text("GameDetection") + ": " + Text(GameState()));
         report.AppendLine(Text("Game") + ": " + Text(PathState()));
         if (game.Folder.Length != 0) report.AppendLine(game.Folder);

@@ -6,7 +6,9 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'puppet.cpp').read_text(encoding='utf-8')
-wire = source[source.index('enum : uint8_t { F_HIDDEN'):source.index('// дальше: маска')]
+wire = source[source.index('enum : uint8_t {', source.index('// ---------------- провод')):source.index('// дальше: маска')]
+look = source[source.index('Q PitchRotation'):source.index('// ---------------- скелет персонажа')]
+pose_frame = source[source.index('struct Frame {'):source.index('enum BodyKind')]
 receive_start = source.index('// ---------------- приём ----------------')
 decoder = source[source.index('#ifdef ALIENMOD_DEV_TOOLS', receive_start):source.index('// ---------------- подмена позы')]
 stubs = r'''
@@ -19,23 +21,18 @@ stubs = r'''
 #include <limits>
 #include <vector>
 #include "mp_world.h"
-constexpr int kMaxB = 256, AV_COUNT = 4, kFr = 4;
+#include "pose_math.h"
+using namespace PoseMath;
+constexpr int kMaxB = 256, AV_SPECTATOR = 4, AV_COUNT = 5, kFr = 6, kNamed = 68;
+constexpr int kHeadBone = 8, kHeadChildBone = 9, kFirstLegBone = 10, kLastLegBone = 17;
 constexpr uint64_t kGhostId = 1;
 constexpr float kGhostAhead = 1;
-struct Q { float x, y, z, w; };
-Q QNorm(Q q) { return q; }
+float WrapPi(float angle) { return std::remainder(angle, 6.28318530718f); }
 Q DecQ(uint8_t, const int16_t*) { return {0, 0, 0, 1}; }
 struct Excl {};
 uint64_t NowMs() { return 500; }
-struct Frame {
-  uint32_t ts, ent, inst, skelHash;
-  uint64_t recv;
-  uint8_t flags, avatar, has[kMaxB];
-  uint16_t nb;
-  float pos[3], yaw, wt[3], hips[3], restHips;
-  Q wq, q[kMaxB];
-  char ident[12];
-};
+using ms_t = uint64_t;
+''' + pose_frame + r'''
 struct Slot {
   int avatar, head, count, off, pk, fps;
   uint64_t lastRecv, offRelaxAt, fpsAt;
@@ -78,8 +75,32 @@ void CheckWorldLifecycle() {
   puts("PASS: readiness, leave/rejoin, same-map reload, packet envelope and pose budget");
 }
 
+void CheckHumanPitch() {
+  const Q yaw{0, std::sin(0.35f), 0, std::cos(0.35f)};
+  for (const float dir : {-1.f, 1.f}) {
+    Q world = QMul(yaw, PitchRotation(dir * 0.25f));
+    Q bones[kNamed]{};
+    for (auto& bone : bones) bone = QMul(yaw, PitchRotation(dir * 0.35f));
+    uint8_t has[kNamed];
+    std::fill_n(has, kNamed, uint8_t{1});
+    const Q nativeHead = PitchRotation(1.40f);
+    ApplyHumanPitch(dir * 0.6f, 0.7f, world, bones, has);
+    assert(world.x == 0.f && world.z == 0.f && std::fabs(world.y - yaw.y) < 0.001f);
+    for (int i = 0; i < kNamed; ++i)
+      assert(bool(has[i]) == (i >= kHeadBone && i <= kLastLegBone));
+    for (const int index : {kHeadBone, kHeadChildBone}) {
+      assert(std::fabs(ForwardPitch(bones[index]) - dir * 0.6f) < 0.001f);
+      const auto target = ApplyHeadDelta(bones[index], nativeHead);
+      assert(std::fabs(ForwardPitch(QMul(target, QConj(nativeHead))) - dir * 0.6f) < 0.001f);
+    }
+    assert(std::fabs(ForwardPitch(bones[12]) - dir * 0.35f) < 0.001f);
+  }
+  puts("PASS: head follows pitch in both directions without pitching arms or legs");
+}
+
 int main() {
   CheckWorldLifecycle();
+  CheckHumanPitch();
   WState state{};
   state.who = 10;
   state.level = 13;
@@ -96,12 +117,16 @@ int main() {
   state.yaw = std::numeric_limits<float>::quiet_NaN();
   assert(!check(10, 2));
   state.yaw = 0;
+  state.ts = 50;
   state.flags = F_POSE;
   state.nb = 1;
   bytes.resize(sizeof state + 8);
   bytes[sizeof state] = 1;
   assert(check(10, 2));
   assert(s_slot[0].fr[s_slot[0].head].has[0]);
+  state.ts = 25;
+  assert(check(10, 2));
+  assert(s_slot[0].fr[s_slot[0].head].ts == 50);
   bytes.pop_back();
   assert(!check(10, 2));
   bytes.resize(sizeof state + 9);
@@ -115,6 +140,6 @@ compiler = Path(os.environ.get('CXX', r'C:\msys64\mingw32\bin\g++.exe'))
 env = dict(os.environ, PATH=str(compiler.parent) + os.pathsep + os.environ.get('PATH', ''))
 with tempfile.TemporaryDirectory(prefix='alien-mp-state-test-') as tmp:
     cpp, exe = Path(tmp) / 'test.cpp', Path(tmp) / 'test.exe'
-    cpp.write_text(stubs + wire + decoder + tests, encoding='utf-8')
+    cpp.write_text(stubs + wire + look + decoder + tests, encoding='utf-8')
     subprocess.run([str(compiler), '-std=c++17', '-O2', '-static', '-I', str(root), str(cpp), '-o', str(exe)], env=env, check=True)
     subprocess.run([str(exe)], check=True)

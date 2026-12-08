@@ -250,11 +250,13 @@ static void OnCharPhysLeave(Invocation& inv) {
 static void OnVentShutdownPause(Invocation&) { amandaPauseUntil = NowMs() + 6000; }  // смена сцены -> пауза следования
 static ms_t s_followKeyAt = 0;
 void ActSetFollow(bool on) {
+  if (on && ApiNetworkMatchActive()) return;
   if (amandaFollow == on) return;
   amandaFollow = on;
   Log("amanda follow %d", int(on));
 }
 static void AmandaTick() {
+  if (ApiNetworkMatchActive()) return;
   ms_t t = NowMs();
   // вентиляция и шахта: Аманду за Чужим не водим — в шахте она была в 1 м позади, а касание Чужого для игры — её смерть
   // (тестер: вылез из шахты — game over)
@@ -390,8 +392,8 @@ static void OnAmandaKilltrap(Invocation& inv) {
   inv.skipPop = 4;
 }
 
-void ActSetAi(int mode) {
-  if (ForcedRetreatActive()) return;
+void ActSetAi(int mode, bool replication) {
+  if ((!replication && ApiNetworkMatchActive()) || ForcedRetreatActive()) return;
   if (mode != 0 && mode != 2 && mode != 3) return;
   aiMode = mode;
   Log("AI mode %d (0 manual, 3 hunt others, 2 full)", aiMode);
@@ -408,7 +410,7 @@ static void AiTick() {
 }
 // «ИИ для всех»: один режим Чужому и лицехватам; F4 — по кругу ручное -> не на Аманду -> полный
 void ActSetAiAll(int mode) {
-  if (ForcedRetreatActive()) return;
+  if (ApiNetworkMatchActive() || ForcedRetreatActive()) return;
   if (mode != 0 && mode != 2 && mode != 3) return;
   ActSetAi(mode);
   hugAi = mode;
@@ -417,7 +419,7 @@ void ActSetAiAll(int mode) {
 }
 void ActCycleAi() { ActSetAiAll(aiMode == 0 ? 3 : aiMode == 3 ? 2 : 0); }
 void ActPanic() {
-  if (ForcedRetreatActive()) return;
+  if (ApiNetworkMatchActive() || ForcedRetreatActive()) return;
   ActVentCrawl(false);
   aiMode = 0;
   AiApply();
@@ -443,6 +445,30 @@ static addr RbOf(addr e) {
   }
   return 0;
 }
+#ifdef ALIENMOD_DEV_TOOLS
+bool HoldAmandaHorizontal(addr actor, float x, float z) {
+  bool held = false;
+  return Safe([&] {
+    const addr rb = RbOf(actor);
+    if (!rb) return;
+    const V3 position = rv3(rb + 0x120);
+    const float dx = x - position.x, dz = z - position.z;
+    if (dx != 0.f || dz != 0.f) {
+      wf(rb + 0x120, x);
+      wf(rb + 0x128, z);
+      for (addr off : {0x130u, 0x140u}) {
+        wf(rb + off, rf(rb + off) + dx);
+        wf(rb + off + 8, rf(rb + off + 8) + dz);
+      }
+    }
+    wf(rb + 0x1b0, 0.f);
+    wf(rb + 0x1b8, 0.f);
+    wf(actor + 0x70, x);
+    wf(actor + 0x78, z);
+    held = true;
+  }) && held;
+}
+#endif
 bool TpMove(addr e, float x, float y, float z) {
   addr rb = 0;
   Safe([&] { rb = RbOf(e); });
@@ -487,7 +513,7 @@ static bool IsActive(addr e) {
   return std::find(A.begin(), A.end(), e) != A.end();
 }
 void ActTpAlienTo(addr e) {
-  if (ForcedRetreatActive()) return;
+  if (ApiNetworkMatchActive() || ForcedRetreatActive()) return;
   if (!npc || !e || !IsActive(e)) return;  // из ImGui адрес мог устареть за время до выполнения команды
   V3 p{};
   if (!Safe([&] { p = rv3(e + 0x70); })) return;
@@ -495,7 +521,7 @@ void ActTpAlienTo(addr e) {
   Log("TP alien -> %s", CharName(e).c_str());
 }
 void ActTpBring(addr e) {
-  if (ForcedRetreatActive() && e == npc) return;
+  if (ApiNetworkMatchActive() || (ForcedRetreatActive() && e == npc)) return;
   if (!npc || !e || e == npc || !IsActive(e)) return;
   V3 a{};
   if (!Safe([&] { a = rv3(npc + 0x70); })) return;
@@ -505,7 +531,7 @@ void ActTpBring(addr e) {
 
 // «застрял»: за кулисами / в пути — вылезти у Аманды; в мире — встать в 3.5 м позади Аманды (ближе — касание её убивает)
 void ActUnstuck() {
-  if (ForcedRetreatActive()) return;
+  if (ApiNetworkMatchActive() || ForcedRetreatActive()) return;
   if (!npc || !player) return;
   AutoDuctReset();
   if (vent.stay || alienBackstage) {

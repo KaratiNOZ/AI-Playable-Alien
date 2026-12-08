@@ -32,6 +32,9 @@
 #include "mp_world.h"
 #include "mp_avatar_spawn.h"
 #include "pose_math.h"
+#ifdef ALIENMOD_DEV_TOOLS
+#include "photo_animation.h"
+#endif
 #include "state.h"
 #include <algorithm>
 #include <cmath>
@@ -44,10 +47,9 @@ namespace {
 
 constexpr int kMaxB = 256;
 constexpr int kSlots = kMpMaxClients + 1;  // remote participants plus the local mirror
-static_assert(kMpHumanAvatarIds.size() == kMpMaxClients);
-static_assert(kMpMaxClients == kMpHumanAvatarIds.size());
-constexpr int kFr = 4;               // кадров на игрока (между ними — интерполяция)
-constexpr ms_t kDelayMs = 100;       // показываем чуть в прошлом — между двумя пришедшими кадрами
+static_assert(kMpHumanSlots == kMpMaxClients);
+constexpr int kFr = 6;               // кадров на игрока (между ними — интерполяция)
+constexpr ms_t kDelayMs = 125;       // запас для джиттера пакетов, 20 кадров в секунду
 constexpr ms_t kStaleMs = 3000;      // столько нет пакетов — кукла отпускается
 constexpr uint64_t kGhostId = 1;
 constexpr float kGhostAhead = 2.5f;  // «зеркало» — на столько метров впереди своего тела
@@ -72,9 +74,19 @@ const char* const kNames[] = {
   "RightHandThumb1", "RightHandThumb2", "RightHandThumb3",
 };
 constexpr int kNamed = int(sizeof(kNames) / sizeof(kNames[0]));
+constexpr int kHeadBone = 8, kHeadChildBone = 9, kFirstLegBone = 10, kLastLegBone = 17;
+constexpr int kFirstNeckBone = 6;
+constexpr int kUpperTorsoBones[] = {4, 5};
+constexpr int kMidTorsoBone = 3;
+constexpr int kLowerTorsoBones[] = {0, 1, 2};  // Hips, Pelvis, Spine
+constexpr float kLowerTorsoStrafeFactor = 0.40f, kMidTorsoStrafeFactor = 0.20f;
+constexpr float kNeckLookFactor = 0.20f, kUpperTorsoLookFactor = 0.15f, kMidTorsoLookFactor = 0.05f;
+constexpr std::array<int, 16> kCurlJoints{32, 33, 35, 36, 38, 39, 41, 42, 47, 48, 50, 51, 53, 54, 56, 57};
 
 // ---------------- провод: тело STATE (после WHdr) ----------------
-enum : uint8_t { F_HIDDEN = 1, F_POSE = 2, F_INDEX = 4, F_DEAD = 8, F_HIPS = 16, F_NOBODY = 32 };
+enum : uint8_t {
+  F_HIDDEN = 1, F_POSE = 2, F_INDEX = 4, F_DEAD = 8, F_HIPS = 16, F_NOBODY = 32, F_SAMUELS = 64, F_HEAD_DELTA = 128,
+};
 #pragma pack(push, 1)
 struct WState {
   uint64_t who;          // чьё тело (хост пересылает чужие как есть)
@@ -96,6 +108,9 @@ struct WState {
 constexpr float kQS = 32767.f / 0.70710678f;
 
 using namespace PoseMath;
+#ifdef ALIENMOD_DEV_TOOLS
+bool s_nativeLegHook = false;
+#endif
 void EncQ(const Q& q, uint8_t& idx, int16_t c[3]) {
   const float v[4] = { q.x, q.y, q.z, q.w };
   int m = 0;
@@ -121,6 +136,27 @@ Q DecQ(uint8_t idx, const int16_t c[3]) {
 }
 inline int16_t Mm(float m) { return int16_t(std::clamp(std::lround(m * 1000.f), -32767L, 32767L)); }
 
+Q PitchRotation(float angle) { return {-std::sin(angle * 0.5f), 0, 0, std::cos(angle * 0.5f)}; }
+Q YawRotation(float angle) { return {0, std::sin(angle * 0.5f), 0, std::cos(angle * 0.5f)}; }
+float ForwardPitch(const Q& q) {
+  const float y = 2.f * (q.y * q.z - q.w * q.x);
+  const float x = 2.f * (q.x * q.z + q.w * q.y), z = 1.f - 2.f * (q.x * q.x + q.y * q.y);
+  return std::atan2(y, std::hypot(x, z));
+}
+bool IsHeadBone(int index) { return index == kHeadBone || index == kHeadChildBone; }
+bool IsHumanLookPoseBone(int index) { return IsHeadBone(index) || (index >= kFirstLegBone && index <= kLastLegBone); }
+Q ApplyHeadDelta(const Q& delta, const Q& nativePose) { return QNorm(QMul(delta, nativePose)); }
+void ApplyHumanPitch(float view, float actorYaw, Q& world, Q* bones, uint8_t* has) {
+  world = YawRotation(actorYaw);
+  const Q head = PitchRotation(std::isfinite(view) ? std::clamp(view, -1.30f, 1.30f) : 0.f);
+  for (int i = 0; i < kNamed; ++i) {
+    // The first-person pose already contains camera aim on the upper body.
+    // Keep the receiver's native torso and arms and send only legs and head look.
+    if (!IsHumanLookPoseBone(i)) has[i] = 0;
+    else if (IsHeadBone(i)) bones[i] = head;
+  }
+}
+
 // ---------------- скелет персонажа (поток игры заполняет) ----------------
 struct Skel {
   addr skel = 0;
@@ -128,10 +164,16 @@ struct Skel {
   int16_t par[kMaxB];
   uint32_t hash = 0;
   int16_t named[kNamed];
+  bool relaxHands = false;
   int found = 0;         // сколько костей нашлось по именам
   int hips = -1;         // «Hips» или первый корень
   float restHips = 0;    // высота hips в позе привязки, м
   bool fromNames = false;
+#ifdef ALIENMOD_DEV_TOOLS
+  std::array<Q, kLastLegBone - kFirstLegBone + 1> legRest{}, legParentRest{};
+  bool legRestReady = false;
+  std::array<Q, PhotoAnimationLibrary::HumanoidPose::Count> namedModelRest{};
+#endif
 };
 // анимация персонажа = персонаж+0x3f0; поза слоя 7 — *(анимация+0x24c): +0 скелет, +0x10 поза модели, +0x14 число.
 // hkaSkeleton: +0xc родители (int16), +0x18 кости (hkaBone по 8 байт: имя), +0x1c число, +0x24 поза привязки, +0x28 число
@@ -184,6 +226,33 @@ bool ReadSkel(addr ch, Skel& s) {  // поток игры (BoneIndex — фун�
       if (idx >= 0 && idx < s.n) s.named[k] = int16_t(idx), s.found++;
     }
   s.hips = s.named[0];
+#ifdef ALIENMOD_DEV_TOOLS
+  s.legRestReady = false;
+  if (s.n == 155 || s.n == 158) Safe([&] {
+    const addr ref = rp(s.skel + 0x24);
+    if (!ref || rd<int>(s.skel + 0x28) != s.n) return;
+    std::array<Q, kMaxB> model{};
+    const auto rest = [&](int i) {
+      const addr q = ref + addr(i) * 0x30 + 0x10;
+      return QNorm(Q{rf(q), rf(q + 4), rf(q + 8), rf(q + 12)});
+    };
+    for (int i = 0; i < s.n; ++i) {
+      const int parent = s.par[i];
+      if (parent < -1 || parent >= i) return;
+      const Q local = rest(i);
+      model[i] = parent < 0 ? local : QMul(model[parent], local);
+    }
+    for (int k = kFirstLegBone; k <= kLastLegBone; ++k) {
+      const int bone = s.named[k];
+      if (bone < 0 || s.par[bone] < 0) return;
+      s.legRest[k - kFirstLegBone] = rest(bone);
+      s.legParentRest[k - kFirstLegBone] = model[s.par[bone]];
+    }
+    for (size_t k = 0; k < s.namedModelRest.size(); ++k)
+      if (s.named[k] >= 0) s.namedModelRest[k] = model[s.named[k]];
+    s.legRestReady = true;
+  });
+#endif
   if (s.hips < 0)
     for (int i = 0; i < s.n; i++)
       if (s.par[i] < 0) {
@@ -212,6 +281,13 @@ bool ReadSkel(addr ch, Skel& s) {  // поток игры (BoneIndex — фун�
   return true;
 }
 
+void ReadAvatarKind(addr body, Skel& s) {
+  Safe([&] {
+    const uint32_t entity = rd<uint32_t>(body + 0x54);
+    s.relaxHands = std::find(kMpHumanAvatarIds.begin() + kMpHumanSlots, kMpHumanAvatarIds.end(), entity) != kMpHumanAvatarIds.end();
+  });
+}
+
 // ---------------- кадры и игроки ----------------
 struct Frame {
   uint32_t ts = 0;
@@ -225,6 +301,10 @@ struct Frame {
   char ident[12]{};
   uint8_t has[kMaxB];
   Q q[kMaxB];
+#ifdef ALIENMOD_DEV_TOOLS
+  PhotoAnimationLibrary::HumanoidPose previewPose{};
+  bool nativePreview = false;
+#endif
 };
 enum BodyKind { BK_NONE = 0, BK_ALIEN, BK_ANDROID, BK_NPC, BK_PLAYER, BK_SAME, BK_HUGGER, BK_MP_HUMAN };
 struct Slot {
@@ -277,6 +357,7 @@ std::atomic<addr> s_myChar{ 0 };          // своё тело — для гор
 std::atomic<ms_t> s_meleeAllowUntil{ 0 };  // Чужому-кукле можно начать удар до этого времени
 std::atomic<bool> s_active{ false }, s_ghost{ false }, s_ownsPlayer{ false };
 std::atomic<int> s_myAvatar{ AV_HUMAN }, s_humanBody{ PB_AUTO };
+std::atomic<bool> s_preferSamuels{ false };
 
 // ---------------- интерполяция ----------------
 struct Moment {
@@ -338,13 +419,17 @@ thread_local Frame s_tmp;  // The local peer also decodes on the game thread.
 Frame s_tmp;  // разбор пакета — только сетевой поток
 #endif
 bool OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost,
-             uint64_t sender = 0, int senderAvatar = -1) {
+             uint64_t sender = 0, int senderAvatar = -1
+#ifdef ALIENMOD_DEV_TOOLS
+             , const PhotoAnimationLibrary::HumanoidPose* preview = nullptr
+#endif
+             ) {
   if (n < sizeof(WState)) return false;
   WState h;
   memcpy(&h, b, sizeof h);
   if (!ghost && (h.who == me || h.who <= kGhostId)) return false;
   if (sender && (h.who != sender || h.avatar != senderAvatar)) return false;
-  if (h.level != level || h.nb > kMaxB || h.avatar >= AV_COUNT) return false;
+  if (h.level != level || h.nb > kMaxB || h.avatar >= AV_COUNT || h.avatar == AV_SPECTATOR) return false;
   for (int i = 0; i < 3; ++i)
     if (!std::isfinite(h.pos[i]) || !std::isfinite(h.wt[i])) return false;
   if (!std::isfinite(h.yaw)) return false;
@@ -361,6 +446,10 @@ bool OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
     if (n - prefix != present * 6) return false;
   } else if (n != sizeof h) return false;
   Frame& f = s_tmp;
+#ifdef ALIENMOD_DEV_TOOLS
+  f.nativePreview = preview != nullptr;
+  if (preview) f.previewPose = *preview;
+#endif
   f.ts = h.ts, f.recv = NowMs(), f.flags = h.flags, f.avatar = h.avatar, f.ent = h.ent, f.inst = h.inst;
   memcpy(f.pos, h.pos, sizeof f.pos);
   f.yaw = h.yaw;
@@ -395,6 +484,7 @@ bool OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
   const int si = SlotOf(who, true);
   if (si < 0) return true;  // Valid for peers even if the local puppet slots are full.
   Slot& s = s_slot[si];
+  if (s.count && int32_t(f.ts - s.fr[s.head].ts) <= 0) return true;
   s.avatar = f.avatar;
   s.head = (s.head + 1) % kFr;
   s.fr[s.head] = f;
@@ -413,10 +503,20 @@ struct Target {
   int n = 0;
   int16_t par[kMaxB];
   uint8_t has[kMaxB];
+  uint8_t headDelta[kMaxB];
+#ifdef ALIENMOD_DEV_TOOLS
+  uint8_t localRotation[kMaxB];
+  float upperWeight[kMaxB];
+  Q upperBase[kMaxB];
+  bool nativeLegPose = false;
+#endif
   Q q[kMaxB];
+  std::array<int16_t, kCurlJoints.size()> curlJoint{}, curlChild{};
+  bool relaxHands = false;
   bool hips = false, hidden = false;
   int hipsIdx = -1;
   float hipsT[3]{};
+  float hipsHeight = 0.f;
   Q ws{ 0, 0, 0, 1 };
   float wt[3]{};
 };
@@ -426,15 +526,24 @@ bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (раз
   T.n = s.sk.n;
   memcpy(T.par, s.sk.par, sizeof(int16_t) * size_t(T.n));
   memset(T.has, 0, size_t(T.n));
+  memset(T.headDelta, 0, size_t(T.n));
+#ifdef ALIENMOD_DEV_TOOLS
+  memset(T.localRotation, 0, size_t(T.n));
+  std::fill_n(T.upperWeight, T.n, 0.f);
+  T.nativeLegPose = false;
+#endif
+  T.relaxHands = false;
   T.hidden = (m.flags & F_HIDDEN) != 0;
   T.ws = m.wq;
   memcpy(T.wt, m.wt, sizeof T.wt);
   T.hips = false;
+  T.hipsHeight = 0.f;
   T.hipsIdx = s.sk.hips;
   const Frame& a = *m.a;
   const Frame& b = *m.b;
   if (!(b.flags & F_POSE)) return true;
-  const bool same = (a.flags & (F_POSE | F_INDEX)) == (b.flags & (F_POSE | F_INDEX)) && a.nb == b.nb;
+  constexpr auto poseFormat = F_POSE | F_INDEX | F_HEAD_DELTA;
+  const bool same = (a.flags & poseFormat) == (b.flags & poseFormat) && a.nb == b.nb;
   auto rot = [&](int k) { return same && a.has[k] ? QNlerp(a.q[k], b.q[k], m.t) : b.q[k]; };
   float scale = 1;
   if (b.flags & F_INDEX) {  // тот же скелет — по номерам
@@ -442,13 +551,96 @@ bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (раз
     for (int i = 0; i < T.n; i++)
       if (b.has[i]) T.has[i] = 1, T.q[i] = rot(i);
   } else {  // по именам
+    const bool headLook = (b.flags & F_HEAD_DELTA) != 0;
     for (int k = 0; k < kNamed && k < b.nb; k++) {
       const int own = s.sk.named[k];
-      if (own >= 0 && b.has[k]) T.has[own] = 1, T.q[own] = rot(k);
+      if (own < 0 || !b.has[k] || (headLook && !IsHumanLookPoseBone(k))) continue;
+      T.has[own] = 1;
+      T.headDelta[own] = headLook && IsHeadBone(k);
+      T.q[own] = rot(k);
+    }
+    if (headLook && s.kind == BK_MP_HUMAN) {
+      const int headBone = b.nb > kHeadBone && b.has[kHeadBone] ? kHeadBone : kHeadChildBone;
+      const float pitch = headBone < b.nb && b.has[headBone] ? ForwardPitch(rot(headBone)) : 0.f;
+      for (int k = kFirstNeckBone; k <= kHeadChildBone; ++k) {
+        const int own = s.sk.named[k];
+        if (own < 0) continue;
+        T.q[own] = PitchRotation(pitch * (IsHeadBone(k) ? 1.f : kNeckLookFactor));
+        T.headDelta[own] = T.has[own] = 1;
+      }
+      const auto nativeDelta = [&](int namedBone, const Q& delta) {
+        const int own = s.sk.named[namedBone];
+        if (own < 0) return;
+        T.q[own] = delta;
+        T.has[own] = T.headDelta[own] = 1;
+      };
+      float strafeYaw = 0.f;
+      const float dx = b.pos[0] - a.pos[0], dz = b.pos[2] - a.pos[2];
+      const float distance = std::hypot(dx, dz);
+      const int32_t elapsedMs = int32_t(b.ts - a.ts);
+      if (elapsedMs > 0 && distance > 0.001f && distance < 1.f) {
+        const float side = std::cos(m.yaw) * dx - std::sin(m.yaw) * dz;
+        const float forward = std::sin(m.yaw) * dx + std::cos(m.yaw) * dz;
+        const float speed = distance * 1000.f / float(elapsedMs);
+        const float activity = std::clamp(speed / 0.5f, 0.f, 1.f);
+        // Backward steps keep the same facing, with only their lateral component turning the torso.
+        strafeYaw = std::atan2(side, std::abs(forward)) * activity;
+      }
+      if (strafeYaw != 0.f) {
+        const Q lowerYaw = YawRotation(strafeYaw * kLowerTorsoStrafeFactor);
+        for (int k : kLowerTorsoBones) nativeDelta(k, lowerYaw);
+      }
+      const Q midYaw = YawRotation(strafeYaw * kMidTorsoStrafeFactor);
+      nativeDelta(kMidTorsoBone, QMul(midYaw, PitchRotation(pitch * kMidTorsoLookFactor)));
+      // These deltas are applied to model-space rotations. Carry the middle's
+      // yaw through the chest and shoulders so the native pose cannot cancel it.
+      for (int k : kUpperTorsoBones)
+        nativeDelta(k, QMul(midYaw, PitchRotation(pitch * kUpperTorsoLookFactor)));
+      for (int k = 18; k < 32; ++k) nativeDelta(k, midYaw);
+#ifdef ALIENMOD_DEV_TOOLS
+      if (b.nativePreview && s.sk.legRestReady) {
+        const auto& pose = b.previewPose;
+        const auto& previous = a.previewPose;
+        const float weight = a.nativePreview ? previous.upperWeight + (pose.upperWeight - previous.upperWeight) * m.t : pose.upperWeight;
+        for (int k = 2; weight > 0.f && k < int(pose.Count); ++k) {
+          if (k >= 6 && k < 18) continue;
+          const int own = s.sk.named[k];
+          if (own < 0 || !pose.has[k]) continue;
+          const Q delta = a.nativePreview && previous.has[k]
+              ? QNlerp(previous.rotation[k], pose.rotation[k], m.t) : pose.rotation[k];
+          T.upperBase[own] = QNorm(QMul(delta, s.sk.namedModelRest[k]));
+          T.upperWeight[own] = weight;
+        }
+        for (int k = kFirstLegBone; k <= kLastLegBone; ++k) {
+          const int own = s.sk.named[k];
+          if (own < 0 || !pose.has[k]) continue;
+          const Q delta = a.nativePreview && previous.has[k]
+              ? QNlerp(previous.rotation[k], pose.rotation[k], m.t) : pose.rotation[k];
+          const auto i = k - kFirstLegBone;
+          const Q parent = s.sk.legParentRest[i];
+          T.q[own] = QNorm(QMul(QMul(QMul(QConj(parent), delta), parent), s.sk.legRest[i]));
+          T.has[own] = T.localRotation[own] = 1;
+          T.headDelta[own] = 0;
+        }
+        T.hipsHeight = a.nativePreview
+            ? previous.hipsHeight + (pose.hipsHeight - previous.hipsHeight) * m.t : pose.hipsHeight;
+        T.nativeLegPose = true;
+      }
+#endif
+      T.relaxHands = s.sk.relaxHands;
+      if (T.relaxHands) {
+        for (size_t i = 0; i < kCurlJoints.size(); ++i) {
+          T.curlJoint[i] = s.sk.named[kCurlJoints[i]];
+          T.curlChild[i] = s.sk.named[kCurlJoints[i] + 1];
+        }
+      }
     }
     if (s.sk.restHips > 0.1f && b.restHips > 0.1f) scale = s.sk.restHips / b.restHips;
   }
   if ((b.flags & F_HIPS) && T.hipsIdx >= 0) {
+#ifdef ALIENMOD_DEV_TOOLS
+    if (T.nativeLegPose) return true;
+#endif
     T.hips = true;
     for (int i = 0; i < 3; i++) T.hipsT[i] = m.hips[i] * scale;
   }
@@ -563,9 +755,29 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
     }
     l.q = QMul(ci, m.q);
   }
+  if (T.relaxHands) {
+    for (size_t i = 0; i < kCurlJoints.size(); ++i) {
+      const int joint = T.curlJoint[i], child = T.curlChild[i];
+      if (joint < 0 || child < 0 || T.par[child] != joint) continue;
+      X finger, tip;
+      load(joint, finger);
+      load(child, tip);
+      const float axis[3] = {tip.t[2] - finger.t[2], 0, finger.t[0] - tip.t[0]};
+      const float length = std::hypot(axis[0], axis[2]);
+      if (!std::isfinite(length) || length < 0.001f) continue;
+      float local[3];
+      QRot(QConj(QNorm(finger.q)), axis, local);
+      const float half = i % 2 == 0 ? 0.11f : 0.15f;
+      const float factor = std::sin(half) / length;
+      L[joint].q = QMul(L[joint].q, {local[0] * factor, local[1] * factor, local[2] * factor, std::cos(half)});
+    }
+  }
   for (int i = 0; i < n; i++) {  // новая поза модели: повороты — его, длины костей — свои; родители раньше детей
     const int p = T.par[i];
     X m = L[i];
+#ifdef ALIENMOD_DEV_TOOLS
+    if (T.localRotation[i]) m.q = T.q[i];
+#endif
     if (p >= 0 && p < i) {
       const X& P = L[p];  // уже новая
       const float st[3] = { P.s[0] * m.t[0], P.s[1] * m.t[1], P.s[2] * m.t[2] };
@@ -574,8 +786,27 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
       for (int k = 0; k < 3; k++) m.t[k] = P.t[k] + o[k], m.s[k] = P.s[k] * m.s[k];
       m.q = QMul(P.q, m.q);
     }
-    if (T.has[i]) m.q = T.q[i];
-    if (T.hips && i == T.hipsIdx) memcpy(m.t, T.hipsT, sizeof m.t);
+    #ifdef ALIENMOD_DEV_TOOLS
+    if (T.upperWeight[i] > 0.f) {
+      X nativePose;
+      load(i, nativePose);
+      m.q = QNlerp(nativePose.q, T.upperBase[i], T.upperWeight[i]);
+      if (T.headDelta[i]) m.q = ApplyHeadDelta(T.q[i], m.q);
+    } else
+    #endif
+    if (T.headDelta[i]) {
+      X nativePose;
+      load(i, nativePose);
+      m.q = ApplyHeadDelta(T.q[i], nativePose.q);
+    } else if (T.has[i]
+#ifdef ALIENMOD_DEV_TOOLS
+               && !T.localRotation[i]
+#endif
+    ) m.q = T.q[i];
+    if (i == T.hipsIdx) {
+      if (T.hips) memcpy(m.t, T.hipsT, sizeof m.t);
+      m.t[1] += T.hipsHeight;
+    }
     L[i] = m;
   }
   for (int i = 0; i < n; i++) {
@@ -589,16 +820,7 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
   }
   return true;
 }
-void OnAnimWorldLeave(Invocation& inv) {  // горячий: все персонажи, рабочие потоки
-  const addr anim = inv.ecx;
-#ifdef ALIENMOD_DEV_TOOLS
-  if (anim && s_probeRestAnim.load() == anim) {
-    bool applied = false;
-    if (Safe([&] { applied = ApplyProbeReferencePose(anim); }) && applied && !s_probeRestReported.exchange(true))
-      Log("mp avatar probe: skeleton reference pose applied");
-    return;
-  }
-#endif
+void ApplyPuppetPose(addr anim, bool beforeIk = false) {  // горячий: рабочий поток рендера
   int si = -1;
   for (int i = 0; i < kSlots; i++)
     if (anim && s_animKey[i].load(std::memory_order_relaxed) == anim) {
@@ -616,6 +838,9 @@ void OnAnimWorldLeave(Invocation& inv) {  // горячий: все персон
     ok = s.body && s.body + 0x3f0 == anim && BuildTarget(s, NowMs(), *T);
   }
   if (!ok) return;
+#ifdef ALIENMOD_DEV_TOOLS
+  if (beforeIk != T->nativeLegPose) return;
+#endif
   bool pose = false;
   for (int i = 0; i < T->n && !pose; i++) pose = T->has[i] != 0;
   bool applied = false;
@@ -624,6 +849,55 @@ void OnAnimWorldLeave(Invocation& inv) {  // горячий: все персон
   }
   s_poseOk[si].store(applied && pose, std::memory_order_relaxed);
 }
+
+void OnAnimWorldLeave(Invocation& inv) {
+#ifdef ALIENMOD_DEV_TOOLS
+  if (inv.ecx && s_probeRestAnim.load() == inv.ecx) {
+    bool applied = false;
+    if (Safe([&] { applied = ApplyProbeReferencePose(inv.ecx); }) && applied && !s_probeRestReported.exchange(true))
+      Log("mp avatar probe: skeleton reference pose applied");
+    return;
+  }
+#endif
+  ApplyPuppetPose(inv.ecx);
+}
+
+#ifdef ALIENMOD_DEV_TOOLS
+thread_local int s_ikPassSlot = -1;
+void OnAvatarIkPass(Invocation& inv) {
+  s_ikPassSlot = -1;
+  if (!PupLocalPeerTestActive()) return;
+  for (int i = 0; i < kSlots; ++i) {
+    if (!inv.ecx || s_animKey[i].load(std::memory_order_relaxed) != inv.ecx) continue;
+    s_ikPassSlot = i;
+    if (inv.arg[0] == 7) ApplyPuppetPose(inv.ecx, true);
+    break;
+  }
+}
+
+void ObserveAvatarIk(Invocation& inv) {
+  if (inv.arg[0] > 7 || s_ikPassSlot < 0) return;
+  static std::array<std::atomic<unsigned>, kSlots> seen{};
+  const int i = s_ikPassSlot;
+  {
+    const unsigned layer = inv.arg[0];
+    const addr begin = rp(inv.ecx + 8), end = rp(inv.ecx + 12);
+    if (end < begin || (end - begin) % 4 || (end - begin) / 4 > 256) return;
+    unsigned feet = 0;
+    for (addr it = begin; it < end; it += 4) {
+      const addr target = rp(it);
+      if (target && rd<unsigned>(target + 8) == layer && rf(target + 0x68) > 0.f) {
+        const unsigned id = rd<unsigned>(target + 12);
+        if (id < 2) feet |= 1u << id;
+      }
+    }
+    const unsigned flag = 1u << (layer + (feet ? 8 : 0));
+    if (!(seen[i].fetch_or(flag) & flag))
+      Log("mp native IK: slot=%d layer=%u targets=%u activeFeet=%u", i, layer, unsigned((end - begin)/4), feet);
+    return;
+  }
+}
+#endif
 
 // ---------------- удар только по кнопке ----------------
 // Чужой-кукла: старт удара — только пока другой игрок нажал удар (s_meleeAllowUntil). Свой Чужой клиента в «ручном» ИИ —
@@ -821,7 +1095,7 @@ void Release(Slot& s, const char* why, bool present) {  // поток игры, 
   s.attacking = false;
   if (s.aiTaken) {
     s.aiTaken = false;
-    if (present && npc == b && aiMode == 0 && s.aiWas != 0) ActSetAi(s.aiWas);
+    if (present && npc == b && aiMode == 0 && s.aiWas != 0) ActSetAi(s.aiWas, true);
   }
   if (b == player) s_ownsPlayer = false;
   MpNote("puppet of %llu: body %08X released (%s)", static_cast<unsigned long long>(s.who), unsigned(b), why);
@@ -839,16 +1113,71 @@ addr MyBody() {
 #ifdef ALIENMOD_DEV_TOOLS
 constexpr uint64_t kLocalPeerId = 2;
 bool IsLocalPeer(uint64_t who) { return who >= kLocalPeerId && who < kLocalPeerId + kMpMaxClients; }
+constexpr size_t kWalkSamples = 24;
+struct WalkSample {
+  std::array<Q, kLastLegBone - kFirstLegBone + 1> legs{};
+};
+struct WalkClip {
+  std::array<WalkSample, kWalkSamples> frames{};
+  size_t count = 0;
+  float length = 0.f, duration = 0.f;
+};
+constexpr int kWalkKeys[] = {'W', 'S', 'A', 'D'};
+
+bool PreviewLegs(std::vector<uint8_t>& packet, const WState& frame, WalkSample& sample, bool write, float blend) {
+  if (!(frame.flags & F_HEAD_DELTA) || frame.nb <= kLastLegBone) return false;
+  auto* mask = packet.data() + sizeof(WState);
+  auto* indices = mask + (frame.nb + 7) / 8;
+  auto* packed = indices + (frame.nb + 3) / 4;
+  for (int i = kFirstLegBone; i <= kLastLegBone; ++i)
+    if (!(mask[i >> 3] & (1u << (i & 7)))) return false;
+  for (int i = 0; i <= kLastLegBone; ++i) {
+    if (!(mask[i >> 3] & (1u << (i & 7)))) continue;
+    if (i >= kFirstLegBone) {
+      const int shift = (i & 3) * 2;
+      auto& indexByte = indices[i >> 2];
+      int16_t coded[3];
+      memcpy(coded, packed, sizeof coded);
+      const Q source = DecQ((indexByte >> shift) & 3, coded);
+      Q& leg = sample.legs[i - kFirstLegBone];
+      if (write) {
+        uint8_t index = 0;
+        EncQ(QNlerp(source, leg, blend), index, coded);
+        indexByte = uint8_t((indexByte & ~(3u << shift)) | (index << shift));
+        memcpy(packed, coded, sizeof coded);
+      } else {
+        leg = source;
+      }
+    }
+    packed += 6;
+  }
+  return true;
+}
+
 struct LocalPeer {
   int requested = 0, joined = 0;
-  bool samplePose = false;
+  bool samplePose = false, mirrorLook = false, mixedAppearances = false;
   ms_t joinedAt = 0, sentAt = 0;
   std::array<ms_t, kMpMaxClients> reportAt{};
   uint16_t level = 0;
   V3 origin{};
-  float viewYaw = 0;
+  float viewYaw = 0, controlYaw = 0;
+  std::array<WalkClip, 4> walk{};
+  int recording = -1, playback = -1;
+  float playbackFrame = 0.f, walkBlend = 0.f;
+  V3 previousRipley{}, previewVelocity{};
+  bool haveRipleyPosition = false;
+  addr lockedAmanda = 0;
+  V3 amandaAnchor{};
+  bool pWasDown = false;
+  std::array<PhotoAnimationLibrary::HumanoidPose, 2> nativePose{};
+  std::array<PhotoAnimationLibrary::HumanoidPose, 2> transitionPose{};
+  int nativeMotion = -1;
+  bool nativeMirror = false;
+  float nativeTime = 0.f;
 };
 LocalPeer s_localPeer;
+std::atomic<bool> s_localPeerActive{false};
 const char* s_localPeerMap = nullptr;
 ms_t s_localPeerReadyAt = 0;
 
@@ -857,10 +1186,153 @@ const char* LocalPeerLevel() {
   return MpHumanPeerProbeLevel();
 }
 
+void PreviewWalkTick(LocalPeer& peer, std::vector<uint8_t>& packet, const WState& frame, float dt) {
+  const V3 ripley{frame.pos[0], frame.pos[1], frame.pos[2]};
+  const float travel = peer.haveRipleyPosition
+      ? std::hypot(ripley.x - peer.previousRipley.x, ripley.z - peer.previousRipley.z) : 0.f;
+  const bool flat = std::fabs(ripley.y - peer.previousRipley.y) < 0.06f;
+  peer.previousRipley = ripley;
+  peer.haveRipleyPosition = (frame.flags & F_HEAD_DELTA) != 0;
+  int key = -1;
+  if (!peer.lockedAmanda && camMode == 0 && !Down(VK_SHIFT) && !Down(VK_CONTROL)) {
+    for (int i = 0; i < 4; ++i) {
+      if (!Down(kWalkKeys[i])) continue;
+      if (key >= 0) { key = -1; break; }
+      key = i;
+    }
+  }
+  const bool steady = flat && dt > 0.f && travel > dt * 0.3f && travel < dt * 3.f;
+  if (peer.recording >= 0 && (peer.recording != key || !steady)) {
+    auto& partial = peer.walk[peer.recording];
+    if (partial.count < kWalkSamples) partial = {};
+  }
+  peer.recording = key;
+  if (key >= 0 && steady) {
+    auto& clip = peer.walk[key];
+    if (clip.count < kWalkSamples && PreviewLegs(packet, frame, clip.frames[clip.count], false, 0.f)) {
+      ++clip.count;
+      clip.length += travel;
+      clip.duration += dt;
+      if (clip.count == kWalkSamples)
+        Log("mp local peer: captured Ripley walk %c (%.2f m/s)", kWalkKeys[key], double(clip.length / clip.duration));
+    }
+  }
+
+  const float forward = float(Down(VK_UP)) - float(Down(VK_DOWN));
+  const float side = float(Down(VK_RIGHT)) - float(Down(VK_LEFT));
+  // The preview faces Amanda, so the avatar's local direction is opposite to the arrow.
+  const int requested = std::hypot(forward, side) < 0.5f ? -1
+      : std::fabs(forward) >= std::fabs(side) ? (forward > 0.f ? 1 : 0) : (side > 0.f ? 2 : 3);
+  const bool ready = requested >= 0 && peer.walk[requested].count == kWalkSamples;
+  V3 target{};
+  if (ready) {
+    const auto& clip = peer.walk[requested];
+    const float speed = clip.length / clip.duration / std::max(1.f, std::hypot(forward, side));
+    target.x = speed * (forward * std::sin(peer.controlYaw) + side * std::cos(peer.controlYaw));
+    target.z = speed * (forward * std::cos(peer.controlYaw) - side * std::sin(peer.controlYaw));
+    if (peer.playback < 0) peer.playbackFrame = 0.f;
+    peer.playback = requested;
+  }
+  const float ease = std::clamp(dt * 8.f, 0.f, 1.f);
+  peer.previewVelocity.x += (target.x - peer.previewVelocity.x) * ease;
+  peer.previewVelocity.z += (target.z - peer.previewVelocity.z) * ease;
+  peer.origin.x += peer.previewVelocity.x * dt;
+  peer.origin.z += peer.previewVelocity.z * dt;
+  peer.walkBlend = std::clamp(peer.walkBlend + (ready ? dt : -dt) * 6.f, 0.f, 1.f);
+  if (peer.playback < 0 || peer.walkBlend <= 0.f) {
+    peer.playback = -1;
+    return;
+  }
+  const auto& clip = peer.walk[peer.playback];
+  const float samples = float(clip.count);
+  peer.playbackFrame = std::fmod(peer.playbackFrame + dt * samples / clip.duration, samples);
+  const size_t sample = size_t(peer.playbackFrame);
+  const float fraction = peer.playbackFrame - float(sample);
+  WalkSample pose = clip.frames[sample];
+  const auto& next = clip.frames[(sample + 1) % clip.count];
+  for (size_t i = 0; i < pose.legs.size(); ++i)
+    pose.legs[i] = QNlerp(pose.legs[i], next.legs[i], fraction);
+  PreviewLegs(packet, frame, pose, true, peer.walkBlend);
+}
+
+bool TickNativePreview(LocalPeer& peer, float dt) {
+  using namespace PhotoAnimationLibrary;
+  const float forward = float(Down(VK_UP)) - float(Down(VK_DOWN));
+  const float side = float(Down(VK_RIGHT)) - float(Down(VK_LEFT));
+  const bool crouch = Down(VK_CONTROL);
+  const bool run = Down(VK_SHIFT);
+  const bool lateral = std::fabs(side) > 0.f && std::fabs(side) >= std::fabs(forward);
+  const bool moving = !crouch && (side != 0.f || forward != 0.f);
+  HumanoidMotion motion = HumanoidMotion::TaylorIdle;
+  bool mirror = false;
+  float speed = 0.f;
+  if (crouch) motion = HumanoidMotion::Crouch;
+  else if (moving) {
+    if (lateral) {
+      motion = run ? HumanoidMotion::RunStrafe : HumanoidMotion::Strafe;
+      mirror = side > 0.f;  // the avatars face the player
+      speed = run ? 3.2f : 2.2f;
+    } else if (forward > 0.f) {
+      motion = HumanoidMotion::Back;
+      speed = 1.65f;
+    } else {
+      motion = run ? (Down(VK_MENU) ? HumanoidMotion::Sprint : HumanoidMotion::Run) : HumanoidMotion::Walk;
+      speed = motion == HumanoidMotion::Sprint ? 4.5f : run ? 3.5f : 2.2f;
+    }
+  }
+  const bool changed = peer.nativeMotion != int(motion) || peer.nativeMirror != mirror;
+  if (changed) {
+    peer.transitionPose = peer.nativePose;
+    peer.nativeTime = 0.f;
+  }
+  const float f = lateral ? 0.f : forward;
+  const float s = lateral ? side : 0.f;
+  const float x = speed * (f * std::sin(peer.controlYaw) + s * std::cos(peer.controlYaw));
+  const float z = speed * (f * std::cos(peer.controlYaw) - s * std::sin(peer.controlYaw));
+  const float ease = std::clamp(dt * 8.f, 0.f, 1.f);
+  peer.previewVelocity.x += (x - peer.previewVelocity.x) * ease;
+  peer.previewVelocity.z += (z - peer.previewVelocity.z) * ease;
+  const float stride = moving ? HumanoidStrideSpeed(motion) : 0.f;
+  const float rate = stride > 0.1f ? std::hypot(peer.previewVelocity.x, peer.previewVelocity.z) / stride : 1.f;
+  peer.nativeTime += dt * std::clamp(rate, 0.f, 4.f);
+  for (size_t i = 0; i < peer.nativePose.size(); ++i) {
+    HumanoidPose pose;
+    const auto clip = i == 1 && motion == HumanoidMotion::TaylorIdle ? HumanoidMotion::SamuelsIdle : motion;
+    if (!SampleHumanoid(clip, peer.nativeTime, mirror, pose)) {
+      static bool reported = false;
+      if (!reported) Log("mp local peer: native locomotion sample unavailable (clip %d)", int(clip));
+      reported = true;
+      return false;
+    }
+    const auto& from = peer.transitionPose[i];
+    const float blend = std::clamp(peer.nativeTime / 0.18f, 0.f, 1.f);
+    for (size_t k = 0; k < pose.Count; ++k) {
+      if (from.has[k] && pose.has[k])
+        pose.rotation[k] = QNlerp(from.rotation[k], pose.rotation[k], blend);
+      else if (from.has[k] && !pose.has[k] && blend < 1.f) {
+        pose.rotation[k] = from.rotation[k];
+        pose.has[k] = true;
+      }
+    }
+    pose.upperWeight = from.upperWeight + (pose.upperWeight - from.upperWeight) * blend;
+    pose.hipsHeight = from.hipsHeight + (pose.hipsHeight - from.hipsHeight) * blend;
+    peer.nativePose[i] = pose;
+  }
+  if (changed) Log("mp local peer: native locomotion clip=%d mirror=%d", int(motion), int(mirror));
+  peer.nativeMotion = int(motion);
+  peer.nativeMirror = mirror;
+  peer.origin.x += peer.previewVelocity.x * dt;
+  peer.origin.z += peer.previewVelocity.z * dt;
+  return true;
+}
+
 bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
   auto& peer = s_localPeer;
   const uint16_t level = map ? PupLevelHash(map) : 0;
   if (!map || (peer.joinedAt && peer.level != level)) {
+    s_localPeerActive = false;
+    peer.lockedAmanda = 0;
+    peer.pWasDown = false;
     if (peer.joinedAt) {
       for (int i = 0; i < peer.joined; ++i) PupForget(kLocalPeerId + i);
       peer.joined = 0;
@@ -878,28 +1350,60 @@ bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
             const float x = 2.f * (qx * qz + qw * qy), z = 1.f - 2.f * (qx * qx + qy * qy);
             if (x * x + z * z > 0.1f) peer.viewYaw = std::atan2(x, z);
           }
-          peer.origin.x += 1.6f * std::sin(peer.viewYaw);
-          peer.origin.z += 1.6f * std::cos(peer.viewYaw);
+          const float distance = peer.mirrorLook ? 2.8f : 1.6f;
+          peer.origin.x += distance * std::sin(peer.viewYaw);
+          peer.origin.z += distance * std::cos(peer.viewYaw);
         })) return false;
     peer.level = level;
+    peer.controlYaw = peer.viewYaw;
+    peer.recording = peer.playback = -1;
+    peer.walkBlend = 0.f;
+    peer.previewVelocity = {};
+    peer.haveRipleyPosition = false;
+    peer.nativeMotion = -1;
+    peer.nativePose = {};
+    peer.transitionPose = {};
     peer.joinedAt = now;
     peer.sentAt = 0;
     peer.reportAt.fill(0);
-    Log("mp local peer: joined level=%s count=%d bones=%s", map, peer.requested,
-        peer.samplePose ? "Amanda" : "native");
+    Log("mp local peer: joined level=%s count=%d bones=%s mirror_look=%d mixed=%d", map, peer.requested,
+        peer.samplePose ? "Amanda" : "native", int(peer.mirrorLook), int(peer.mixedAppearances));
   }
   for (int i = peer.requested; i < peer.joined; ++i) PupForget(kLocalPeerId + i);
   peer.joined = peer.requested;
+  s_localPeerActive = peer.joined != 0;
+  const bool pDown = peer.mixedAppearances && camMode == 0 && Down('P');
+  if (peer.lockedAmanda != currentPlayer || !peer.mixedAppearances || camMode != 0) peer.lockedAmanda = 0;
+  if (pDown && !peer.pWasDown) {
+    if (peer.lockedAmanda) {
+      peer.lockedAmanda = 0;
+      Log("mp local peer: Amanda movement lock off");
+    } else if (currentPlayer && Safe([&] { peer.amandaAnchor = rv3(currentPlayer + 0x70); })) {
+      if (std::isfinite(peer.amandaAnchor.x) && std::isfinite(peer.amandaAnchor.z))
+        peer.lockedAmanda = currentPlayer;
+      if (peer.lockedAmanda) Log("mp local peer: Amanda movement lock on");
+    }
+    peer.haveRipleyPosition = false;
+  }
+  peer.pWasDown = pDown;
+  if (peer.lockedAmanda && !HoldAmandaHorizontal(peer.lockedAmanda, peer.amandaAnchor.x, peer.amandaAnchor.z)) {
+    peer.lockedAmanda = 0;
+    Log("mp local peer: Amanda movement lock released (no live physics body)");
+  }
   if (now - peer.sentAt < 50) return true;
+  const float dt = peer.sentAt ? std::min(float(now - peer.sentAt) / 1000.f, 0.10f) : 0.f;
   peer.sentAt = now;
   const float seconds = float(now - peer.joinedAt) / 1000.f;
-  const float step = std::clamp((seconds - 4.f) / 2.f, 0.f, 1.f);
+  const float step = peer.mirrorLook ? 0.f : std::clamp((seconds - 4.f) / 2.f, 0.f, 1.f);
   const float turn = std::clamp((seconds - 8.f) / 2.f, 0.f, 1.f);
   static std::vector<uint8_t> packet;
   WState frame{};
+  bool captured = false;
+  bool native = false;
   if (peer.samplePose && PupEncodeLocal(AV_HUMAN, kLocalPeerId, peer.level, packet)) {
     memcpy(&frame, packet.data(), sizeof frame);
-    frame.flags &= (F_POSE | F_HIPS);
+    frame.flags &= (F_POSE | F_HIPS | F_HEAD_DELTA);
+    captured = true;
   } else {
     packet.resize(sizeof frame);
   }
@@ -907,21 +1411,43 @@ bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
   frame.level = peer.level;
   frame.avatar = AV_HUMAN;
   frame.ent = frame.inst = 0;
-  memcpy(frame.ident, "TAYLOR", sizeof "TAYLOR");
-  frame.yaw = WrapPi(peer.viewYaw + kPi - 0.5f * kPi * turn);
-  frame.wq[0] = frame.wq[2] = 0;
-  frame.wq[1] = int16_t(std::lround(32767.f * std::sin(frame.yaw * 0.5f)));
-  frame.wq[3] = int16_t(std::lround(32767.f * std::cos(frame.yaw * 0.5f)));
+  if (peer.mixedAppearances) {
+    V3 viewOrigin{}, direction{};
+    if (ViewDir(viewOrigin, direction) && std::hypot(direction.x, direction.z) > 0.01f)
+      peer.controlYaw = std::atan2(direction.x, direction.z);
+    native = s_nativeLegHook && _stricmp(map, "ENG_TowPlatform") != 0 && TickNativePreview(peer, dt);
+    if (!native) PreviewWalkTick(peer, packet, frame, dt);
+    frame.yaw = WrapPi(peer.controlYaw + kPi);
+    const auto world = YawRotation(frame.yaw);
+    frame.wq[0] = frame.wq[2] = 0;
+    frame.wq[1] = int16_t(std::lround(32767.f * world.y));
+    frame.wq[3] = int16_t(std::lround(32767.f * world.w));
+  } else if (peer.mirrorLook && captured) {
+    frame.yaw = WrapPi(frame.yaw + kPi);
+    const int16_t x = frame.wq[0], y = frame.wq[1], z = frame.wq[2], w = frame.wq[3];
+    frame.wq[0] = z, frame.wq[1] = w, frame.wq[2] = -x, frame.wq[3] = -y;
+  } else {
+    frame.yaw = WrapPi(peer.viewYaw + kPi - 0.5f * kPi * turn);
+    frame.wq[0] = frame.wq[2] = 0;
+    frame.wq[1] = int16_t(std::lround(32767.f * std::sin(frame.yaw * 0.5f)));
+    frame.wq[3] = int16_t(std::lround(32767.f * std::cos(frame.yaw * 0.5f)));
+  }
   for (int i = 0; i < peer.joined; ++i) {
     frame.who = kLocalPeerId + i;
-    const float lateral = (peer.joined == 1 ? 0.f : (i % 2 == 0 ? -.48f : .48f)) + .8f * step;
+    const bool samuels = peer.mixedAppearances && (i % 2 != 0);
+    if (samuels) frame.flags |= F_SAMUELS;
+    else frame.flags &= ~F_SAMUELS;
+    std::snprintf(frame.ident, sizeof frame.ident, "%s",
+        samuels ? "SAMUELS" : _stricmp(map, "ENG_TowPlatform") == 0 ? "AMANDA" : "TAYLOR");
+    const float lateral = (peer.joined == 1 ? 0.f : (i % 2 == 0 ? -.48f : .48f)) + (peer.mixedAppearances ? 0.f : .8f * step);
     const float forward = float(i / 2) * 1.05f;
     frame.pos[0] = peer.origin.x + lateral * std::cos(peer.viewYaw) + forward * std::sin(peer.viewYaw);
     frame.pos[1] = peer.origin.y + 0.04f;
     frame.pos[2] = peer.origin.z - lateral * std::sin(peer.viewYaw) + forward * std::cos(peer.viewYaw);
     memcpy(frame.wt, frame.pos, sizeof frame.wt);
     memcpy(packet.data(), &frame, sizeof frame);
-    if (!PupOnState(packet.data(), packet.size(), 0, peer.level, frame.who, AV_HUMAN)) {
+    const auto* pose = native ? &peer.nativePose[samuels ? 1 : 0] : nullptr;
+    if (!OnState(packet.data(), packet.size(), 0, peer.level, false, frame.who, AV_HUMAN, pose)) {
       Log("mp local peer: state frame rejected (slot %d)", i);
       peer.requested = 0;
       break;
@@ -1071,15 +1597,19 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       int kind = BK_NONE;
       bool ownCharacter = dedicatedHumans && !s.ghost && in.avatar == AV_HUMAN;
 #ifdef ALIENMOD_DEV_TOOLS
-      if (localPeer && IsLocalPeer(s.who)) ownCharacter = true;
+      if (localPeer && IsLocalPeer(s.who)) ownCharacter = _stricmp(localPeerLevel, "ENG_TowPlatform") != 0;
 #endif
-      const addr b = ownCharacter ? SpawnOrFindMpHuman(size_t(i)) : PickBody(in.avatar, in.last, mine, taken, kind);
+      bool hasDedicated = false;
+      addr b = ownCharacter ? SpawnOrFindMpHuman(size_t(i), (in.last.flags & F_SAMUELS) != 0, &hasDedicated) : 0;
+      if (!hasDedicated) b = PickBody(in.avatar, in.last, mine, taken, kind);
+      ownCharacter = hasDedicated;
       if (ownCharacter) kind = BK_MP_HUMAN;
       if (!b) continue;
       static Skel sk;
       if (!ReadSkel(b, sk)) continue;
+      if (kind == BK_MP_HUMAN) ReadAvatarKind(b, sk);
       taken.push_back(b);
-      if (kind == BK_ALIEN && aiMode != 0) s.aiTaken = true, s.aiWas = aiMode, ActSetAi(0);
+      if (kind == BK_ALIEN && aiMode != 0) s.aiTaken = true, s.aiWas = aiMode, ActSetAi(0, true);
       if (kind == BK_PLAYER) s_ownsPlayer = true;
       {
         Excl l;
@@ -1164,7 +1694,10 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       continue;
     }
     TpMove(b, m.pos[0], m.pos[1], m.pos[2]);
-    Safe([&] { wf(b + 0x174, m.yaw); });
+    Safe([&] {
+      wf(b + 0x174, m.yaw);
+      if (s.kind == BK_MP_HUMAN) wr<uint8_t>(b + va::CharLookValid, 0);
+    });
 #ifdef ALIENMOD_DEV_TOOLS
     if (localPeer && IsLocalPeer(s.who) && now - s_localPeer.reportAt[s.who - kLocalPeerId] >= 1000) {
       s_localPeer.reportAt[s.who - kLocalPeerId] = now;
@@ -1214,10 +1747,18 @@ void SetMpHumanProbeReferencePose(addr actor) {
   const addr anim = actor ? actor + 0x3f0 : 0;
   if (s_probeRestAnim.exchange(anim) != anim) s_probeRestReported.store(false);
 }
-void PupRequestLocalPeer(int count, bool samplePose) {
+void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook, bool mixedAppearances) {
+  if (s_localPeer.mixedAppearances != mixedAppearances) {
+    for (int i = 0; i < s_localPeer.joined; ++i) PupForget(kLocalPeerId + i);
+    s_localPeer.joined = 0;
+    s_localPeer.joinedAt = 0;
+  }
   s_localPeer.requested = std::clamp(count, 0, kMpMaxClients);
   s_localPeer.samplePose = samplePose;
+  s_localPeer.mirrorLook = mirrorLook;
+  s_localPeer.mixedAppearances = mixedAppearances;
 }
+bool PupLocalPeerTestActive() { return s_localPeerActive.load(); }
 #endif
 
 // ---------------- API ----------------
@@ -1240,6 +1781,7 @@ void PupSetActive(bool on, int avatar) {
   s_myAvatar = avatar;
 }
 void PupSetHumanBody(int m) { s_humanBody = std::clamp(m, 0, PB_COUNT - 1); }
+void PupPreferSamuels(bool enabled) { s_preferSamuels = enabled; }
 int PupHumanBody() { return s_humanBody; }
 void PupGhost(bool on) {
   s_ghost = on;
@@ -1354,9 +1896,7 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
     if (!ok || !std::isfinite(h.pos[0])) {
       flags |= F_NOBODY;
     } else {
-      const Q wq = QFromRowMatrix(a);
-      h.wq[0] = int16_t(std::lround(wq.x * 32767)), h.wq[1] = int16_t(std::lround(wq.y * 32767));
-      h.wq[2] = int16_t(std::lround(wq.z * 32767)), h.wq[3] = int16_t(std::lround(wq.w * 32767));
+      Q wq = QFromRowMatrix(a);
       h.wt[0] = a[12], h.wt[1] = a[13], h.wt[2] = a[14];
       if (dead) flags |= F_DEAD;
       if (avatar == AV_ALIEN && alienBackstage) flags |= F_HIDDEN;
@@ -1394,9 +1934,18 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
           nb = 0;
         }
       }
+      if (avatar == AV_HUMAN && !dead && (flags & F_POSE)) {
+        V3 origin{}, direction{};
+        const float view = ViewDir(origin, direction)
+            ? std::atan2(direction.y, std::hypot(direction.x, direction.z)) : 0.f;
+        ApplyHumanPitch(view, h.yaw, wq, q, has);
+        flags |= F_HEAD_DELTA;
+      }
+      h.wq[0] = int16_t(std::lround(wq.x * 32767)), h.wq[1] = int16_t(std::lround(wq.y * 32767));
+      h.wq[2] = int16_t(std::lround(wq.z * 32767)), h.wq[3] = int16_t(std::lround(wq.w * 32767));
     }
   }
-  h.flags = flags;
+  h.flags = flags | (avatar == AV_HUMAN && s_preferSamuels ? F_SAMUELS : 0);
   h.nb = uint16_t(nb);
   out.assign(reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + sizeof h);
   if (flags & F_POSE) {
@@ -1451,6 +2000,14 @@ void InstallPuppet() {
   Attach(VA(va::LocoUpdate), nullptr, OnGameTick);               // поток игры, общий замок
   Attach(VA(kMeleeStart), OnMeleeStartEnter, nullptr, false);     // удар только по кнопке
 #ifdef ALIENMOD_DEV_TOOLS
+  // Stage seven of CHARACTER_IK_AND_RAGDOLL. Supply the walking pose before
+  // the engine evaluates its IK targets and builds the final skin palette.
+  constexpr addr ikPass = 0x006a9620, ikSolve = 0x006a7890;
+  uint32_t signature = 0;
+  s_nativeLegHook = ResolveSteam() && SafeRead(VA(ikPass), signature) && signature == 0x8B565351u &&
+      Attach(VA(ikPass), OnAvatarIkPass, [](Invocation&) { s_ikPassSlot = -1; }, false);
+  if (s_nativeLegHook && SafeRead(VA(ikSolve), signature) && signature == 0x83EC8B55u)
+    Attach(VA(ikSolve), ObserveAvatarIk, nullptr, false);
   // Загрузка сохранения из меню может начаться без вызова HardReset.
   if (ResolveNeed("Puppet load probe", {{"LoadSave", va::LoadSave}}))
     Attach(VA(va::LoadSave), [](Invocation&) {

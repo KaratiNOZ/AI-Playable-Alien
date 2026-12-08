@@ -315,8 +315,8 @@ static void WantNone() {
 }
 static addr s_ctl = 0;  // за кого играли в прошлый тик
 static ms_t s_ctlAt = 0;
-void ActHugger(addr e) {
-  if (ForcedRetreatActive()) return;
+void ActHugger(addr e, bool assignedRole) {
+  if ((!assignedRole && ApiNetworkMatchActive()) || ForcedRetreatActive()) return;
   if (e && (!IsPlayableNpc(e) || !HugPlayable(e))) return;
   if (e == hugger) return;
   if (e && camMode == 0 && CamCutsceneActive()) {  // катсцена: камеру не отдаём (camera.cpp)
@@ -359,12 +359,12 @@ void HugOnDtor(addr ch) {  // поток игры, объект ещё цел: �
   CamKillCam(0);
   if (!player) {  // уровень выгружается (Аманды уже нет): камеры не трогаем — игра пересоздаст их сама
     camMode = 0, camWant = 0;
-    ActHugger(0);
+    ActHugger(0, true);
     camWant = 0;
     return;
   }
   if (camMode != 0) CamRestore("facehugger destroyed");
-  ActHugger(0);
+  ActHugger(0, true);
 }
 void HuggerReset() {  // смена уровня: узлы забудутся сами (фабрика создаст новые на их месте), управление — сразу
   WantNone();
@@ -1299,13 +1299,13 @@ static void HuggerTick() {  // 16 мс, под общим замком
     const std::vector<addr> act = ActiveChars();
     if (std::find(act.begin(), act.end(), hugger) == act.end() || !IsPlayableNpc(hugger) || DeathState(hugger) >= 2) {
       Log("facehugger %08X is gone (or dead)", unsigned(hugger));
-      ActHugger(0);
+      ActHugger(0, true);
       return;
     }
   }
   // камеру вернули Аманде (B, Esc, меню) — больше не играем за него
   if (camMode == 0 && camWant == 0 && t - s_ctlAt > 800) {
-    ActHugger(0);
+    ActHugger(0, true);
     return;
   }
   // уровень без Чужого: колесо камеры, B и запасной CamDo — здесь (иначе их делает MainTick Чужого)
@@ -1315,7 +1315,7 @@ static void HuggerTick() {  // 16 мс, под общим замком
     if (camWant && t - camKeyAt > 300) CamDo();
     const bool b = !photo.on && HotK(K_SWAP), bPress = b && !bWas;
     bWas = b;
-    if (bPress && t - camKeyAt > 500 && !MpAvatarLocked()) camWant = 3, camKeyAt = t;
+    if (bPress && t - camKeyAt > 500) ActCamera(3);
   }
   const bool seen = SeenRecently(hugger);
   if (!seen && t - s_ctlAt > 2000 && !hugNoBranch) {

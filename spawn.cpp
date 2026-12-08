@@ -221,13 +221,14 @@ static bool IsSpawnLevel(const char* expected) {
 
 bool MpHumanAvatarMap() {
   const auto level = SpawnLevelName();
-  return _stricmp(level.c_str(), "BSP_Torrens") == 0 || _stricmp(level.c_str(), "SCI_Hub") == 0 ||
-      (s_mpHumansEnabled && _stricmp(level.c_str(), "SCI_HospitalLower") == 0);
+  for (const char* native : {"BSP_Torrens", "HAB_ShoppingCentre", "SCI_AndroidLab", "SCI_Hub", "SOLACE"})
+    if (_stricmp(level.c_str(), native) == 0) return true;
+  return s_mpHumansEnabled && _stricmp(level.c_str(), "SCI_HospitalLower") == 0;
 }
 #ifdef ALIENMOD_DEV_TOOLS
 const char* MpHumanPeerProbeLevel() {
   if (s_mpProbeWanted || s_mpProbeOwnsSlot) return nullptr;
-  for (const char* level : {"BSP_Torrens", "SCI_Hub"}) {
+  for (const char* level : {"BSP_Torrens", "SCI_Hub", "HAB_ShoppingCentre", "SCI_AndroidLab", "SOLACE", "ENG_TowPlatform"}) {
     if (IsSpawnLevel(level)) return level;
   }
   return nullptr;
@@ -312,18 +313,30 @@ static bool RequestMpHumanAction(const SpawnObj& object, size_t slot, uint32_t i
   return ok && accepted != 0;
 }
 
-addr SpawnOrFindMpHuman(size_t slot) {
-  if (slot >= s_mpHumans.size()) return 0;
+addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels, bool* hasDedicated) {
+  if (hasDedicated) *hasDedicated = false;
+  if (slot >= kMpHumanSlots) return 0;
   const auto level = SpawnLevelName();
   if (level.empty()) return 0;
   if (_stricmp(level.c_str(), s_scannedLevel.c_str()) != 0) {
     // Some in-game mission loads replace the world without invoking HardReset.
     ActSpawnScan();
+    if (hasDedicated) *hasDedicated = true;
+    return 0;
+  }
+  if (!s_scanDone && s_scanPct >= 0) {
+    if (hasDedicated) *hasDedicated = true;
     return 0;
   }
   SpawnObj object{};
   uint32_t instance = 0;
-  if (!MpHumanEntity(slot, object, instance)) return 0;
+  const size_t samuels = slot + kMpHumanSlots;
+  if (preferSamuels && MpHumanEntity(samuels, object, instance)) slot = samuels;
+  else if (!MpHumanEntity(slot, object, instance)) {
+    if (preferSamuels || !MpHumanEntity(samuels, object, instance)) return 0;
+    slot = samuels;
+  }
+  if (hasDedicated) *hasDedicated = true;
   auto& request = s_mpHumans[slot];
   const auto active = ActiveChars();
   const ms_t now = NowMs();
@@ -354,7 +367,10 @@ void ReleaseMpHuman(size_t slot) {
 #ifdef ALIENMOD_DEV_TOOLS
   if (slot == 0 && s_mpProbeOwnsSlot) return;
 #endif
-  if (slot < s_mpHumans.size()) s_mpHumans[slot].wanted = false;
+  if (slot < kMpHumanSlots) {
+    s_mpHumans[slot].wanted = false;
+    s_mpHumans[slot + kMpHumanSlots].wanted = false;
+  }
 }
 
 static void MpHumanDespawnTick() {
@@ -643,6 +659,7 @@ void ActSpawnSelect(int i) {
   s_recentUntil = NowMs() + 6000;
 }
 void ActSpawn(bool again) {
+  if (ApiNetworkMatchActive()) return;
   if (s_objs.empty()) return;
   ms_t t = NowMs();
   s_recentUntil = t + 6000;
@@ -780,6 +797,10 @@ static void OnLocoUpdateSpawn(Invocation&) {
   MpHumanSpawnProbeTick();
 #endif
   MpHumanDespawnTick();
+  if (ApiNetworkMatchActive()) {
+    s_spawnQ.clear();
+    s_placeQ.clear();
+  }
   if (!s_spawnQ.empty()) {
     SpawnPend p = s_spawnQ.front();
     s_spawnQ.erase(s_spawnQ.begin());
@@ -848,6 +869,7 @@ static void LabelTick() {
         RememberGroup(o);
         if (o.preview) {
           o.preview = false;
+          if (ApiNetworkMatchActive()) break;
           for (addr e : fresh) Safe([&] {
             const V3 pos = rv3(e + 0x70);
             float fy = pos.y;
@@ -864,6 +886,7 @@ static void LabelTick() {
 
 // ещё один лицехват туда, куда смотрит камера (спавн сущности, из которой уже появлялся лицехват — копия)
 void ActSpawnHugger() {
+  if (ApiNetworkMatchActive()) return;
   if (s_scanPct >= 0) return Say(TR("ищу персонажей уровня — подожди пару секунд", "looking for level characters — wait a couple of seconds"));
   if (!s_scanDone) {
     ActSpawnScan();
@@ -886,6 +909,7 @@ void ActSpawnHugger() {
 // (далёкие авторские точки игра сразу отсекает — персонаж не попадает в активные и имя не узнать).
 // После подписи персонаж убирается далеко, чтобы не мешать. Имя расходится на всю группу.
 void ActSpawnPreview() {
+  if (ApiNetworkMatchActive()) return;
   if (s_scanPct >= 0 || !s_scanDone || s_objs.empty()) return;
   if (ActiveChars().size() + s_spawnQ.size() >= 14) return Say(TR("пул почти полон — автоподписи пропущены", "pool nearly full — auto-labels skipped"));
   std::vector<uint32_t> tried;

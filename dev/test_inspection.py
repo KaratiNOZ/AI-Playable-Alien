@@ -87,7 +87,9 @@ bool IsUnderFurniture(const InspectionPoint& point){return point.kind==kDeskInsp
 const char* InspectionName(const InspectionPoint& point){return point.kind==kDeskInspection?"table":"locker";}
 struct CpuContext{addr eax=0,ecx=0,esi=0,edi=0,ebx=0,eflags=0;};
 struct Invocation{char text[64]{};addr ecx=0,arg[6]{},args[6]{},result=0,ra=0;CpuContext* cpu=nullptr;
- bool skip=false;unsigned skipPop=0;void replaceRet(addr v){result=v;}};
+ bool skip=false;unsigned skipPop=0;
+ addr retval() const{return cpu->eax;}
+ void replaceRet(addr v){result=v;if(cpu)cpu->eax=v;}};
 addr rp(addr a){auto it=memory.find(a);return it==memory.end()?0:it->second;}
 template<class T>T rd(addr a){return T(rp(a));}
 bool Alive(addr a, addr vt){return a && rp(a)==vt;}
@@ -167,17 +169,23 @@ int main() {
  CpuContext roleCpu; inv.cpu=&roleCpu; roleCpu.esi=kRole+4;
  OnLockerRolePick(inv); assert(!roleCpu.eflags);
  roleCpu.esi=kRole; OnLockerRolePick(inv); assert(roleCpu.eflags&0x40);
- roleCpu.esi=kRole; roleCpu.edi=kRole+0x30; roleCpu.eax=0x5000;
+ roleCpu.esi=kRole; roleCpu.edi=kRole+0x30;
+ inv.ecx=kRole+0x94; inv.ra=va::RaCooldownCheck;
  memory[kRole+0x30]=0x9300; memory[0x9318]=0x9400; memory[0x931c]=kRole;
  memory[0x9404]=kLockerJob; memory[0x9408]=kInstance;
  lockerActor=0;
- OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0x5000);
+ OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0);
  lockerActor=actor; memory[0x9408]=kInstance+1;
- OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0x5000);
+ OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0);
  memory[0x9408]=kInstance; memory[0x931c]=kRole+4;
- OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0x5000);
+ OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0);
  memory[0x931c]=kRole;
- OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0x5001);
+ inv.ra=va::RaCooldownCheck+1;
+ OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0);
+ inv.ra=va::RaCooldownCheck; inv.ecx=kRole+0x90;
+ OnInspectionCooldownCheck(inv); assert(roleCpu.eax==0);
+ inv.ecx=kRole+0x94;
+ OnInspectionCooldownCheck(inv); assert(roleCpu.eax==1);
  inv.ecx=0x9200; inv.arg[1]=0xa000; inv.arg[2]=3;
  OnLockerRoleShutdown(inv); assert(inv.skip&&inv.skipPop==12&&memory[0xa004]==7&&memory[0xa024]==3);
  inv.skip=false; memory[kManager+0x424]=0xb000; memory[0xb004]=kRole;

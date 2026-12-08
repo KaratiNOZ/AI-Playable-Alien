@@ -4,7 +4,22 @@
 // Сборка с DevTools: пока открыто меню ImGui (Delete), сообщения окна не трогаем — их получает ImGui через свой WndProc,
 // а до игры их не пускает уже Menu.cpp. Delete (открыть/закрыть меню) и Esc не глушим никогда.
 #include "interceptor.h"
+#include "resolve.h"
 #include "state.h"
+
+static constexpr unsigned kPausePrimaryHeld = 1;
+static constexpr unsigned kPausePrimaryPressed = 2;
+static std::atomic<unsigned> s_pausePrimary{0};
+
+void ResetPauseMenuMouse() { s_pausePrimary = 0; }
+
+static void OnPauseMenuMouse(Invocation& inv) {
+  if (!g_mpPauseMenuOpen) return;
+  // UI mouse dispatch has just read its button mask into AL. Feed it LMB
+  // locally, without marking the button pressed on the shared mouse device.
+  const unsigned primary = s_pausePrimary.fetch_and(kPausePrimaryHeld);
+  inv.cpu->eax = (inv.cpu->eax & ~1u) | unsigned(primary != 0);
+}
 
 // Esc, клавиша меню (Delete, её можно сменить) и Insert, F12 (скриншот Steam) и Print Screen до игры доходят всегда
 static bool PassKey(uint32_t vk) {
@@ -12,18 +27,30 @@ static bool PassKey(uint32_t vk) {
 }
 
 // камера у Чужого или фоторежим — ввод не для Аманды (после Esc — снова для неё, см. EscTick в control.cpp)
-static bool Blocking() { return (camMode != 0 && !g_amandaInput && !g_pausePass) || g_photoOn; }  // на паузе — игре
+static bool Blocking() { return !g_mpPauseMenuOpen && ((camMode != 0 && !g_amandaInput && !g_pausePass) || g_photoOn); }
 bool GameInputBlocked() { return Blocking(); }
+static bool PauseMenuKey(uint32_t vk) {
+  return vk != VK_ESCAPE && (PassKey(vk) || vk == VK_RETURN || vk == VK_BACK || (vk >= VK_LEFT && vk <= VK_DOWN));
+}
 static void OnGetAsyncKeyStateLeave(Invocation& inv) {
+  if (g_mpPauseMenuOpen && InGame(inv.ra) && !PauseMenuKey(inv.arg[0])) {
+    inv.replaceRet(0);
+    return;
+  }
   if (!Blocking() || !InGame(inv.ra) || PassKey(inv.arg[0])) return;
   inv.replaceRet(0);
 }
 
 static void OnGetMessageLeave(Invocation& inv) {  // PeekMessage/GetMessage: MSG* = arg0
   addr ret = inv.retval();
-  if (!Blocking() || g_uiMenuShown || ret == 0 || ret == addr(-1) || !inv.arg[0]) return;
+  if (ret == 0 || ret == addr(-1) || !inv.arg[0]) return;
   addr msg = inv.arg[0];
   uint32_t m = rd<uint32_t>(msg + 4);
+  if (g_mpPauseMenuOpen && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && !PauseMenuKey(rd<uint32_t>(msg + 8))) {
+    wr<uint32_t>(msg + 4, WM_KEYUP);
+    return;
+  }
+  if (!Blocking() || g_uiMenuShown) return;
   bool key = m >= WM_KEYDOWN && m <= WM_SYSKEYUP, mouse = m >= WM_LBUTTONDOWN && m <= 0x20d;
   if (!key && !mouse) return;
   if (key && PassKey(rd<uint32_t>(msg + 8))) return;
@@ -33,6 +60,7 @@ static void OnGetMessageLeave(Invocation& inv) {  // PeekMessage/GetMessage: MSG
 static void OnGetRawInputDataLeave(Invocation& inv) {  // (hRawInput, uiCommand, pData, pcbSize, cbSizeHeader)
   addr data = inv.arg[2];
   // открыто меню: движение мыши до игры не доходит — камера (и фоторежим) стоит, пока крутишь ползунки
+  const bool pauseMenu = g_mpPauseMenuOpen;
   if (g_uiMenuShown && InGame(inv.ra) && data && inv.arg[1] == RID_INPUT && int(inv.retval()) > 0 &&
       rd<uint32_t>(data) == RIM_TYPEMOUSE && !(rd<uint16_t>(data + sizeof(RAWINPUTHEADER)) & MOUSE_MOVE_ABSOLUTE)) {
     wr<int32_t>(data + sizeof(RAWINPUTHEADER) + 12, 0);
@@ -40,14 +68,23 @@ static void OnGetRawInputDataLeave(Invocation& inv) {  // (hRawInput, uiCommand,
   }
   // открыто меню: кнопки и клавиши до Аманды тоже не пускаем (тестер: клик мимо окна меню — Рипли бьёт); ImGui
   // читает сообщения окна, а не Raw Input — ему это не мешает. Колесо в меню — прокрутка меню, не камере
-  if (!Blocking() || inv.arg[1] != RID_INPUT || !data || int(inv.retval()) <= 0) return;
+  if ((!Blocking() && !pauseMenu) || inv.arg[1] != RID_INPUT || !data || int(inv.retval()) <= 0) return;
   uint32_t type = rd<uint32_t>(data);
   addr body = data + sizeof(RAWINPUTHEADER);
   if (type == RIM_TYPEKEYBOARD) {
-    if (PassKey(rd<uint16_t>(body + 6))) return;
-    wr<uint16_t>(body + 2, RI_KEY_BREAK);  // Flags: отпускание
-    wr<uint16_t>(body + 6, 0);             // VKey
+    const uint16_t key = rd<uint16_t>(body + 6);
+    if (pauseMenu ? PauseMenuKey(key) : PassKey(key)) return;
+    wr<uint16_t>(body + 2, rd<uint16_t>(body + 2) | RI_KEY_BREAK);  // Flags: отпускание
+    if (!pauseMenu) wr<uint16_t>(body + 6, 0);  // a held movement key still receives its release
     wr<uint32_t>(body + 8, WM_KEYUP);      // Message
+  } else if (type == RIM_TYPEMOUSE && pauseMenu) {
+    const uint16_t buttons = rd<uint16_t>(body + 4);
+    if (buttons & RI_MOUSE_LEFT_BUTTON_DOWN)
+      s_pausePrimary.fetch_or(kPausePrimaryHeld | kPausePrimaryPressed);
+    if (buttons & RI_MOUSE_LEFT_BUTTON_UP) s_pausePrimary.fetch_and(~kPausePrimaryHeld);
+    // Let the game release a button held before Esc. Presses stay with the menu.
+    wr<uint32_t>(body + 4, buttons & RI_MOUSE_LEFT_BUTTON_UP);
+    wr<uint32_t>(body + 8, 0);
   } else if (type == RIM_TYPEMOUSE) {
     if (!g_uiMenuShown && (rd<uint16_t>(body + 4) & RI_MOUSE_WHEEL)) {
       if (g_photoOn) photoWheel += int16_t(rd<uint16_t>(body + 6));  // фоторежим: колесо — FOV
@@ -98,6 +135,10 @@ void InstallInputBlock() {
   HMODULE u32 = GetModuleHandleW(L"user32.dll");
   auto fn = [&](const char* name) { return addr(GetProcAddress(u32, name)); };
   using Interceptor::Attach;
+  constexpr addr uiMouseButtonRead = 0x0082157e;
+  uint32_t signature = 0;
+  if (ResolveSteam() && SafeRead(VA(uiMouseButtonRead), signature) && signature == 0x456E0F66u)
+    Attach(VA(uiMouseButtonRead), OnPauseMenuMouse, nullptr, false);
   Attach(fn("GetAsyncKeyState"), nullptr, OnGetAsyncKeyStateLeave, false);
   for (const char* n : { "PeekMessageW", "PeekMessageA", "GetMessageW", "GetMessageA" }) Attach(fn(n), nullptr, OnGetMessageLeave, false);
   Attach(fn("GetRawInputData"), nullptr, OnGetRawInputDataLeave, false);

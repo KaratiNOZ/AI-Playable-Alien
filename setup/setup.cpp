@@ -281,6 +281,44 @@ static HRESULT MakeShortcut() {
 #include "operations.h"
 #include "worker.h"
 
+static Report ApplyIntroPreference(const std::wstring& game, bool skip, int language) {
+  Report report;
+  if (!IsGameDir(game)) {
+    report.Add(RES_NO_GAME, std::wstring(T(Text::MissingGame, language)) + L"\r\n" + game);
+    return report;
+  }
+  if (GameRunning()) {
+    report.Add(RES_RUNNING, std::wstring(T(Text::Running, language)) + L"\r\n" + game);
+    return report;
+  }
+  struct Rename { std::wstring from, to; };
+  std::vector<Rename> changes;
+  for (const wchar_t* logo : {L"AMD_IDENT.USM", L"CA_IDENT.USM", L"FOX_IDENT.USM"}) {
+    const auto original = game + L"\\DATA\\UI\\MOVIES\\" + logo;
+    const auto saved = original + L".alienmod-intro.bak";
+    const auto& from = skip ? original : saved;
+    const auto& to = skip ? saved : original;
+    if (Exists(from) && !Exists(to)) changes.push_back({from, to});
+    else if (skip && Exists(from) && Exists(to))
+      report.Add(RES_FAIL, std::wstring(T(Text::FileOperation, language)) + L"\r\n" + from + L"\r\n" + to +
+                           L"\r\n" + SystemError(ERROR_ALREADY_EXISTS, language));
+  }
+  if (report.code != RES_OK) return report;
+  for (size_t i = 0; i < changes.size(); ++i) {
+    if (MoveFileExW(changes[i].from.c_str(), changes[i].to.c_str(), MOVEFILE_WRITE_THROUGH)) continue;
+    const DWORD error = GetLastError();
+    report.Add(error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD ? RES_ACCESS : RES_FAIL,
+               changes[i].from + L"\r\n" + changes[i].to + L"\r\n" + SystemError(error, language));
+    while (i > 0) {
+      --i;
+      if (!MoveFileExW(changes[i].to.c_str(), changes[i].from.c_str(), MOVEFILE_WRITE_THROUGH))
+        report.Add(RES_FAIL, changes[i].to + L"\r\n" + SystemError(GetLastError(), language));
+    }
+    break;
+  }
+  return report;
+}
+
 static std::wstring StatusReport(const std::wstring& path) {
   const bool valid = IsGameDir(path);
   const auto directory = ExeDir();
@@ -351,12 +389,13 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     return !WriteBytes(args[2], bytes.data(), DWORD(bytes.size())) || directory.empty();
   }
   if (action != L"--install" && action != L"--uninstall" && action != L"--verify" &&
-      action != L"--status" && action != L"--play") return RES_FAIL;
+      action != L"--status" && action != L"--play" && action != L"--intro-on" && action != L"--intro-off") return RES_FAIL;
   const Operation operation = action == L"--install" ? Operation::Install :
       action == L"--uninstall" ? Operation::Restore : Operation::Verify;
   unsigned components = Behaviour;
   int language = DefaultLanguage();
   bool managed = false, shortcut = false;
+  int skipIntro = -1;
   std::wstring reportPath, progressPath;
   for (size_t i = 3; i + 1 < args.size(); i += 2) {
     if (args[i] == L"--report") reportPath = args[i + 1];
@@ -365,6 +404,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     if (args[i] == L"--components") components = unsigned(_wtoi(args[i + 1].c_str())) & (Behaviour | Levels);
     if (args[i] == L"--managed") managed = args[i + 1] == L"1";
     if (args[i] == L"--shortcut") shortcut = args[i + 1] == L"1";
+    if (args[i] == L"--skip-intro") skipIntro = args[i + 1] == L"1" ? 1 : 0;
   }
   Report report;
   const auto path = Normalize(args[2]);
@@ -377,12 +417,21 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
   };
   try {
     if (action == L"--status") report.details = StatusReport(path);
-    else if (action == L"--play") report = Launch(path, language);
+    else if (action == L"--intro-on" || action == L"--intro-off")
+      report = ApplyIntroPreference(path, action == L"--intro-on", language);
+    else if (action == L"--play") {
+      if (skipIntro >= 0 && !GameRunning()) {
+        report = ApplyIntroPreference(path, skipIntro != 0, language);
+        if (managed && report.code == RES_ACCESS && !IsElevated())
+          report = Elevated(path, skipIntro ? L"--intro-on" : L"--intro-off", 0, language);
+      }
+      if (report.code == RES_OK) report = Launch(path, language);
+    }
     else {
       report = Perform(path, operation, components, language, progress);
       if (managed && report.code == RES_ACCESS && !IsElevated() && operation != Operation::Verify) {
         progress(Text::Admin, 0);
-        const auto elevated = Elevated(path, operation, components, language);
+        const auto elevated = Elevated(path, action.c_str(), components, language);
         if (elevated.code == RES_OK) report = elevated;
         else report.Add(elevated.code, elevated.details);
       }

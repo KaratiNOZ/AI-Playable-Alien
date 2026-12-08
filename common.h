@@ -64,6 +64,7 @@ enum PhotoPlacementInput : unsigned {
 };
 inline std::atomic<unsigned> g_photoPlacementInput{0};
 inline std::atomic<bool> g_uiKeysBlocked{ false }, g_uiMouseBlocked{ false }, g_uiMenuShown{ false }, g_hotkeysOn{ true };
+inline std::atomic<bool> g_mpPauseMenuOpen{ false };
 inline std::atomic<bool> g_simpleKeys{ true };
 // Esc, пока играешь за Чужого или лицехвата: камера и управление остаются у него, но на время паузы игры ввод идёт
 // игре (меню паузы), а клавиши мода молчат. Снимается, когда игра снова пошла (EscTick в control.cpp).
@@ -94,7 +95,7 @@ inline bool GameFocused() {
   return focused;
 }
 inline bool Down(int vk) {
-  if (!GameFocused() || g_pausePass) return false;
+  if (!GameFocused() || g_pausePass || g_mpPauseMenuOpen) return false;
   if (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON) {
     if (g_uiMouseBlocked) return false;
   } else if (g_uiKeysBlocked) {

@@ -62,8 +62,8 @@ static const char* const kSkinRu[kMpSkinCount] = { "Аманда Рипли", "�
                                                    "Уэйтс", "Аксель", "Хьюз", "Даллас", "Паркер", "Ламберт" };
 static const char* const kSkinEn[kMpSkinCount] = { "Amanda Ripley", "Ellen Ripley", "Ransome", "Ricardo", "Samuels", "Taylor", "Marlow",
                                                    "Waits", "Axel", "Hughes", "Dallas", "Parker", "Lambert" };
-static const char* const kAvatarRu[AV_COUNT] = { "человек", "Чужой", "андроид", "лицехват" };
-static const char* const kAvatarEn[AV_COUNT] = { "a human", "the Alien", "an android", "a facehugger" };
+static const char* const kAvatarRu[AV_COUNT] = { "человек", "Чужой", "андроид", "лицехват", "Наблюдатель" };
+static const char* const kAvatarEn[AV_COUNT] = { "a human", "the Alien", "an android", "a facehugger", "Spectator" };
 const char* MpAvatarName(int a) { return a >= 0 && a < AV_COUNT ? TR(kAvatarRu[a], kAvatarEn[a]) : "?"; }
 // миссии кампании (по уровням, где они идут — standalone.cpp, «Уровни»)
 static const char* const kMissionRu[kMpMissionCount] = {
@@ -167,7 +167,7 @@ enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W
 enum { ACT_ATTACK = 1 };  // W_ACT клиент -> хост: [что]; удар Чужого по кнопке — Чужой-кукла хоста бьёт (puppet.cpp)
 enum { KICK_KICKED = 0, KICK_BANNED = 1, KICK_CLOSED = 2, KICK_FULL = 3 };
 constexpr uint32_t kMagic = 0x504D4941;  // "AIMP"
-constexpr uint8_t kVer = 11;  // readiness and world identity on gameplay traffic
+constexpr uint8_t kVer = 13;  // human heads transmit rotation relative to each rig's rest pose
 constexpr int kChan = 3, kSelfChan = 7;
 constexpr size_t kTrigPerPacket = 300;
 constexpr uint32_t kOutOnThink = 0x8FECEA29u, kOutRefreshed = 0xAAB30B8Fu;  // ShortGuid("on_think"), ShortGuid("refreshed")
@@ -255,7 +255,8 @@ ms_t s_readySentAt = 0;
 bool s_steamOk = false;
 uint64_t s_me = 0;
 std::string s_name;
-int s_skin = 0, s_avatar = AV_ALIEN, s_myChar = 1;  // s_myChar — мой персонаж в выживании 1..9
+int s_skin = 0, s_myChar = 1;  // s_myChar — мой персонаж в выживании 1..9
+std::atomic<int> s_avatar{ AV_ALIEN };
 // хост
 std::vector<Member> s_members;
 std::vector<MpBan> s_bans;
@@ -494,6 +495,7 @@ void LoadCfg() {
   GetPrivateProfileStringW(L"mp", L"bans", L"", bans, 2048, f.c_str());
   Lk l;
   s_skin = std::clamp(int(GetPrivateProfileIntW(L"mp", L"skin", 0, f.c_str())), 0, kMpSkinCount - 1);
+  PupPreferSamuels(s_skin == 4);
   s_peer = wcstoull(b, nullptr, 10);
   s_avatar = std::clamp(int(GetPrivateProfileIntW(L"mp", L"avatar3", AV_ALIEN, f.c_str())), 0, AV_COUNT - 1);
   s_myChar = std::clamp(int(GetPrivateProfileIntW(L"mp", L"my_char", 1, f.c_str())), 1, kMpCharCount);
@@ -598,6 +600,12 @@ bool WorldTraffic(uint8_t type) {
 bool LocalWorldReadyLocked() {
   return s_started && s_localActorReady && s_hostWorld && !s_myLevel.empty() &&
          _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0;
+}
+
+bool ReplayWorldTriggersLocked() {
+  // The towing platform client can stop rendering shortly after world events
+  // start replaying. Keep player state active while isolating the native triggers.
+  return _stricmp(s_myLevel.c_str(), "ENG_TowPlatform") != 0;
 }
 
 MpWorldLink ClientWorldLocked() {
@@ -808,6 +816,8 @@ void MyLevelTick(ms_t now) {
   if (settled != s_settled) {
     s_settled = settled;
     MpLog("world sync %s (level %s)", settled ? "ON" : "off", s_myLevel.empty() ? "-" : s_myLevel.c_str());
+    if (settled && s_role == MP_CLIENT && !ReplayWorldTriggersLocked())
+      MpLog("world trigger replay disabled on %s; player state remains enabled", s_myLevel.c_str());
   }
   static ms_t lastHostStatus = 0;
   if (s_role == MP_HOST && s_lobbyOpen && now - lastHostStatus >= 5000) {
@@ -968,11 +978,18 @@ void AvatarTick() {
     if (s_myLevel.empty()) return;  // ещё грузимся
     if (s_role == MP_CLIENT && _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) != 0) return;  // ещё не на карте хоста
   }
-  if (av == AV_HUMAN) {  // свой человек: если мод держал кого-то — вернуть
-    if (hugger) ActHugger(0);
-    else if (camMode != 0) ActCamera(3);
+  if (av == AV_HUMAN || av == AV_SPECTATOR) {
+    if (hugger) ActHugger(0, true);
+    if (camMode != 0 || camWant) {
+      ActCamera(3, true);
+      return;
+    }
+    if (av == AV_SPECTATOR) {
+      ActPhoto(true);
+      if (!photo.on) return;
+    }
     s_avatarDone = true;
-    MpLog("%s: playing as the human", RoleStr(s_role));
+    MpLog("%s: %s", RoleStr(s_role), av == AV_SPECTATOR ? "spectating" : "playing as the human");
     return;
   }
   if (av == AV_ALIEN) {
@@ -982,8 +999,9 @@ void AvatarTick() {
       return;
     }
     if (npc) {
-      if (hugger) ActHugger(0);
-      ActCamera(2);  // камера за спиной Чужого (CamDo — в потоке игры)
+      if (hugger) ActHugger(0, true);
+      ActSetAi(0, true);
+      ActCamera(2, true);
       return;
     }
   } else {  // андроид или лицехват — ближайший свободный (того, кто изображает другого игрока, не берём)
@@ -995,7 +1013,7 @@ void AvatarTick() {
     }
     for (const HugRow& r : HuggerList())
       if (IsHugger(r.e) == wantHugger && !PupIsBody(r.e)) {
-        ActHugger(r.e);
+        ActHugger(r.e, true);
         return;
       }
   }
@@ -1246,7 +1264,7 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
     case W_TRIG: {
       const size_t k = std::min<size_t>(n, bn / sizeof(WTrig));
       s_recv += uint32_t(k);
-      if (!s_settled) break;  // мы ещё грузимся / не на уровне хоста — не повторяем (выбрасываем)
+      if (!s_settled || !ReplayWorldTriggersLocked()) break;
       for (size_t i = 0; i < k; i++) {
         WTrig w;
         memcpy(&w, body + i * sizeof(WTrig), sizeof w);
@@ -1741,7 +1759,7 @@ void NetTick() {
       MpLog("mission saves: %d of %d (mask %05X)", cnt, kMpMissionCount, unsigned(ms));
     }
   }
-  if (body) {  // своё тело (память игры читается здесь, вне s_mx)
+  if (body && myAvatar != AV_SPECTATOR) {
     std::vector<uint8_t> st;
     if (PupEncodeLocal(myAvatar, me, lvl, st) && bodies)
       for (const WorldPeer& peer : readyPeers) Send(peer.id, W_STATE, st.data(), st.size(), P2P_UNRELIABLE, kChan, peer.link);
@@ -1927,6 +1945,13 @@ bool MpSetDisabled(bool off) {
 }
 int MpRole() { return s_role.load(); }
 int MpState() { return s_state.load(); }
+bool MpSessionInProgress() {
+  if (s_mpDisabled.load() || !s_started) return false;
+  const int role = s_role;
+  return role == MP_HOST ? s_lobbyOpen.load() : role == MP_CLIENT && s_state != MPS_IDLE;
+}
+bool MpSpectating() { return MpSessionInProgress() && s_avatar == AV_SPECTATOR; }
+bool MpCanChangeCameraView() { return MpSessionInProgress() && s_avatar == AV_ALIEN && s_avatarDone; }
 bool MpMatchActive() {
   if (s_mpDisabled.load() || !s_started) return false;
   const int role = s_role;
@@ -2009,6 +2034,22 @@ MpSnap MpSnapshot() {
   for (const JEntry& e : s_jr) s.trig.push_back(e.t);
   return s;
 }
+
+#ifdef ALIENMOD_DEV_TOOLS
+void MpRequestLocalMission(int mission) {
+  Lk l;
+  if (!l.owned || s_lobbyOpen || s_state != MPS_IDLE || s_startReq >= 0 ||
+      mission < 1 || mission > kMpMissionCount) {
+    MpLog("local test: mission request rejected (%d)", mission);
+    return;
+  }
+  s_startMission = mission;
+  s_startDiff = 2;
+  s_startReq = MPM_MISSION;
+  s_startAt = 0;
+  MpLog("local test: requested mission %d without a lobby", mission);
+}
+#endif
 
 void MpCmd(int action, int arg, uint64_t id) {
   if (s_mpDisabled.load() && action != MPA_CLEAR) return;
@@ -2180,6 +2221,7 @@ void MpCmd(int action, int arg, uint64_t id) {
     case MPA_SKIN: {
       Lk l;
       s_skin = std::clamp(arg, 0, kMpSkinCount - 1);
+      PupPreferSamuels(s_skin == 4);
       s_helloNow = true;
       save = true;
       break;
@@ -2188,6 +2230,7 @@ void MpCmd(int action, int arg, uint64_t id) {
     case MPA_SUPPRESS: s_suppress = arg != 0, save = true; break;
     case MPA_AVATAR: {
       Lk l;
+      if (MpSessionInProgress()) break;
       s_avatar = std::clamp(arg, 0, AV_COUNT - 1);
       s_avatarDone = false;  // на этом уровне отдадим нового
       s_helloNow = true;     // хост сразу увидит

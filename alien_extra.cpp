@@ -55,7 +55,7 @@ static void AmandaHideTick() {  // 16 мс, под общим замком
     amandaHidden = false, amandaStay = false;
     return;
   }
-  const bool want = amandaHide != 0 && camMode != 0 && player && CamTarget() && !g_amandaInput;  // и за лицехвата
+  const bool want = !ApiNetworkMatchActive() && amandaHide != 0 && camMode != 0 && player && CamTarget() && !g_amandaInput;
   if (!want) {
     if (amandaHidden) {
       AmandaGoHome("playing as Amanda again");
@@ -88,6 +88,7 @@ static void AmandaHideTick() {  // 16 мс, под общим замком
   TpMove(player, base.x, base.y + (amandaHide == 2 ? kHideDy : -kHideDy), base.z);
 }
 void ActSetAmandaHide(int mode) {
+  if (mode && ApiNetworkMatchActive()) return;
   amandaHide = std::clamp(mode, 0, 2);
   Log("amanda hide mode %d (0 off, 1 under, 2 above)", amandaHide);
 }

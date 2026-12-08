@@ -46,8 +46,12 @@ LEVEL_PACKAGES = {}
 if options.level_packages:
     for package in sorted(options.level_packages.rglob("COMMANDS.PAK")):
         level = package.parent.relative_to(options.level_packages)
+        if level.name.upper() == "WORLD":
+            level = level.parent
         if len(level.parts) == 1 or (len(level.parts) == 2 and level.parts[0].upper() == "DLC"):
             relative = os.path.join("data", "ENV", "PRODUCTION", *level.parts, "WORLD", package.name)
+            if relative in LEVEL_PACKAGES:
+                parser.error("duplicate level package: " + relative)
             LEVEL_PACKAGES[relative] = package
     if not LEVEL_PACKAGES:
         parser.error("--level-packages does not contain staged level packages")

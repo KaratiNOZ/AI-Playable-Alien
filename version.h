@@ -3,8 +3,8 @@
 #pragma once
 #define ALIENMOD_VERSION_MAJOR 0
 #define ALIENMOD_VERSION_MINOR 24
-#define ALIENMOD_VERSION_PATCH 1
-#define ALIENMOD_VERSION_STR "0.24.1-beta"
+#define ALIENMOD_VERSION_PATCH 2
+#define ALIENMOD_VERSION_STR "0.24.2"
 
 // Версия публичного C ABI (alienmod_api.h). additive-only: растёт только при ломающем изменении.
 #define ALIENMOD_API_VERSION 1u

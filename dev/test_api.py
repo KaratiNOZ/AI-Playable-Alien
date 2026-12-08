@@ -10,9 +10,11 @@ api=re.sub(r'^#include[^\n]*\n','',(root/'api.cpp').read_text(encoding='utf-8'),
 header=(root/'alienmod_api.h').read_text(encoding='utf-8')
 version=(root/'version.h').read_text(encoding='utf-8')
 mp=(root/'mp.cpp').read_text(encoding='utf-8')
-gates=mp[mp.index('bool MpMatchActive()'):mp.index('void MpRequestRetreat')]
+photo=(root/'photo.cpp').read_text(encoding='utf-8')
+gates=mp[mp.index('bool MpSessionInProgress()'):mp.index('void MpRequestRetreat')]
 gates+=mp[mp.index('bool MpAlienGameplay()'):mp.index('const char* MpOutName')]
-setdis=mp[mp.index('void MpSetDisabled'):mp.index('int MpRole()')].replace('void MpSetDisabled','void RealMpSetDisabled',1)
+setdis = mp[mp.index('bool MpSetDisabled'):mp.index('int MpRole()')].replace('bool MpSetDisabled', 'bool RealMpSetDisabled', 1)
+time_control = photo[photo.index('static void ApplyTime()'):photo.index('float PhotoTimeLive()')]
 prelude=r'''
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -25,6 +27,9 @@ prelude=r'''
 #include <mutex>
 #include <cassert>
 #include <cstdio>
+#include <cmath>
+#include <type_traits>
+#include <vector>
 using addr=uintptr_t;using ms_t=long long;
 ms_t now=1000;
 ms_t NowMs(){return now;}
@@ -40,12 +45,14 @@ std::atomic<float> g_inspectionProgress{0};
 std::atomic<addr> g_apiNpc{0},g_apiPlayer{0},g_apiLoco{0},g_apiHugger{0};
 std::atomic<int> g_apiNetwork{0};
 bool MpAlienGameplay();
+bool MpMatchActive();
+bool MpSessionInProgress();
 bool mpDisabled=false;int mpRole=0,mpState=0;
 bool MpDisabled(){return mpDisabled;}
 int MpRole(){return mpRole;}
 int MpState(){return mpState;}
 int mpSetDisabledCalls=0;bool mpSetDisabledArg=false;
-void MpSetDisabled(bool off){++mpSetDisabledCalls;mpSetDisabledArg=off;mpDisabled=off;}
+bool MpSetDisabled(bool off){++mpSetDisabledCalls;mpSetDisabledArg=off;const bool prev=mpDisabled;mpDisabled=off;return prev;}
 int actionsSetCalls=0;bool actionsSetArg=false;
 void InspectionSetActions(bool on){++actionsSetCalls;actionsSetArg=on;g_inspectionActions=on;}
 void ApiEvent(uint32_t type,uint32_t a=0,uint32_t b=0,uint32_t c=0,uint32_t d=0,const char* text=nullptr);
@@ -53,7 +60,7 @@ void ApiEvent(uint32_t type,uint32_t a=0,uint32_t b=0,uint32_t c=0,uint32_t d=0,
 mpstub=r'''
 enum{MP_OFF=0,MP_HOST=1,MP_CLIENT=2};
 enum{MPS_IDLE=0,MPS_CONNECTING=1,MPS_CONNECTED=2,MPS_LOST=3};
-enum{AV_HUMAN=0,AV_ALIEN=1};
+enum{AV_HUMAN=0,AV_ALIEN=1,AV_SPECTATOR=4};
 enum{MPA_ROLE=1,MPA_CLEAR=9};
 std::atomic<bool> s_mpDisabled{false};
 std::atomic<int> s_role{MP_OFF},s_state{MPS_IDLE};
@@ -61,9 +68,46 @@ std::atomic<bool> s_lobbyOpen{false};
 bool s_avatarDone=false,s_started=false;
 int s_avatar=AV_ALIEN;
 std::string s_myLevel;
-struct Lk{Lk(){}};
-int mpCmdCalls=0,mpCmdAction=0,mpCmdArg=0;
-void MpCmd(int a,int b,uint64_t){++mpCmdCalls;mpCmdAction=a;mpCmdArg=b;}
+struct Lk{bool owned=true;};
+struct Member{uint64_t id;};
+constexpr int KICK_CLOSED=2;
+std::vector<Member> s_members;
+std::vector<std::pair<uint64_t,int>> s_kickQ;
+std::vector<int> s_lobbyView,s_acceptQ,s_actRelay,s_replayQ,s_sendQ,s_forgetQ,s_hostKeys,s_sentKeys,s_rate;
+int s_memberCount=0,s_startReq=-1,s_startAt=0,s_replayN=0,s_lastTI=0;
+uint64_t s_byeTo=0,s_peer=0;
+bool s_selfReq=false,g_forceRetreatRequested=false;
+int clears=0;
+bool puppetActive=true;
+void PupSetActive(bool on,int){puppetActive=on;}
+void PupClear(const char*){++clears;}
+std::wstring Ini(){return L"Y:\\alien-test-no-config.ini";}
+std::wstring savedRole,savedEnabled;
+BOOL CaptureConfig(const wchar_t*,const wchar_t* key,const wchar_t* data,const wchar_t*){
+ if(std::wstring(key)==L"enabled")savedEnabled=data;
+ else if(std::wstring(key)==L"role")savedRole=data;
+ return TRUE;
+}
+#define WritePrivateProfileStringW CaptureConfig
+'''
+photostub = r'''
+struct { bool on = true, freeze = false; float timeScale = 1.f; } photo;
+bool s_timeSaved = false, s_timeOnWas = false, s_timeFixLogged = false;
+bool s_timeOn = false;
+double s_timeWant = 1, s_timeScaleWas = 1;
+float s_timeMul = 1;
+namespace va { constexpr int TimeScaleOn = 1, TimeScale = 2; }
+int VA(int a) { return a; }
+uint8_t originalTimeFlag = 1;
+double originalTimeScale = 0.75;
+template<class T> T rd(int) {
+ if constexpr (std::is_same_v<T,double>) return originalTimeScale;
+ else return originalTimeFlag;
+}
+template<class T> void wr(int, T value) {
+ if constexpr (std::is_same_v<T,double>) originalTimeScale = value;
+ else originalTimeFlag = value;
+}
 '''
 tests=r'''
 int main(){
@@ -97,9 +141,9 @@ int main(){
  s_avatarDone=true;s_avatar=AV_ALIEN;
  for(bool g:{false,true}){
    s_lobbyOpen=g;
-   AlienModSetNetworkOverride(-1);assert(ApiNetworkEffective()==g);
-   AlienModSetNetworkOverride(0);assert(!ApiNetworkEffective());
-   AlienModSetNetworkOverride(1);assert(ApiNetworkEffective());
+   AlienModSetNetworkOverride(-1);assert(ApiNetworkEffective()==g&&ApiNetworkMatchActive()==g);
+   AlienModSetNetworkOverride(0);assert(!ApiNetworkEffective()&&ApiNetworkMatchActive()==g);
+   AlienModSetNetworkOverride(1);assert(ApiNetworkEffective()&&ApiNetworkMatchActive());
  }
  assert(AlienModSetNetworkOverride(5)==1);
  assert(AlienModSetNetworkOverride(-7)==1);
@@ -138,21 +182,37 @@ int main(){
  assert(AlienModGetState(&st)==1&&std::string(st.level_name)=="TESTLEVEL");
  // настоящие гейты takeover из mp.cpp
  assert(MpMatchActive()&&MpAlienGameplay()&&MpAvatarLocked());
+ assert(MpSessionInProgress()&&MpCanChangeCameraView()&&!MpSpectating());
+ s_avatar=AV_SPECTATOR;
+ assert(MpSpectating()&&!MpCanChangeCameraView());
+ s_avatar=AV_ALIEN;
  s_mpDisabled=true;
  assert(!MpMatchActive()&&!MpAlienGameplay()&&!MpAvatarLocked());
- // настоящий MpSetDisabled: graceful MpCmd(MPA_ROLE, MP_OFF) до флага, повторно не зовёт
- s_mpDisabled=false;mpCmdCalls=0;
- RealMpSetDisabled(true);
- assert(mpCmdCalls==1&&mpCmdAction==MPA_ROLE&&mpCmdArg==MP_OFF&&s_mpDisabled.load());
- RealMpSetDisabled(true);assert(mpCmdCalls==1);
- RealMpSetDisabled(false);assert(!s_mpDisabled.load());
- puts("PASS: public C API layout, ring buffer, overrides and MP takeover gates");
+ s_mpDisabled=false;
+ s_members={{123}};s_memberCount=1;s_startReq=1;s_startAt=100;s_replayN=1;s_replayQ={1};
+ s_acceptQ={1};s_sendQ={1};s_selfReq=true;g_forceRetreatRequested=true;
+ assert(!RealMpSetDisabled(true)&&s_mpDisabled.load());
+ assert(s_role==MP_OFF&&!s_started&&!s_lobbyOpen&&!s_avatarDone&&s_memberCount==0);
+ assert(s_kickQ.size()==1&&s_kickQ.front().first==123&&s_startReq==-1&&s_startAt==0);
+ assert(s_replayN==0&&s_replayQ.empty()&&s_acceptQ.empty()&&s_sendQ.empty());
+ assert(!s_selfReq&&!g_forceRetreatRequested&&!puppetActive&&clears==1&&savedEnabled==L"0"&&savedRole==L"0");
+ assert(RealMpSetDisabled(true)&&clears==1);
+ assert(RealMpSetDisabled(false)&&!s_mpDisabled.load()&&s_role==MP_OFF&&savedEnabled==L"1");
+ s_role=MP_CLIENT;s_state=MPS_CONNECTED;s_peer=234;
+ assert(!RealMpSetDisabled(true)&&s_byeTo==234&&s_state==MPS_IDLE);
+ AlienModSetNetworkOverride(0);
+ photo.freeze=true;ApplyTime();assert(s_timeOn&&originalTimeScale<0.01);
+ AlienModSetNetworkOverride(1);KeepTime();
+ assert(!s_timeOn&&!photo.freeze&&photo.timeScale==1.f&&originalTimeScale==0.75&&originalTimeFlag==1);
+ photo.timeScale=0.5f;ApplyTime();
+ assert(!s_timeOn&&photo.timeScale==1.f&&originalTimeScale==0.75);
+ puts("PASS: public C API, network gates, MP takeover and restoring photo mode time");
 }
 '''
 compiler=Path(os.environ.get('CXX',r'C:\msys64\mingw32\bin\g++.exe'))
 env=dict(os.environ,PATH=str(compiler.parent)+os.pathsep+os.environ.get('PATH',''))
 with tempfile.TemporaryDirectory(prefix='alien-api-test-') as tmp:
     cpp,exe=Path(tmp)/'test.cpp',Path(tmp)/'test.exe'
-    cpp.write_text(prelude+version+header+api+mpstub+gates+setdis+tests,encoding='utf-8')
+    cpp.write_text(prelude+version+header+api+mpstub+gates+setdis+photostub+time_control+tests,encoding='utf-8')
     subprocess.run([str(compiler),'-std=c++17','-O2','-static',str(cpp),'-o',str(exe)],env=env,check=True)
     subprocess.run([str(exe)],check=True)

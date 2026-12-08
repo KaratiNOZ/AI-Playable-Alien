@@ -226,7 +226,7 @@ void PollKeys() {
   wasSave = save;
   wasLoad = load;
   if ((!pressSave && !pressLoad) || (GetAsyncKeyState(VK_SHIFT) & 0x8000)) return;
-  const bool inMatch = MpMatchActive();
+  const bool inMatch = ApiNetworkMatchActive();
   if (!Hot(pressSave ? VK_F5 : VK_F6) || camMode != 0 || g_photoOn || g_uiMenuShown || inMatch) {
     Log("quicksave: blocked key (camera=%d, photo=%d, menu=%d, match=%d)",
         camMode.load(), int(g_photoOn.load()), int(g_uiMenuShown.load()), int(inMatch));
@@ -247,7 +247,7 @@ void Tick(Invocation& inv) {
   if (s_quiesced || s_requested == Operation::Idle) return;
   const Operation request = s_requested;
   s_requested = Operation::Idle;
-  if (NowMs() - s_requestedAt > 700 || camMode != 0 || g_photoOn || g_uiMenuShown || MpMatchActive()) return;
+  if (NowMs() - s_requestedAt > 700 || camMode != 0 || g_photoOn || g_uiMenuShown || ApiNetworkMatchActive()) return;
   const bool pressSave = request == Operation::Save;
   const addr manager = inv.ecx;
   const auto slot = rd<uint8_t>(manager + kCurrent);
@@ -292,10 +292,10 @@ void Tick(Invocation& inv) {
 }
 }  // namespace
 
-bool QuickSaveEnabled() { return s_enabled.load(); }
+bool QuickSaveEnabled() { return s_enabled.load() && !ApiNetworkMatchActive(); }
 
 bool QuickSaveQuiesce() {
-  if (!QuickSaveEnabled()) return true;
+  if (!s_enabled.load()) return true;
   JsLock();
   const bool idle = s_work == Operation::Idle && !s_deadline;
   if (idle) s_quiesced = true;

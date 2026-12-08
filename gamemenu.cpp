@@ -63,6 +63,7 @@ inline addr& MenuLoadLevel = va::MenuLoadLevel;
 }
 enum { FE_MENU = 1, FE_DLC_MAP = 3, FE_DLC_CHAR = 4 };
 constexpr int kPlayPageId = 6;  // frontend.enum.MenuPageId.PLAY_GAME
+constexpr int kPauseLoadGameItemId = 5;  // frontend.enum.MenuItemId.LOAD_GAME in PAUSEMENU.GFX
 
 struct GValue { addr iface; uint32_t type; uint32_t v[2]; uint32_t aux[2]; };
 static_assert(sizeof(GValue) == 24, "GFx::Value — 24 байта");
@@ -232,6 +233,7 @@ int GameState() {
 std::atomic<bool> s_busy{ false };
 std::atomic<DWORD> s_uiTid{ 0 };            // поток интерфейса игры (тот, что зовёт SteamAPI_RunCallbacks)
 std::atomic<bool> s_releaseReq{ false };   // загрузка началась не в потоке интерфейса — тик отпустит объекты меню
+std::atomic<bool> s_pauseBackRequested{ false };
 std::atomic<bool> s_menuUnloading{ false }, s_menuAttached{ false };
 struct Busy {
   bool ok;
@@ -296,6 +298,74 @@ GValue ScreenRoot(addr screen) {
   return ptr ? *reinterpret_cast<const GValue*>(ptr) : GValue{};
 }
 
+void MultiplayerPauseTick(bool active) {
+  // The pause movie can be destroyed on close. Keep only the identity and the
+  // original visibility to restore if multiplayer ends in the same movie.
+  static addr hiddenMovie = 0, hiddenRoot = 0;
+  static bool wasVisible = false;
+  if (!active && !hiddenMovie) {
+    s_pauseBackRequested = false;
+    return;
+  }
+  const addr screen = Overlay("pause_menu");
+  const addr movie = screen ? rp(screen + 8) : 0;
+  const GValue root = ScreenRoot(screen);
+  if (movie != hiddenMovie || root.v[0] != hiddenRoot) hiddenMovie = hiddenRoot = 0;
+  if (!movie || !IsObj(root) || !rd<uint8_t>(screen + 0x28)) return;
+  MovieLock lk(movie);
+  if (!lk.ok) return;
+  GValue menu{};
+  if (!Get(root, "menu", menu) || !IsObj(menu)) {
+    Rel(menu);
+    return;
+  }
+  if (active != bool(hiddenMovie)) {
+    GValue item{}, visible{}, selected{};
+    const GValue id = Int(kPauseLoadGameItemId);
+    if (VSlot<InvokeFn>(menu.iface, 0x18)(
+            menu.iface, menu.v[0], &item, "getItemFromId", &id, 1, IsDObj(menu)) &&
+        Get(item, "visible", visible) && (visible.type & VTC_TypeMask) == VT_Boolean) {
+      if (active) wasVisible = visible.v[0] != 0;
+      if (Set(item, "visible", Bool(!active && wasVisible))) {
+        if (active && Get(menu, "selectedItem", selected) && selected.v[0] == item.v[0])
+          Set(menu, "selectedIndex", Int(0));
+        Call(menu, "invalidateRenderers");
+        Call(menu, "refresh");
+        hiddenMovie = active ? movie : 0;
+        hiddenRoot = active ? root.v[0] : 0;
+        if (active) Log("mp pause: Load Game hidden");
+      }
+    }
+    Rel(selected);
+    Rel(visible);
+    Rel(item);
+  }
+  bool resume = false;
+  if (s_pauseBackRequested.exchange(false) && active) {
+    GValue topLevel{};
+    if (Get(menu, "isTopLevel", topLevel) && (topLevel.type & VTC_TypeMask) == VT_Boolean) {
+      resume = topLevel.v[0] != 0;
+      if (!resume) {
+        const GValue animate = Bool(false);
+        Call(menu, "back", &animate, 1);
+      }
+    }
+    Rel(topLevel);
+  }
+  Rel(menu);
+  if (resume) {
+    // Native resume_game callback dispatches to this method on the pause scene.
+    constexpr addr resumeGame = 0x00805fe0;
+    uint32_t signature = 0;
+    // Skip the relocated address in the first instruction.
+    if (ResolveSteam() && SafeRead(VA(resumeGame) + 5, signature) && signature == 0x4A6CB883u) {
+      using ResumeGameFn = void(__thiscall*)(addr);
+      Fn<ResumeGameFn>(resumeGame)(screen);
+      Log("mp pause: Escape requested native resume");
+    }
+  }
+}
+
 void SetPanelAlpha(const GValue& root, const char* panel, double alpha) {
   GValue clip{};
   if (Get(root, panel, clip)) Set(clip, "alpha", Number(alpha));
@@ -357,6 +427,7 @@ std::string HumanName(const MpSnap& m) {
   return L("Аманда Рипли", "Amanda Ripley");
 }
 std::string RoleName(const MpSnap& m, int avatar, int chr) {
+  if (avatar == AV_SPECTATOR) return MpAvatarName(avatar);
   if (avatar == AV_ALIEN) return L("Чужой", "the Alien");
   if (avatar == AV_ANDROID) return L("рабочий Джо (андроид)", "Working Joe (android)");
   if (avatar == AV_FACEHUGGER) return L("лицехват", "facehugger");
@@ -365,6 +436,8 @@ std::string RoleName(const MpSnap& m, int avatar, int chr) {
 }
 const char* RoleDesc(int avatar) {
   switch (avatar) {
+    case AV_SPECTATOR:
+      return L("Свободная камера без управления персонажем.", "Free camera without controlling a character.");
     case AV_ALIEN:
       return L("ОХОТНИК. Ходит и по вентиляции, слышит шум, убивает одним ударом — ЛКМ. Касанием не убивает: только по кнопке. "
                "Камера за спиной или из головы (V).",
@@ -471,7 +544,7 @@ Want Compute(const MenuKind&, bool withLabels) {
       row(I_CLIENT_MODE, mode);
       row(I_CLIENT_MISSION, std::string(L("Кампания: Миссия ", "Campaign: Mission ")) + std::to_string(mission));
       row(I_CLIENT_DIFF, std::string(L("Сложность: ", "Difficulty: ")) + DifficultyLabel(m.lobbyDiff));
-      row(I_CLIENT_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar));
+      if (!m.started) row(I_CLIENT_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar));
       row(I_CLIENT_START, m.started ? L("Хост начал игру", "The host started the game")
                                     : L("Ожидание запуска хостом", "Waiting for the host to start"), m.status);
     } else {
@@ -526,7 +599,7 @@ Want Compute(const MenuKind&, bool withLabels) {
   w.step[I_MISSION] = mission - 1;
   row(I_DIFF, L("Сложность", "Difficulty"));
   w.step[I_DIFF] = m.lobbyDiff;
-  row(I_ROLE, m.avatar == AV_ALIEN ? L("Роль: Чужой", "Role: Alien") : L("Роль: Аманда", "Role: Amanda"));
+  row(I_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar));
   if (!haveMission) {
     row(I_START, L("Нет сохранения миссии", "Mission save missing"),
         L("Сначала начни эту миссию в одиночной кампании.", "Start this mission in the single-player campaign first."));
@@ -625,7 +698,9 @@ bool OpenPicker(MenuKind& k, Picker what) {  // внутри AS3 (нажатие
     AddCard(as, arr, "MP_H0", L("Аманда Рипли", "Amanda Ripley"), RoleDesc(AV_HUMAN), kChar[0].icon, kChar[0].image);
     AddCard(as, arr, "MP_TAYLOR", L("Тейлор (недоступна)", "Taylor (unavailable)"), unavailable, "", "mp_concept_taylor_v2.dds");
     AddCard(as, arr, "MP_SAMUELS", L("Сэмьюелс (недоступен)", "Samuels (unavailable)"), unavailable, "", "mp_concept_samuels_v2.dds");
+    AddCard(as, arr, "MP_JOE", L("Рабочий Джо (недоступен)", "Working Joe (unavailable)"), unavailable, "", "mp_concept_working_joe.dds");
     AddCard(as, arr, "MP_H1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_concept_alien_v2.dds");
+    AddCard(as, arr, "MP_H4", MpAvatarName(AV_SPECTATOR), RoleDesc(AV_SPECTATOR), "", "");
   } else if (what == PICK_CLIENT) {
     const std::string human = std::string(L("Человек — ", "Human — ")) + HumanName(m);
     const int hc = m.lobbyMode == MPM_SURVIVOR ? m.myChar : m.lobbyMode == MPM_RIPLEY ? 4 : 1;
@@ -634,7 +709,9 @@ bool OpenPicker(MenuKind& k, Picker what) {  // внутри AS3 (нажатие
     if ((m.lobbyRoles >> AV_ALIEN) & 1) AddCard(as, arr, "MP_R1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_concept_alien_v2.dds");
     if ((m.lobbyRoles >> AV_FACEHUGGER) & 1)
       AddCard(as, arr, "MP_R3", L("Лицехват", "Facehugger"), RoleDesc(AV_FACEHUGGER), "", "mp_hugger.dds");
-    if ((m.lobbyRoles >> AV_ANDROID) & 1) AddCard(as, arr, "MP_R2", L("Рабочий Джо", "Working Joe"), RoleDesc(AV_ANDROID), "", "mp_android.dds");
+    if ((m.lobbyRoles >> AV_ANDROID) & 1)
+      AddCard(as, arr, "MP_R2", L("Рабочий Джо", "Working Joe"), RoleDesc(AV_ANDROID), "", "mp_concept_working_joe.dds");
+    AddCard(as, arr, "MP_R4", MpAvatarName(AV_SPECTATOR), RoleDesc(AV_SPECTATOR), "", "");
   } else {
     char id[16];
     for (int c = 1; c <= kMpCharCount; c++) {
@@ -669,8 +746,8 @@ void PickMade(addr screen, const char* id) {
   for (MenuKind& mk : s_menus)
     if (mk.injected && mk.screen == screen) k = &mk;
   if (picker == PICK_HOST) {
-    if (!k || k->roleFadeAt || (strcmp(id, "MP_H0") && strcmp(id, "MP_H1"))) return;
-    MpCmd(MPA_AVATAR, id[4] == '1' ? AV_ALIEN : AV_HUMAN, 0);
+    if (!k || k->roleFadeAt || (strcmp(id, "MP_H0") && strcmp(id, "MP_H1") && strcmp(id, "MP_H4"))) return;
+    MpCmd(MPA_AVATAR, id[4] - '0', 0);
     k->roleFadeIn = false;
     k->roleFadeAt = NowMs();
     Log("game menu: host role picked, returning to lobby");
@@ -781,8 +858,8 @@ void Pressed(MenuKind* k, int id) {  // внутри AS3 — Movie уже наш
     const uint64_t to = ClipboardId();
     if (to && to != m.me) MpCmd(MPA_CONNECT, 0, to);
     else Log("game menu: no Steam ID in the clipboard");
-  } else if (id == I_ROLE) OpenPicker(*k, PICK_HOST);
-  else if (id == I_CLIENT_ROLE && m.role == MP_CLIENT && m.state == MPS_CONNECTED) OpenPicker(*k, PICK_CLIENT);
+  } else if (id == I_ROLE && !m.started) OpenPicker(*k, PICK_HOST);
+  else if (id == I_CLIENT_ROLE && m.role == MP_CLIENT && m.state == MPS_CONNECTED && !m.started) OpenPicker(*k, PICK_CLIENT);
   else if (id == I_START && k->startEnabled) MpCmd(MPA_START, 0, 0);
   else if (id == I_CLOSE) {
     MpCmd(MPA_LOBBY_CLOSE, 0, 0);
@@ -953,6 +1030,8 @@ void MenuTick() {  // поток интерфейса игры, SteamAPI_RunCall
     return;
   }
   const int st = GameState();
+  if (st == 4) MultiplayerPauseTick(g_mpPauseMenuOpen);
+  else s_pauseBackRequested = false;
   if (rel)  // началась загрузка (не из потока интерфейса): свои объекты меню — отпустить сейчас, пока Movie жив
     for (MenuKind& k : s_menus) {
       if (!k.injected && !IsObj(k.menu)) continue;
@@ -1123,6 +1202,7 @@ void InstallPortraits() {
     { MP_CONCEPT_ALIEN, L"MP_CONCEPT_ALIEN_V2.DDS" },
     { MP_CONCEPT_TAYLOR, L"MP_CONCEPT_TAYLOR_V2.DDS" },
     { MP_CONCEPT_SAMUELS, L"MP_CONCEPT_SAMUELS_V2.DDS" },
+    { MP_CONCEPT_WORKING_JOE, L"MP_CONCEPT_WORKING_JOE.DDS" },
   };
   for (const auto& concept : concepts) {
     const HRSRC resource = FindResourceW(self, MAKEINTRESOURCEW(concept.id), MAKEINTRESOURCEW(10)); // RCDATA
@@ -1133,6 +1213,8 @@ void InstallPortraits() {
 }
 
 }  // namespace
+
+void GameMenuPauseBack() { s_pauseBackRequested = true; }
 
 // мультиплеер запускает режим (mp.cpp, StartMode — поток интерфейса, секция интерфейса взята): свои объекты меню отпустить
 // до закрытия экрана. Изнутри слушателя SteamAPI_RunCallbacks перехват FUN_00804f30 не срабатывает (вложенные хуки в
