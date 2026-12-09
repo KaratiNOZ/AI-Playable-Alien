@@ -74,18 +74,23 @@ internal static class Updater
         return File.ReadAllText(Path.Combine(folder, "data", "setup-version.txt")).Trim();
     }
 
+    private static bool IsVerifiedPackage(string folder, string version)
+    {
+        string marker = Path.Combine(folder, Verified);
+        return File.Exists(marker) && File.ReadAllText(marker).Trim() == version &&
+            CurrentPackage(folder) == version;
+    }
+
     private static string FindCached(Version current, bool allowPreview)
     {
         string candidate = null;
         if (!Directory.Exists(Cache)) return candidate;
         foreach (var folder in Directory.EnumerateDirectories(Cache, Prefix + "*"))
         {
-            if (!File.Exists(Path.Combine(folder, Verified))) continue;
-            string package = CurrentPackage(folder);
+            string package = Path.GetFileName(folder).Substring(Prefix.Length);
             Version number = ParseVersion(package);
             if (number == null || number <= current || (!allowPreview && number.Revision == 0) ||
-                Path.GetFileName(folder) != Prefix + package ||
-                File.ReadAllText(Path.Combine(folder, Verified)).Trim() != package) continue;
+                !IsVerifiedPackage(folder, package)) continue;
             current = number;
             candidate = folder;
         }
@@ -182,10 +187,36 @@ internal static class Updater
             if (CurrentPackage(unpacked) != version) throw new IOException("The update ZIP is missing required files or has the wrong version.");
             File.WriteAllText(Path.Combine(unpacked, Verified), version);
             var destination = Path.Combine(Cache, packageName);
-            Directory.Move(unpacked, destination);
-            return destination;
+            return CommitUpdate(unpacked, destination, version);
         }
         finally { Directory.Delete(staging, true); }
+    }
+
+    internal static string CommitUpdate(string unpacked, string destination, string version)
+    {
+        if (IsVerifiedPackage(destination, version)) return destination;
+
+        // Keep the old contents alongside the cache in case they include user settings.
+        string displaced = destination + ".incomplete-" + Guid.NewGuid().ToString("N");
+        bool wasDirectory = Directory.Exists(destination);
+        bool wasFile = !wasDirectory && File.Exists(destination);
+        if (wasDirectory) Directory.Move(destination, displaced);
+        if (wasFile) File.Move(destination, displaced);
+        try
+        {
+            Directory.Move(unpacked, destination);
+        }
+        catch (IOException)
+        {
+            if (IsVerifiedPackage(destination, version)) return destination;
+            if (!Directory.Exists(destination) && !File.Exists(destination))
+            {
+                if (wasDirectory) Directory.Move(displaced, destination);
+                if (wasFile) File.Move(displaced, destination);
+            }
+            throw;
+        }
+        return destination;
     }
 
     internal static void Unpack(string zip, string folder, string packageName)
