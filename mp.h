@@ -30,6 +30,7 @@ constexpr int kMpMaxClients = 4;
 // Сложность 0–4 (новичок … кошмар) — для кампании и «Ностромо»
 // 4 — миссия кампании: сохранение начала миссии MSSVnn (как «Загрузить → миссия» в меню игры), у каждого — своё
 enum { MPM_CAMPAIGN = 0, MPM_RIPLEY = 1, MPM_TWOTEAMS = 2, MPM_SURVIVOR = 3, MPM_MISSION = 4 };
+constexpr bool MpCampaignMode(int mode) { return mode == MPM_CAMPAIGN || mode == MPM_MISSION; }
 constexpr int kMpModeCount = 5, kMpDiffCount = 5, kMpCharCount = 9, kMpMissionCount = 19;
 const char* MpMissionName(int n);  // 1..19: «миссия 6 — госпиталь Сан-Кристобаль»
 const char* MpModeName(int mode);
@@ -47,6 +48,7 @@ struct MpMember {        // игрок в лобби
   int chr = 1;            // человек в выживании: свой персонаж Character1..9
   int pingMs = -1;        // у хоста — пинг до этого клиента
   uint32_t missions = 0;  // у хоста: бит n — у него есть сохранение миссии n (MSSVnn)
+  int skin = 0;          // облик человека в кампании
 };
 struct MpBan { uint64_t id = 0; std::string name; };
 
@@ -87,6 +89,8 @@ struct MpSnap {
 
 // облики человека (кем видит тебя другой игрок); имена — ru/en
 constexpr int kMpSkinCount = 13;
+enum MpCampaignSkin { MP_SKIN_AMANDA = 0, MP_SKIN_SAMUELS = 4, MP_SKIN_TAYLOR = 5 };
+constexpr bool MpNamedCampaignSkin(int skin) { return skin == MP_SKIN_SAMUELS || skin == MP_SKIN_TAYLOR; }
 const char* MpSkinName(int i);
 
 MpSnap MpSnapshot();
@@ -120,6 +124,7 @@ enum MpAction {
   MPA_MISSION = 25,      // хост: arg — миссия кампании 1..19
   MPA_MYCHAR = 26,       // arg — мой персонаж в выживании 1..9
   MPA_INVITE = 27,       // хост: id — друг Steam, которому отправляем приглашение
+  MPA_CAMPAIGN_HUMAN = 28, // arg — человеческий облик кампании, одновременно выбирает AV_HUMAN
 };
 bool MpGameMenuOn();   // gamemenu.cpp: вставлять ли пункт в меню игры
 // в игре по сети играю не человеком и персонажа уже получил — переключиться на Аманду нельзя (B, «вернуть Аманде»)
@@ -138,6 +143,7 @@ void MpSetSurvivorMap(const std::string& id);  // хост: карта выжи�
 void MpCmd(int action, int arg, uint64_t id);
 #ifdef ALIENMOD_DEV_TOOLS
 void MpRequestLocalMission(int mission);
+void MpProxyEnable(bool on);  // dev: соло loopback-лобби (игра — клиент фейкового хоста) для теста синхрона
 #endif
 
 // SteamID64 из того, что вставил игрок: сам ID, ссылка на профиль или код друга (ID аккаунта); 0 — не ID

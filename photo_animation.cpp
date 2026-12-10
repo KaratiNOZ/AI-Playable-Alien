@@ -305,7 +305,7 @@ void Compose(const Bone& parent, const Bone& local, Bone& model) {
   model.rotation = QNorm(QMul(parent.rotation, local.rotation));
   for (int axis = 0; axis < 3; ++axis) {
     model.translation[axis] += parent.translation[axis];
-    model.scale[axis] *= parent.scale[axis];
+    model.scale[axis] = local.scale[axis] * parent.scale[axis];
   }
 }
 }
@@ -411,6 +411,99 @@ static bool SampleSplineAt(const Clip& clip, float time, Bone* tracks) {
   return Safe([&] { sample(object.data(), time, tracks, floats.data()); });
 }
 
+static std::ifstream OpenHumanoidArchiveFile() {
+  wchar_t exe[MAX_PATH]{};
+  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  if (!length || length >= MAX_PATH) return {};
+  return std::ifstream(std::filesystem::path(exe).parent_path() / "DATA" / "GLOBAL" / "ANIMATION.PAK", std::ios::binary);
+}
+
+bool LoadHumanoidFace(bool samuels, FaceClips& out) {
+  auto file = OpenHumanoidArchiveFile();
+  std::unordered_map<std::string, Range> directory;
+  if (!ReadPackDirectory(file, directory)) return false;
+  const auto section = directory.find(std::string(ResidentPrefix) +
+      (samuels ? "3452514884.BIN" : "4172455671.BIN"));
+  if (section == directory.end()) return false;
+  const auto bytes = ReadRange(file, section->second);
+  Packfile pack;
+  if (!pack.Open(AsView(bytes))) return false;
+
+  constexpr int bones = 113;
+  const char* rig = samuels ? "SAMUELS_GP" : "TAYLOR_GP";
+  using FaceSample = std::array<Bone, bones>;
+  const auto samplePose = [&](const Packfile& source, uint32_t binding, FaceSample& pose) {
+    Clip clip;
+    if (!ReadClipBinding(source, binding, rig, bones, clip) || !clip.additive || clip.compressed.empty()) return false;
+    alignas(16) FaceSample tracks{};
+    if (!SampleSplineAt(clip, clip.duration * 0.5f, tracks.data())) return false;
+    for (int i = 0; i < bones; ++i) {
+      const int bone = clip.tracks[i];
+      if (bone < 0) continue;
+      pose[bone] = tracks[i];
+    }
+    return true;
+  };
+  const auto difference = [](const Bone& neutral, const Bone& pose, Bone& delta) {
+    if (!SaneBone(neutral) || !SaneBone(pose)) return 0.f;
+    delta.rotation = QNorm(QMul(QConj(neutral.rotation), pose.rotation));
+    float change = std::hypot(delta.rotation.x, delta.rotation.y, delta.rotation.z);
+    for (int axis = 0; axis < 3; ++axis) {
+      delta.translation[axis] = pose.translation[axis] - neutral.translation[axis];
+      change += std::fabs(delta.translation[axis]);
+    }
+    return change;
+  };
+  FaceSample neutral{}, left{}, right{};
+  if (!samplePose(pack, samuels ? 6 : 2, neutral) || !samplePose(pack, samuels ? 11 : 3, left) ||
+      !samplePose(pack, samuels ? 18 : 13, right)) return false;
+  constexpr int eyelids[]{74, 77, 78, 81};
+  float blinkChange = 0.f;
+  for (size_t i = 0; i < out.blink.size(); ++i) {
+    const int bone = eyelids[i];
+    blinkChange += difference(neutral[bone], i < 2 ? left[bone] : right[bone], out.blink[i]);
+  }
+  const auto loadExpression = [&](FaceExpression expression, const Packfile& source, uint32_t binding) {
+    FaceSample pose{};
+    if (!samplePose(source, binding, pose)) return;
+    const size_t index = size_t(expression);
+    float change = 0.f;
+    for (size_t i = 0; i < FaceJoints.size(); ++i) {
+      const int bone = FaceJoints[i].source;
+      change += difference(neutral[bone], pose[bone], out.expressions[index][i]);
+    }
+    out.expressionReady[index] = change > 0.0001f;
+  };
+  loadExpression(FaceExpression::Curious, pack, samuels ? 9 : 19);
+  loadExpression(FaceExpression::Friendly, pack, 8);
+  loadExpression(FaceExpression::Concerned, pack, samuels ? 2 : 14);
+  FaceSample leftBrow{}, rightBrow{};
+  if (samplePose(pack, samuels ? 4 : 9, leftBrow) && samplePose(pack, samuels ? 19 : 7, rightBrow)) {
+    const size_t index = size_t(FaceExpression::Attentive);
+    float change = 0.f;
+    for (size_t i = 0; i < FaceJoints.size(); ++i) {
+      const int bone = FaceJoints[i].source;
+      if (bone == 57 || bone == 58)
+        change += difference(neutral[bone], leftBrow[bone], out.expressions[index][i]);
+      if (bone == 70 || bone == 71)
+        change += difference(neutral[bone], rightBrow[bone], out.expressions[index][i]);
+    }
+    out.expressionReady[index] = change > 0.0001f;
+  }
+  if (samuels) {
+    const auto streamed = directory.find(std::string(StreamedPrefix) + "2890961941.BIN");
+    if (streamed != directory.end()) {
+      const auto expression = ReadRange(file, streamed->second);
+      Packfile streamedPack;
+      if (streamedPack.Open(AsView(expression))) loadExpression(FaceExpression::Startled, streamedPack, 0);
+    }
+    if (!out.expressionReady[size_t(FaceExpression::Startled)]) loadExpression(FaceExpression::Startled, pack, 20);
+  } else {
+    loadExpression(FaceExpression::Startled, pack, 0);
+  }
+  return blinkChange > 0.0001f;
+}
+
 bool Sample(const Clip& clip, int frame, Pose& local, const Pose* additiveBase) {
   if (clip.frames <= 0) return false;
   frame = std::clamp(frame, 0, clip.frames - 1);
@@ -441,42 +534,48 @@ bool Sample(const Clip& clip, int frame, Pose& local, const Pose* additiveBase) 
   return true;
 }
 
-#ifdef ALIENMOD_DEV_TOOLS
-// These four Havok reference skeletons share the same pelvis and leg chains.
-constexpr int humanoidPelvis = 2;
-constexpr int humanoidLegs[] = {3, 4, 5, 6, 7, 8, 9, 10};
 struct HumanoidRig {
   uint32_t id, bones;
   View name;
+  std::array<int, 4> spine;
+  std::array<std::array<int, 7>, 2> arms;
+  int hips = 1, pelvis = 2;
+  std::array<int, 8> legs{3, 4, 5, 6, 7, 8, 9, 10};
   std::array<int16_t, 256> parents{};
   std::array<Bone, 256> rest{};
   std::array<Bone, 256> modelRest{};
 };
+constexpr std::array<int, 4> maleSpine{11, 14, 15, 16}, femaleSpine{11, 12, 13, 14};
+constexpr std::array<std::array<int, 7>, 2> maleArms{{{17,18,19,20,21,22,23}, {43,44,45,46,47,48,49}}};
+constexpr std::array<std::array<int, 7>, 2> femaleArms{{{15,16,17,18,19,20,21}, {40,41,42,43,44,45,46}}};
+constexpr std::array<std::array<int, 7>, 2> taylorArms{{{15,16,17,18,19,20,21}, {127,128,129,130,131,132,133}}};
 static HumanoidRig s_humanoidRigs[]{
-  {3442653200u, 72, "MALE"},
-  {2259870681u, 68, "FEMALE"},
-  {132373458u, 155, "TAYLOR"},
-  {3214638963u, 158, "SAMUELS"},
+  {3442653200u, 72, "MALE", maleSpine, maleArms},
+  {2259870681u, 68, "FEMALE", femaleSpine, femaleArms},
+  {132373458u, 155, "TAYLOR", femaleSpine, taylorArms},
+  {3214638963u, 158, "SAMUELS", maleSpine, maleArms},
+  {2971063975u, 69, "FEMALEFP", {}, {}, 49, 50, {51, 52, 53, 54, 55, 56, 57, 58}},
 };
 struct HumanoidClip {
   int rig;
   uint32_t section;
   uint32_t binding;
   Clip clip{};
+  float strideSpeed{};
 };
 static HumanoidClip s_humanoidClips[]{
   {2, 1682214697u, WholeSection}, {3, 3240776244u, WholeSection},
   {0, 887851004u, 157}, {0, 887851004u, 506}, {0, 887851004u, 138},
   {0, 887851004u, 578}, {0, 887851004u, 414}, {0, 887851004u, 295},
   {1, 887851004u, 508},
+  // Ripley's third-person crouch idle and the leg cycle from her first-person crouch walk.
+  {1, 887851004u, 508},
+  {4, 1068505302u, 67},
 };
 static_assert(std::size(s_humanoidClips) == size_t(HumanoidMotion::Count));
 
 static bool LoadHumanoidArchive() {
-  wchar_t exe[MAX_PATH]{};
-  const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  if (!length || length >= MAX_PATH) return false;
-  std::ifstream file(std::filesystem::path(exe).parent_path() / "DATA" / "GLOBAL" / "ANIMATION.PAK", std::ios::binary);
+  auto file = OpenHumanoidArchiveFile();
   std::unordered_map<std::string, Range> directory;
   if (!ReadPackDirectory(file, directory)) return false;
   const auto entry = [&](const std::string& path) {
@@ -503,8 +602,8 @@ static bool LoadHumanoidArchive() {
       else Compose(rig.modelRest[parent], rig.rest[i], rig.modelRest[i]);
     }
     for (int i = 0; i < 8; ++i) {
-      const int parent = (i % 4 == 0) ? humanoidPelvis : humanoidLegs[i - 1];
-      if (rig.parents[humanoidLegs[i]] != parent) return false;
+      const int parent = (i % 4 == 0) ? rig.pelvis : rig.legs[i - 1];
+      if (rig.parents[rig.legs[i]] != parent) return false;
     }
   }
   uint32_t loadedSection = 0;
@@ -519,15 +618,118 @@ static bool LoadHumanoidArchive() {
       loadedSection = motion.section;
     }
     const auto& rig = s_humanoidRigs[motion.rig];
-    if (!ReadClipBinding(pack, motion.binding == WholeSection ? 0 : motion.binding, rig.name, rig.bones, motion.clip) ||
+    const uint32_t bindingIndex = motion.binding == WholeSection ? 0 : motion.binding;
+    if (!ReadClipBinding(pack, bindingIndex, rig.name, rig.bones, motion.clip) ||
         motion.clip.additive || motion.clip.duration <= 0.f) return false;
+    if ((motion.rig != 0 && motion.rig != 4) || motion.binding == WholeSection) continue;
+    const auto container = pack.Object("hkaAnimationContainer");
+    const auto bindings = pack.Pointer(container + 0x20);
+    const auto binding = pack.Pointer(bindings + bindingIndex * 4);
+    const auto animation = pack.Pointer(binding + 0xc);
+    const auto ref = pack.Pointer(animation + 0x18);
+    if (!pack.Is(ref, "hkaDefaultAnimatedReferenceFrame")) return false;
+    const auto count = Read<uint32_t>(pack.data, ref + 0x38);
+    if (count < 2 || count > 10000) return false;
+    const auto samples = Sub(pack.data, pack.Pointer(ref + 0x34), count * 16);
+    if (samples.empty()) return false;
+    const auto end = (count - 1) * 16;
+    const float x = Read<float>(samples, end) - Read<float>(samples, 0);
+    const float z = Read<float>(samples, end + 8) - Read<float>(samples, 8);
+    motion.strideSpeed = std::hypot(x, z) / motion.clip.duration;
+    if (!std::isfinite(motion.strideSpeed) || motion.strideSpeed < 0.1f || motion.strideSpeed > 12.f)
+      return false;
   }
   return true;
 }
 
-bool SampleHumanoid(HumanoidMotion motion, float seconds, bool mirror, HumanoidPose& pose) {
+static bool HumanoidArchiveReady() {
   static const bool ready = LoadHumanoidArchive();
-  if (!ready) return false;
+  return ready;
+}
+
+bool LoadHumanoidHandIdle(std::vector<HandIdlePose>& out) {
+  if (!HumanoidArchiveReady()) return false;
+  auto file = OpenHumanoidArchiveFile();
+  std::unordered_map<std::string, Range> directory;
+  if (!ReadPackDirectory(file, directory)) return false;
+  const auto section = directory.find(std::string(ResidentPrefix) + "887851004.BIN");
+  if (section == directory.end()) return false;
+  const auto bytes = ReadRange(file, section->second);
+  Packfile pack;
+  Clip clip;
+  constexpr int bones = 72;
+  const auto& rig = s_humanoidRigs[0];
+  if (!pack.Open(AsView(bytes)) || !ReadClipBinding(pack, 377, rig.name, bones, clip) ||
+      !clip.additive || clip.compressed.empty() || clip.duration <= 0.f || clip.duration > 10.f) return false;
+  constexpr int joints = HandIdleJointsPerSide;
+  std::array<int, 2 * joints> track{};
+  for (int i = 0; i < 2 * joints; ++i) {
+    const int bone = i < joints ? 23 + i : 49 + i - joints;
+    track[i] = int(std::find(clip.tracks.begin(), clip.tracks.begin() + bones, bone) - clip.tracks.begin());
+  }
+  const int count = std::max(1, int(std::lround(clip.duration * 30.f)));
+  std::vector<HandIdlePose> frames(count);
+  std::array<float, 2> movement{};
+  for (int i = 0; i < count; ++i) {
+    alignas(16) std::array<Bone, bones> sample{};
+    if (!SampleSplineAt(clip, float(i) * clip.duration / float(count), sample.data())) return false;
+    for (int j = 0; j < 2 * joints; ++j) {
+      Q& delta = frames[i][j];
+      delta = {0, 0, 0, 1};
+      if (track[j] == bones || !SaneBone(sample[track[j]])) continue;
+      const Q rotation = QNorm(sample[track[j]].rotation);
+      const Q rest = rig.modelRest[clip.tracks[track[j]]].rotation;
+      delta = QNorm(QMul(QMul(rest, rotation), QConj(rest)));
+      movement[j / joints] += std::hypot(delta.x, delta.y, delta.z);
+    }
+  }
+  if (movement[0] + movement[1] < 0.0001f) return false;
+  for (int side = 0; side < 2; ++side) {
+    if (movement[side] >= 0.0001f) continue;
+    for (auto& frame : frames)
+      for (int i = 0; i < joints; ++i) {
+        const Q source = frame[(1 - side) * joints + i];
+        frame[side * joints + i] = {source.x, -source.y, -source.z, source.w};
+      }
+  }
+  out = std::move(frames);
+  return true;
+}
+
+static float FootContact(const HumanoidRig& rig, const Bone* model, int side) {
+  const int ankle = rig.legs[2 + 4 * side], toe = rig.legs[3 + 4 * side];
+  const Bone& root = model[0];
+  const Bone& restRoot = rig.modelRest[0];
+  const auto& restHips = rig.modelRest[rig.hips].translation;
+  float restUp[3], localUp[3], up[3];
+  for (int i = 0; i < 3; ++i) restUp[i] = restHips[i] - restRoot.translation[i];
+  const float length = std::hypot(restUp[0], restUp[1], restUp[2]);
+  if (length < 0.1f) return 0.f;
+  for (float& axis : restUp) axis /= length;
+  QRot(QConj(restRoot.rotation), restUp, localUp);
+  QRot(root.rotation, localUp, up);
+  const auto soleHeight = [&](int joint, float behind) {
+    float restOffset[3], local[3], offset[3];
+    float height = 0.f;
+    for (int i = 0; i < 3; ++i) {
+      restOffset[i] = behind * (rig.modelRest[ankle].translation[i] - rig.modelRest[toe].translation[i]);
+      height += (rig.modelRest[joint].translation[i] + restOffset[i] - restRoot.translation[i]) * restUp[i];
+    }
+    for (int i = 0; i < 3; ++i) restOffset[i] -= height * restUp[i];
+    QRot(QConj(rig.modelRest[joint].rotation), restOffset, local);
+    QRot(model[joint].rotation, local, offset);
+    height = 0.f;
+    for (int i = 0; i < 3; ++i)
+      height += (model[joint].translation[i] + offset[i] - root.translation[i]) * up[i];
+    return height;
+  };
+  const float heel = soleHeight(ankle, 0.35f), tip = soleHeight(toe, 0.f);
+  const float clearance = std::max({std::fabs(heel), std::fabs(tip), std::fabs(heel - tip)});
+  return std::clamp((0.025f - clearance) / 0.015f, 0.f, 1.f);
+}
+
+bool SampleHumanoid(HumanoidMotion motion, float seconds, bool mirror, HumanoidPose& pose) {
+  if (!HumanoidArchiveReady()) return false;
   const auto& spec = s_humanoidClips[size_t(motion)];
   const auto& rig = s_humanoidRigs[spec.rig];
   const Clip& clip = spec.clip;
@@ -551,75 +753,81 @@ bool SampleHumanoid(HumanoidMotion motion, float seconds, bool mirror, HumanoidP
     else Compose(model[parent], locals[i], model[i]);
   }
   pose = {};
-  for (int i = 10; i <= 17; ++i) {
-    const int from = !mirror ? i : i < 14 ? i + 4 : i - 4;
-    const int src = humanoidLegs[from - 10];
-    const int parent = rig.parents[src];
-    if (parent < 0) continue;
+  const bool ripleyWalk = motion == HumanoidMotion::RipleyCrouchWalk;
+  const bool ripleyCrouch = ripleyWalk || motion == HumanoidMotion::RipleyCrouchIdle;
+  const auto localPoseDelta = [&](int named, int bone) {
+    const int parent = rig.parents[bone];
+    if (parent < 0) return;
     const Q parentRest = rig.modelRest[parent].rotation;
-    const Q localDelta = QMul(locals[src].rotation, QConj(rig.rest[src].rotation));
+    const Q localDelta = QMul(locals[bone].rotation, QConj(rig.rest[bone].rotation));
     Q delta = QMul(QMul(parentRest, localDelta), QConj(parentRest));
     if (mirror) delta = {delta.x, -delta.y, -delta.z, delta.w};
-    pose.rotation[i] = QNorm(delta);
-    pose.has[i] = true;
+    pose.rotation[named] = QNorm(delta);
+    pose.has[named] = true;
+  };
+  for (int i = 10; i <= 17; ++i) {
+    const int from = !mirror ? i : i < 14 ? i + 4 : i - 4;
+    localPoseDelta(i, rig.legs[from - 10]);
   }
-  constexpr int hips = 1;
-  // The resident walk/run clips use the MALE rig. The arm lists follow
-  // shoulder, upper arm, roll, forearm, two rolls and hand in kNames order.
-  if (spec.rig == 0) {
-    constexpr int spine[]{11, 14, 15, 16};
-    constexpr int arms[2][7]{{17,18,19,20,21,22,23}, {43,44,45,46,47,48,49}};
-    const auto sampleUpper = [&](int named, int bone) {
-      Q delta = QMul(model[bone].rotation, QConj(rig.modelRest[bone].rotation));
-      if (mirror) delta = {delta.x, -delta.y, -delta.z, delta.w};
-      pose.rotation[named] = QNorm(delta);
-      pose.has[named] = true;
-    };
-    for (int i = 0; i < 4; ++i) sampleUpper(2+i, spine[i]);
+  const int hips = rig.hips;
+  // Model-space deltas also follow each character's own idle clip.
+  const auto sampleUpper = [&](int named, int bone) {
+    if (ripleyCrouch) return localPoseDelta(named, bone);
+    Q delta = QMul(model[bone].rotation, QConj(rig.modelRest[bone].rotation));
+    if (mirror) delta = {delta.x, -delta.y, -delta.z, delta.w};
+    pose.rotation[named] = QNorm(delta);
+    pose.has[named] = true;
+  };
+  if (ripleyCrouch) {
+    localPoseDelta(0, rig.hips);
+    localPoseDelta(1, rig.pelvis);
+  }
+  // The first-person arms follow the camera. Use the third-person stance
+  // for the upper body of the walking avatar.
+  if (!ripleyWalk) {
+    for (int i = 0; i < 4; ++i) sampleUpper(2+i, rig.spine[i]);
     for (int side = 0; side < 2; ++side)
       for (int i = 0; i < 7; ++i)
-        sampleUpper(18+side*7+i, arms[mirror ? 1-side : side][i]);
-    pose.upperWeight = 1.f;
+        sampleUpper(18+side*7+i, rig.arms[mirror ? 1-side : side][i]);
   }
-  for (int side = 0; side < 2; ++side) {
-    const int foot = humanoidLegs[2 + 4 * (mirror ? 1 - side : side)];
-    for (int axis = 0; axis < 3; ++axis)
-      pose.ankles[side][axis] = model[foot].translation[axis] - model[hips].translation[axis];
-    if (mirror) pose.ankles[side][0] *= -1.f;
+  pose.upperWeight = 1.f;
+  for (int side = 0; side < 2; ++side)
+    pose.footContact[side] = FootContact(rig, model.data(), mirror ? 1 - side : side);
+  if (motion == HumanoidMotion::Crouch || ripleyCrouch) {
+    // The animation bank uses a rig-specific up axis and may bake height into
+    // the legs. Measure pelvis height above both ankles in that rig's space.
+    const int left = rig.legs[2], right = rig.legs[6];
+    const auto heightVector = [&](const Bone* bones, float (&v)[3]) {
+      for (int i = 0; i < 3; ++i)
+        v[i] = bones[hips].translation[i] -
+            0.5f * (bones[left].translation[i] + bones[right].translation[i]);
+    };
+    float restHeight[3], crouchHeight[3];
+    heightVector(rig.modelRest.data(), restHeight);
+    heightVector(model.data(), crouchHeight);
+    const float length = std::hypot(restHeight[0], restHeight[1], restHeight[2]);
+    pose.hipsHeight = -0.28f;
+    if (length >= 0.1f) {
+      for (float& axis : restHeight) axis /= length;
+      float localUp[3], poseUp[3];
+      QRot(QConj(rig.modelRest[0].rotation), restHeight, localUp);
+      QRot(model[0].rotation, localUp, poseUp);
+      float height = 0.f;
+      for (int i = 0; i < 3; ++i) height += crouchHeight[i] * poseUp[i];
+      pose.hipsHeight = std::clamp(height - length, -0.55f, -0.18f);
+    }
   }
-  if (motion == HumanoidMotion::Crouch)
-    pose.hipsHeight = std::clamp(model[hips].translation[1] - rig.modelRest[hips].translation[1], -.55f, 0.f);
   return true;
 }
 
 float HumanoidStrideSpeed(HumanoidMotion motion) {
-  static std::array<float, size_t(HumanoidMotion::Count)> cache{};
-  auto& speed = cache[size_t(motion)];
-  if (speed != 0.f) return speed;
-  HumanoidPose previous{}, next{};
-  if (!SampleHumanoid(motion, 0.f, false, previous)) return 0.f;
-  const float duration = s_humanoidClips[size_t(motion)].clip.duration;
-  const Q firstArm = previous.rotation[19];
-  float minArmDot = 1.f;
-  const int axis = motion == HumanoidMotion::Strafe || motion == HumanoidMotion::RunStrafe ? 0 : 2;
-  float travel = 0.f;
-  constexpr int intervals = 24;
-  for (int i = 1; i <= intervals; ++i) {
-    if (!SampleHumanoid(motion, duration * i / intervals, false, next)) return 0.f;
-    const Q arm = next.rotation[19];
-    minArmDot = std::min(minArmDot, std::fabs(firstArm.x*arm.x + firstArm.y*arm.y + firstArm.z*arm.z + firstArm.w*arm.w));
-    const auto& a = previous.ankles;
-    const auto& b = next.ankles;
-    const int foot = a[1][1] + b[1][1] < a[0][1] + b[0][1] ? 1 : 0;
-    travel += b[foot][axis] - a[foot][axis];
-    previous = next;
-  }
-  speed = std::fabs(travel) / duration;
-  Log("mp local peer: clip %d stride %.3f m in %.3f s, upper arm excursion %.1f deg",
-      int(motion), std::fabs(travel), duration, 114.59156f * std::acos(minArmDot));
-  return speed;
+  return HumanoidArchiveReady() ? s_humanoidClips[size_t(motion)].strideSpeed : 0.f;
 }
-#endif
+
+float HumanoidLoopDuration(HumanoidMotion motion) {
+  if (!HumanoidArchiveReady()) return 0.f;
+  return s_humanoidClips[size_t(motion)].clip.duration;
+}
 
 void ToLocal(const Bone* model, Pose& local) {
   for (int i = 0; i < BoneCount; ++i) {

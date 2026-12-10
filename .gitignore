@@ -10,3 +10,6 @@ build*/
 live/
 __pycache__/
 *.pyc
+/data/no-intro/
+/data/ENV/PRODUCTION/
+/data/avatar-levels.tsv

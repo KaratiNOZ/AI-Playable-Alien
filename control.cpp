@@ -879,11 +879,41 @@ static void TestDriverTick() {
     } else if (cmd == "mp-peer") {
       std::string value;
       ls >> value;
-      const bool duo = value == "duo";
+      const bool ripley = value == "duo-ripley";
+      const bool nativeDrive = value == "duo-native";
+      const bool wireDrive = value == "duo-wire";
+      const bool duo = value == "duo" || ripley || nativeDrive || wireDrive;
       if (value == "on" || value == "off" || value == "pose" || value == "four" || value == "look" || duo)
         PupRequestLocalPeer(value == "off" ? 0 : value == "four" ? kMpMaxClients : duo ? 2 : 1,
-                            value == "pose" || value == "four" || value == "look" || duo, value == "look", duo);
-      else Log("test-cmd: mp-peer expects on, off, pose, four, look or duo");
+                            value == "pose" || value == "four" || value == "look" || (duo && !nativeDrive && !wireDrive),
+                            value == "look", duo, ripley, nativeDrive, wireDrive);
+      else Log("test-cmd: mp-peer expects on, off, pose, four, look, duo, duo-ripley, duo-native or duo-wire");
+    } else if (cmd == "mp-calibrate") {
+      std::string mode;
+      ls >> mode;
+      if (mode == "on" || mode == "off") PupCalibrateLocalPeers(mode == "on");
+      else if (mode == "pitch") {
+        float degrees = 0.f;
+        if (ls >> degrees) PupSetEyeCalibrationPitch(degrees);
+      }
+      else if (mode == "left" || mode == "right" || mode == "up" || mode == "down" || mode == "read")
+        PupMarkEyeCalibration(mode);
+      else Log("test-cmd: mp-calibrate expects on, off, pitch, left, right, up, down or read");
+    } else if (cmd == "mp-native-check") {
+      std::string mode;
+      ls >> mode;
+      if (mode == "toggle") PupToggleLocalPeerCrouch();
+      else if (mode == "gaze") PupCheckNativePeerGaze();
+      else if (mode == "face") PupCheckNativePeerFace();
+      else if (mode == "threat") PupCheckNativePeerThreat();
+      else if (mode == "duck" || mode == "crouch" || mode == "walk" || mode == "run")
+        PupCheckNativePeerMovement(mode == "duck" ? -1 : mode == "crouch" ? 0 : mode == "walk" ? 1 : 3);
+      else Log("test-cmd: mp-native-check expects toggle, gaze, face, threat, duck, crouch, walk or run");
+    } else if (cmd == "mp-proxy") {
+      std::string value;
+      ls >> value;
+      if (value == "on" || value == "off") MpProxyEnable(value == "on");
+      else Log("test-cmd: mp-proxy expects on or off");
     } else {
       Log("test-cmd: unknown '%s'", line.c_str());
     }
@@ -1248,9 +1278,10 @@ static void EscTick() {
   // Down на паузе молчит — Esc читаем напрямую (при переназначении клавиш Esc — только отмена)
   const bool esc = GameFocused() && !g_rebinding && !g_uiKeysBlocked && (GetAsyncKeyState(VK_ESCAPE) & 0x8000), press = esc && !was;
   was = esc;
+  const bool mapBack = press && GameMenuMapBack();
   if (!g_mpPauseMenuOpen) mpBackArmed = false;
   else if (!esc) mpBackArmed = true;
-  else if (press && mpBackArmed) GameMenuPauseBack();
+  else if (press && mpBackArmed && !mapBack) GameMenuPauseBack();
 #ifdef ALIENMOD_DEV_TOOLS
   static uint32_t lastPauseRequested = 0, lastPauseApplied = 0;
   Safe([&] {
@@ -1264,6 +1295,7 @@ static void EscTick() {
     }
   });
 #endif
+  if (mapBack) return;
   const bool playing = (camMode != 0 || camWant == 1 || camWant == 2) && !photo.on;  // фоторежим Esc не трогает (выход — F9)
   if (s_escState && !playing) return EscEnd("camera is not on the alien any more");
   switch (s_escState) {

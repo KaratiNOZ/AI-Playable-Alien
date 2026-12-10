@@ -5,6 +5,13 @@
 
 constexpr size_t kMpUnreliableLimit = 1200;
 constexpr size_t kMpEnvelopeBytes = 8;
+constexpr size_t kMpStateHeaderBytes = 92;  // sizeof(WState) in puppet.cpp; minimum NPC/STATE frame
+constexpr uint64_t kMpHostAlienId = UINT64_MAX;
+// NPC sync: bit 62 distinguishes replicated AI characters from SteamID64 players (<2^60),
+// the ghost (1) and the host Alien (UINT64_MAX). The low 64 bits carry {ent,inst}.
+constexpr uint64_t kMpNpcIdBit = 1ull << 62;
+inline bool MpIsNpcId(uint64_t who) { return (who & kMpNpcIdBit) != 0 && who != kMpHostAlienId; }
+inline uint64_t MpNpcId(uint32_t ent, uint32_t inst) { return kMpNpcIdBit | (uint64_t(ent) << 32) | inst; }
 
 // Each gameplay packet belongs to one host world and one loading of it by the client.
 struct MpWorldLink {

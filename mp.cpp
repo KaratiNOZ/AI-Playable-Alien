@@ -164,12 +164,12 @@ struct WTrig { uint32_t ent, inst, out; float delay; };
 struct WRetreat { uint64_t target; uint16_t level; };
 #pragma pack(pop)
 enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W_FORGET = 7, W_LOBBY = 8,
-       W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13,
-       W_MISSION_REQUEST = 15, W_MISSION_PART = 16 };
+       W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13, W_AI_ALIEN = 14,
+       W_MISSION_REQUEST = 15, W_MISSION_PART = 16, W_NPC = 17 };
 enum { ACT_ATTACK = 1 };  // W_ACT клиент -> хост: [что]; удар Чужого по кнопке — Чужой-кукла хоста бьёт (puppet.cpp)
 enum { KICK_KICKED = 0, KICK_BANNED = 1, KICK_CLOSED = 2, KICK_FULL = 3 };
 constexpr uint32_t kMagic = 0x504D4941;  // "AIMP"
-constexpr uint8_t kVer = 14;  // clients can request missing mission checkpoints
+constexpr uint8_t kVer = 17;  // camera gaze in human STATE
 constexpr int kChan = 3, kSelfChan = 7;
 constexpr size_t kTrigPerPacket = 300;
 constexpr uint32_t kOutOnThink = 0x8FECEA29u, kOutRefreshed = 0xAAB30B8Fu;  // ShortGuid("on_think"), ShortGuid("refreshed")
@@ -217,8 +217,6 @@ constexpr ms_t kSettleMs = 10000;
 std::atomic<bool> s_lobbyOpen{ false }, s_started{ false };  // хост: лобби открыто; игра идёт (у хоста и у клиента)
 uint64_t s_inviteTo = 0;  // под s_mx, отправляет сетевой поток
 std::atomic<int> s_memberCount{ 0 };
-std::atomic<addr> s_lastTI{ 0 };     // TriggerInfo последнего живого вызова (куча, пул — у вызовов разный)
-std::atomic<ms_t> s_lastTIAt{ 0 };   // повтор берёт только свежий: после смены уровня старый может быть освобождён
 std::atomic<int> s_replayN{ 0 };
 std::atomic<bool> s_stop{ false };
 // сторож зависаний: главный поток игры тикает здесь каждый кадр; не тикал 25 с — сетевой поток снимет его стек в лог
@@ -234,7 +232,7 @@ struct K3H {
   size_t operator()(const K3& k) const { return size_t(k.a * 0x9E3779B1u ^ (k.b + 0x7F4A7C15u) * 0x85EBCA77u ^ k.c * 0xC2B2AE3Du); }
 };
 struct JEntry { MpTrig t; };
-struct Replay { WTrig w; };
+struct Replay { WTrig w; ms_t queuedAt; };
 struct QItem { WTrig w; ms_t at; };
 struct Rate { ms_t t0, t10, t60; uint32_t n, n10, n60; bool noisy; };
 struct Member {
@@ -408,6 +406,8 @@ uint64_t NextWorldToken() {  // s_mx
 
 void ResetWorldTrafficLocked() {
   s_settled = false;
+  PupCaptureHostAlien(false);
+  PupCaptureNpcs(false);
   s_replayQ.clear();
   s_replayN = 0;
   s_sendQ.clear();
@@ -511,7 +511,7 @@ void LoadCfg() {
   GetPrivateProfileStringW(L"mp", L"bans", L"", bans, 2048, f.c_str());
   Lk l;
   s_skin = std::clamp(int(GetPrivateProfileIntW(L"mp", L"skin", 0, f.c_str())), 0, kMpSkinCount - 1);
-  PupPreferSamuels(s_skin == 4);
+  PupPreferSamuels(s_skin == MP_SKIN_SAMUELS);
   s_peer = wcstoull(b, nullptr, 10);
   s_avatar = std::clamp(int(GetPrivateProfileIntW(L"mp", L"avatar3", AV_ALIEN, f.c_str())), 0, AV_COUNT - 1);
   s_myChar = std::clamp(int(GetPrivateProfileIntW(L"mp", L"my_char", 1, f.c_str())), 1, kMpCharCount);
@@ -610,12 +610,19 @@ bool SteamFind() {  // сетевой поток
 }
 
 bool WorldTraffic(uint8_t type) {
-  return type == W_STATE || type == W_TRIG || type == W_FORGET || type == W_ACT || type == W_RETREAT;
+  return type == W_STATE || type == W_AI_ALIEN || type == W_NPC || type == W_TRIG || type == W_FORGET || type == W_ACT || type == W_RETREAT;
 }
 
 bool LocalWorldReadyLocked() {
   return s_started && s_localActorReady && s_hostWorld && !s_myLevel.empty() &&
          _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0;
+}
+
+bool AlienAssignedLocked() {
+  if (s_avatar == AV_ALIEN) return true;
+  const auto playsAlien = [](const auto& member) { return member.avatar == AV_ALIEN; };
+  if (s_role == MP_HOST) return std::any_of(s_members.begin(), s_members.end(), playsAlien);
+  return std::any_of(s_lobbyView.begin(), s_lobbyView.end(), playsAlien);
 }
 
 bool ReplayWorldTriggersLocked() {
@@ -693,16 +700,18 @@ std::vector<uint8_t> LobbyPacketLocked() {
   b.push_back(uint8_t(lvl.size()));
   b.insert(b.end(), lvl.begin(), lvl.end());
   b.push_back(uint8_t(s_members.size() + 1));
-  auto put = [&](uint64_t id, int avatar, int chr, const std::string& nm) {
+  auto put = [&](uint64_t id, int avatar, int chr, int skin, const std::string& nm) {
     for (int i = 0; i < 8; i++) b.push_back(uint8_t(id >> (8 * i)));
     b.push_back(uint8_t(avatar));
-    b.push_back(uint8_t(chr));
+    // Survivor character IDs keep their original wire value.
+    const bool named = (avatar & 0x7f) == AV_HUMAN && MpCampaignMode(s_lobbyMode) && MpNamedCampaignSkin(skin);
+    b.push_back(uint8_t(chr | (named ? skin << 4 : 0)));
     const std::string n = nm.substr(0, 63);
     b.push_back(uint8_t(n.size()));
     b.insert(b.end(), n.begin(), n.end());
   };
-  put(s_me, 0x80 | s_avatar, s_myChar, s_name);  // первый — хост (бит 0x80), за кого играет — младшие биты
-  for (const Member& m : s_members) put(m.id, m.avatar, m.chr, m.name);
+  put(s_me, 0x80 | s_avatar, s_myChar, s_skin, s_name);  // первый — хост (бит 0x80)
+  for (const Member& m : s_members) put(m.id, m.avatar, m.chr, m.skin, m.name);
   return b;
 }
 
@@ -929,7 +938,7 @@ void JournalAdd(const WTrig& w, bool remote, const std::string& kind) {  // по
 }
 void QueueReplay(const WTrig& w) {  // под s_mx
   if (s_replayQ.size() >= kReplayCap) return;
-  s_replayQ.push_back({ w });
+  s_replayQ.push_back({ w, NowMs() });
   s_replayN = int(s_replayQ.size());
 }
 
@@ -960,7 +969,6 @@ void OnTrigEnter(Invocation& inv) {
   if (!SafeRead(inv.arg[1], output)) return;
   if (output == kMpAvatarSpawnOut || output == kMpAvatarDespawnOut) return;
   const addr ecx = inv.ecx, ti = rp(inv.arg[2]);
-  if (ti) s_lastTI = ti, s_lastTIAt = NowMs();
   const int role = s_role;
   const bool host = role == MP_HOST && s_lobbyOpen && s_started && s_memberCount > 0 && s_settled;
   const bool sup = role == MP_CLIENT && s_state == MPS_CONNECTED && s_started && s_suppress && s_settled;
@@ -1036,7 +1044,73 @@ void OnTrigEnter(Invocation& inv) {
   }
   if (host && !noisy && s_sendQ.size() < kSendCap) s_sendQ.push_back({ w, now });
 }
-void OnTrigLeave(Invocation&) {}  // только чтобы у вызовов был кадр (ActiveDepth)
+void OnTrigLeave(Invocation& inv) {
+  if (s_mpDisabled || !s_localActorReady || s_replayN.load() <= 0 ||
+      Interceptor::ActiveDepth(VA(va::CallTriggers)) > 0) return;
+  // The caller still owns this context until it resumes after the native call.
+  // A recent pointer retained from another callback can already be in the pool.
+  addr ti = 0;
+  if (!SafeRead(inv.arg[2], ti) || !ti) return;
+  static thread_local ms_t nextReplay = 0;
+  const ms_t now = NowMs();
+  if (now < nextReplay) return;
+  const addr manager = rp(VA(va::EntityManagerPtr));
+  if (!manager) return;
+  Replay pending{};
+  {
+    Lk lock;
+    if (!lock.owned) return;
+    if (s_role == MP_CLIENT && (!s_settled || !ReplayWorldTriggersLocked())) return;
+    while (!s_replayQ.empty() && now > s_replayQ.front().queuedAt + 1000) {
+      s_replayQ.pop_front();
+      ++s_missed;
+    }
+    if (s_replayQ.empty()) {
+      s_replayN = 0;
+      return;
+    }
+    pending = s_replayQ.front();
+    s_replayQ.pop_front();
+    s_replayN = int(s_replayQ.size());
+  }
+  nextReplay = now + 12;
+  const WTrig& w = pending.w;
+  const uint32_t key[]{ w.ent, w.inst };
+  addr handle = 0;
+  Fn<FindEntityFn>(va::FindEntity)(manager, &handle, key);
+  const addr entity = handle ? rp(handle + 0xc) : 0;
+  const addr iface = entity ? IfaceOf(entity) : 0;
+  bool replayed = false;
+  if (iface) {
+    addr ref = handle;
+    uint32_t output = w.out;
+    replayed = Safe([&] {
+      Fn<CallTriggersFn>(va::CallTriggers)(iface, addr(&ref), addr(&output), addr(&ti), double(w.delay));
+    });
+  }
+  if (handle) ReleaseRef(handle);
+  Lk lock;
+  if (replayed) ++s_replayed;
+  else if (!s_missed++)
+    Log("mp: replay — entity %08X:%08X output %08X unavailable", unsigned(w.ent), unsigned(w.inst), unsigned(w.out));
+}
+
+void RestoreUnclaimedAlienAi() {
+  if (!npc || aiMode == 2 || !s_started || !s_settled) return;
+  {
+    Lk l;
+    if (!l.owned || s_myLevel.empty() || AlienAssignedLocked()) return;
+    if (s_role == MP_HOST) {
+      // The host runs the unclaimed Alien even before a client joins.
+      if (!s_lobbyOpen) return;
+    } else if (s_role == MP_CLIENT && s_state == MPS_CONNECTED) {
+      if (_stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) != 0 || s_lobbyView.size() < 2) return;
+    } else {
+      return;
+    }
+  }
+  if (!PupIsBody(npc)) ActSetAi(2, true);
+}
 
 // игра началась и уровень загружен — отдать игроку (клиенту или хосту) выбранного персонажа (поток игры, общий замок)
 void AvatarTick() {
@@ -1099,9 +1173,10 @@ void AvatarTick() {
   }
 }
 
-void OnGameTick(Invocation&) {  // LocoUpdate: поток игры — персонаж клиента, повтор выходов
+void OnGameTick(Invocation&) {  // LocoUpdate: поток игры — персонаж клиента
   if (s_mpDisabled.load()) return;
   AvatarTick();
+  RestoreUnclaimedAlienAi();
   if (s_started && s_avatarDone) {
     const addr game = rp(rp(VA(va::GameGlobals)) + 0x48);
     const int st = game ? rd<int>(game + 8) : 0;
@@ -1109,47 +1184,6 @@ void OnGameTick(Invocation&) {  // LocoUpdate: поток игры — перс�
   } else {
     s_localActorReady = false;
   }
-  if (!s_localActorReady || s_replayN.load() <= 0) return;
-  if (NowMs() - s_lastTIAt.load() > 500) return;  // свежего TriggerInfo нет (уровень грузится) — подождём
-  std::vector<Replay> batch;
-  {
-    Lk l;
-    while (!s_replayQ.empty() && batch.size() < 64) {
-      batch.push_back(s_replayQ.front());
-      s_replayQ.pop_front();
-    }
-    s_replayN = int(s_replayQ.size());
-  }
-  const addr em = rp(VA(va::EntityManagerPtr));
-  uint32_t done = 0, miss = 0;
-  const Replay* firstMiss = nullptr;
-  for (const Replay& r : batch) {
-    const addr ti = s_lastTI.load();  // всегда свежий: сохранённый в журнале мог уйти обратно в пул
-    if (!em || !ti) {
-      miss++;
-      continue;
-    }
-    const uint32_t eh[2] = { r.w.ent, r.w.inst };
-    addr p = 0;
-    Fn<FindEntityFn>(va::FindEntity)(em, &p, eh);
-    const addr ent = p ? rp(p + 0xc) : 0, iface = ent ? IfaceOf(ent) : 0;
-    if (!iface) {
-      if (p) ReleaseRef(p);
-      if (!firstMiss) firstMiss = &r;
-      miss++;
-      continue;
-    }
-    addr pp = p, tt = ti;
-    uint32_t out = r.w.out;
-    Fn<CallTriggersFn>(va::CallTriggers)(iface, addr(&pp), addr(&out), addr(&tt), double(r.w.delay));
-    ReleaseRef(p);
-    done++;
-  }
-  Lk l;
-  s_replayed += done;
-  if (firstMiss && !s_missed)
-    Log("mp: replay — entity %08X:%08X not found (another level?)", unsigned(firstMiss->w.ent), unsigned(firstMiss->w.inst));
-  s_missed += miss;
 }
 
 // ---------------- сеть: приём ----------------
@@ -1183,7 +1217,7 @@ void HostHandle(uint64_t from, uint8_t type, const uint8_t* body, uint32_t bn, m
       MpLog("JOINED: %s (%llu) as %s", name.c_str(), static_cast<unsigned long long>(from), MpAvatarName(av));
       Status("%s зашёл в лобби", "%s joined the lobby", name.c_str());
       s_lobbyDirty = true;
-    } else if (m->avatar != av || m->name != name || m->missions != missions || m->chr != chr) {
+    } else if (m->avatar != av || m->name != name || m->missions != missions || m->chr != chr || m->skin != body[1]) {
       m->avatar = av, m->name = name, m->skin = body[1], m->missions = missions, m->chr = chr;
       s_lobbyDirty = true;
     }
@@ -1262,8 +1296,11 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
         p += 8;
         mm.host = (body[p] & 0x80) != 0;
         mm.avatar = body[p++] & 0x7F;
-        mm.chr = body[p] >= 1 && body[p] <= kMpCharCount ? body[p] : 1;
-        p++;
+        const uint8_t character = body[p++];
+        const int survivor = character & 0x0f;
+        const int skin = character >> 4;
+        mm.chr = survivor >= 1 && survivor <= kMpCharCount ? survivor : 1;
+        if (mm.avatar == AV_HUMAN && MpCampaignMode(mode) && MpNamedCampaignSkin(skin)) mm.skin = skin;
         const uint32_t nl = body[p++];
         if (p + nl > bn) break;
         mm.name.assign(reinterpret_cast<const char*>(body + p), nl);
@@ -1464,6 +1501,15 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
           }
         }
       }
+    } else if (h.type == W_AI_ALIEN) {
+      if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED && s_settled &&
+          s_lobbyView.size() >= 2 && !AlienAssignedLocked() && h.n == bn &&
+          PupOnHostAlien(body, bn, PupLevelHash(s_myLevel))) s_lastRecv = now;
+      return;
+    } else if (h.type == W_NPC) {
+      if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED && s_settled && h.n == bn &&
+          PupOnNpcBatch(body, bn, PupLevelHash(s_myLevel))) s_lastRecv = now;
+      return;
     } else if (h.type == W_STATE) {
       if (!s_started || s_myLevel.empty() || h.n != bn) return;
       if (s_role == MP_HOST && s_lobbyOpen && !BannedLocked(from)) {
@@ -1630,6 +1676,76 @@ void HangWatch(ms_t now) {
   }
 }
 
+// ---------------- соло прокси-лобби (dev): loopback-хост для теста синхрона без второго игрока ----------------
+// Игра становится клиентом фейкового хоста; прокси сам инжектит W_LOBBY и синхрон прямо в Handle (без Steam P2P).
+std::atomic<bool> s_proxy{ false };
+uint64_t s_proxyHost = 0, s_proxyWorld = 0;
+ms_t s_proxyLobbyAt = 0, s_proxySyncAt = 0;
+
+std::vector<uint8_t> ProxyWrap(uint8_t type, const MpWorldLink* link, const void* payload, size_t n) {
+  const size_t prefix = link ? sizeof *link : 0;
+  std::vector<uint8_t> b(sizeof(WHdr) + prefix + n);
+  WHdr h{ kMagic, kVer, type, uint16_t(n) };
+  memcpy(b.data(), &h, sizeof h);
+  if (link) memcpy(b.data() + sizeof h, link, prefix);
+  if (n) memcpy(b.data() + sizeof h + prefix, payload, n);
+  return b;
+}
+std::vector<uint8_t> ProxyLobby(const std::string& lvl, uint64_t me) {
+  std::vector<uint8_t> b;
+  auto u8 = [&](uint8_t v) { b.push_back(v); };
+  auto u64 = [&](uint64_t v) { for (int k = 0; k < 8; k++) b.push_back(uint8_t(v >> (8 * k))); };
+  auto str = [&](const std::string& s) { u8(uint8_t(s.size())); b.insert(b.end(), s.begin(), s.end()); };
+  u8(1); u8(1); u8(MPM_CAMPAIGN); u8(2); u8(1); u8(1); u8(0xF);  // started, gen, mode, diff, chr, mission, roles
+  u64(s_proxyWorld);
+  str(""); str(lvl);
+  u8(2);
+  u64(s_proxyHost); u8(0x80 | AV_HUMAN); u8(1); str("ProxyHost");
+  u64(me); u8(AV_HUMAN); u8(1); str("Me");
+  return ProxyWrap(W_LOBBY, nullptr, b.data(), b.size());
+}
+void ProxyTick(ms_t now) {  // сетевой поток, звать без s_mx
+  if (!s_proxy.load()) return;
+  std::string myLevel;
+  uint64_t hostWorld = 0, clientLoad = 0, me = 0;
+  bool connected = false, settled = false;
+  {
+    Lk l;
+    if (!l.owned) return;
+    myLevel = s_myLevel, hostWorld = s_hostWorld, clientLoad = s_clientLoad, me = s_me;
+    connected = s_state == MPS_CONNECTED, settled = s_settled;
+  }
+  if (!me) return;
+  if (now - s_proxyLobbyAt >= 2000) {
+    s_proxyLobbyAt = now;
+    const std::vector<uint8_t> pkt = ProxyLobby(myLevel, me);  // lvl пуст в меню — клиент подключается ещё в меню
+    Handle(s_proxyHost, pkt.data(), uint32_t(pkt.size()), kChan);
+    Lk l;
+    if (l.owned) { s_myGen = s_startGen; s_startReq = -1; }  // соло: без авто-запуска уровня, грузись сам
+  }
+  if (!connected || !settled || !hostWorld || !clientLoad) return;
+  PupCaptureNpcs(true);
+  PupCaptureHostAlien(true);
+  const MpWorldLink link{ hostWorld, clientLoad };
+  const uint16_t lvlHash = PupLevelHash(myLevel);
+  if (now - s_proxySyncAt < 100) return;
+  s_proxySyncAt = now;
+  std::vector<std::vector<uint8_t>> batches;
+  if (PupEncodeNpcs(lvlHash, batches))
+    for (const std::vector<uint8_t>& batch : batches) {
+      const std::vector<uint8_t> pkt = ProxyWrap(W_NPC, &link, batch.data(), batch.size());
+      Handle(s_proxyHost, pkt.data(), uint32_t(pkt.size()), kChan);
+    }
+  std::vector<uint8_t> st;
+  if (PupEncodeHostAlien(lvlHash, st)) {
+    const std::vector<uint8_t> pkt = ProxyWrap(W_AI_ALIEN, &link, st.data(), st.size());
+    Handle(s_proxyHost, pkt.data(), uint32_t(pkt.size()), kChan);
+  }
+  if (PupEncodeLocal(AV_HUMAN, s_proxyHost, lvlHash, st)) {  // фейковый удалённый игрок-человек (зеркало своего тела)
+    const std::vector<uint8_t> pkt = ProxyWrap(W_STATE, &link, st.data(), st.size());
+    Handle(s_proxyHost, pkt.data(), uint32_t(pkt.size()), kChan);
+  }
+}
 void NetTick() {
   if (!SteamFind()) {
     Lk l;
@@ -1652,6 +1768,7 @@ void NetTick() {
   const ms_t now = NowMs();
   HangWatch(now);
   MyLevelTick(now);
+  ProxyTick(now);
   FriendsTick(now);
   InviteTick();
   // 2) что отправить — собираем под замком, шлём без него
@@ -1664,6 +1781,7 @@ void NetTick() {
   std::vector<uint8_t> lobby;
   uint64_t bye = 0, stateLog = 0, me = 0;
   bool hello = false, ping = false, bodies = false, body = false, act = false;
+  bool sendHostAlien = false, npcBody = false;
   std::vector<uint64_t> actRelay;
   std::string ident;
   bool identWeak = false;
@@ -1764,6 +1882,17 @@ void NetTick() {
       }
     }
     bodies = !readyPeers.empty();
+    const bool unclaimed = bodies && s_settled && !AlienAssignedLocked();
+    sendHostAlien = role == MP_HOST && unclaimed;
+    PupCaptureHostAlien(sendHostAlien);
+    const bool receiveHostAlien = role == MP_CLIENT && unclaimed && s_lobbyView.size() >= 2;
+    static bool receivedHostAlienAllowed = false;
+    if (receivedHostAlienAllowed && !receiveHostAlien) PupForgetHostAlien();
+    receivedHostAlienAllowed = receiveHostAlien;
+    const bool sendNpcs = role == MP_HOST && bodies && s_settled;
+    PupCaptureNpcs(sendNpcs);
+    static ms_t s_npcSendAt = 0;
+    if (sendNpcs && now - s_npcSendAt >= 100) npcBody = true, s_npcSendAt = now;  // NPC — 10 Гц
     myAvatar = s_avatar;  // и хост выбирает, кем играть
     const bool ghost = !s_mpDisabled.load() && onLevel && PupGhostOn();
     PupSetActive(bodies || ghost, myAvatar);
@@ -1883,10 +2012,18 @@ void NetTick() {
       MpLog("mission saves: %d of %d (mask %05X)", cnt, kMpMissionCount, unsigned(ms));
     }
   }
-  if (body && myAvatar != AV_SPECTATOR) {
+  if (body) {
     std::vector<uint8_t> st;
-    if (PupEncodeLocal(myAvatar, me, lvl, st) && bodies)
+    if (myAvatar != AV_SPECTATOR && PupEncodeLocal(myAvatar, me, lvl, st) && bodies)
       for (const WorldPeer& peer : readyPeers) Send(peer.id, W_STATE, st.data(), st.size(), P2P_UNRELIABLE, kChan, peer.link);
+    if (sendHostAlien && PupEncodeHostAlien(lvl, st))
+      for (const WorldPeer& peer : readyPeers) Send(peer.id, W_AI_ALIEN, st.data(), st.size(), P2P_UNRELIABLE, kChan, peer.link);
+  }
+  if (npcBody) {
+    std::vector<std::vector<uint8_t>> batches;
+    if (PupEncodeNpcs(lvl, batches))
+      for (const std::vector<uint8_t>& batch : batches)
+        for (const WorldPeer& peer : readyPeers) Send(peer.id, W_NPC, batch.data(), batch.size(), P2P_UNRELIABLE, kChan, peer.link);
   }
   if (s_saveReq.exchange(false)) SaveCfg();
 }
@@ -2056,7 +2193,6 @@ bool MpSetDisabled(bool off) {
     s_hostKeys.clear();
     s_sentKeys.clear();
     s_rate.clear();
-    s_lastTI = 0;
     g_forceRetreatRequested = false;
     PupSetActive(false, s_avatar);
     PupClear("multiplayer disabled");
@@ -2136,7 +2272,7 @@ MpSnap MpSnapshot() {
   s.lobbyMode = s_lobbyMode, s.lobbyDiff = s_lobbyDiff, s.lobbyMap = s_lobbyMap, s.lobbyChar = s_lobbyChar;
   s.lobbyMission = s_lobbyMission, s.myMissions = s_myMissions, s.lobbyRoles = s_lobbyRoles;
   if (s.role == MP_HOST) {
-    for (const Member& m : s_members) s.members.push_back({ m.id, m.name, m.avatar, false, m.chr, m.pingMs, m.missions });
+    for (const Member& m : s_members) s.members.push_back({ m.id, m.name, m.avatar, false, m.chr, m.pingMs, m.missions, m.skin });
   } else {
     s.members = s_lobbyView;
   }
@@ -2153,6 +2289,7 @@ MpSnap MpSnapshot() {
   s.sent = s_sent, s.recv = s_recv, s.replayed = s_replayed, s.suppressed = s_suppressed, s.captured = s_captured, s.missed = s_missed;
   s.ecxOdd = s_ecxOdd;
   s.friends = s_friendList;
+  if (s_proxy.load()) s.friends.push_back({ s_proxyHost, "Proxy (solo test)", true });
   s.filtered = s_filtered, s.noisyKeys = s_noisyKeys;
   s.trig.reserve(s_jr.size());
   for (const JEntry& e : s_jr) s.trig.push_back(e.t);
@@ -2174,6 +2311,31 @@ void MpRequestLocalMission(int mission) {
   MpLog("local test: requested mission %d without a lobby", mission);
 }
 #endif
+
+void MpProxyEnable(bool on) {
+  Lk l;
+  if (on) {
+    if (!s_me) { MpLog("proxy: Steam not ready"); return; }
+    s_proxyHost = 0x0110000100000001ULL;
+    if (s_proxyHost == s_me) s_proxyHost++;
+    s_proxyWorld = NextWorldToken();
+    s_proxyLobbyAt = 0, s_proxySyncAt = 0;
+    s_proxy = true;
+    MpLog("proxy: solo lobby created (host %llu) — join \"Proxy (solo test)\" in the server list",
+          static_cast<unsigned long long>(s_proxyHost));
+    Status("прокси-лобби создано — подключись: «Proxy (solo test)» в списке серверов",
+           "proxy lobby created — join \"Proxy (solo test)\" in the server list");
+  } else {
+    s_proxy = false;
+    PupCaptureNpcs(false);
+    PupCaptureHostAlien(false);
+    if (s_role == MP_CLIENT && s_peer == s_proxyHost) {
+      PupClear("proxy off");
+      s_role = MP_OFF, s_state = MPS_IDLE, s_peer = 0, s_started = false;
+    }
+    MpLog("proxy: OFF");
+  }
+}
 
 void MpCmd(int action, int arg, uint64_t id) {
   if (s_mpDisabled.load() && action != MPA_CLEAR) return;
@@ -2309,6 +2471,11 @@ void MpCmd(int action, int arg, uint64_t id) {
       s_connectAt = s_lastRecv = NowMs();
       s_lastStateLog = 0;
       s_acceptQ.push_back(id);  // сессию с хостом примем сразу (если он заговорит первым)
+      if (s_proxy.load() && id == s_proxyHost) {  // соло-прокси: без перезапуска уровня и смены персонажа
+        s_clientBoundWorld = { s_proxyWorld, s_clientLoad };
+        s_myGen = 1; s_startGen = 1;
+        s_avatar = AV_HUMAN; s_avatarDone = true;
+      }
       MpLog("JOIN: me %llu (%s) as %s -> host %llu", static_cast<unsigned long long>(s_me), s_name.c_str(), MpAvatarName(s_avatar),
             static_cast<unsigned long long>(id));
       Status("подключаюсь к хосту %s...", "connecting to the host %s...", IdStr(id).c_str());
@@ -2337,19 +2504,27 @@ void MpCmd(int action, int arg, uint64_t id) {
     case MPA_SKIN: {
       Lk l;
       s_skin = std::clamp(arg, 0, kMpSkinCount - 1);
-      PupPreferSamuels(s_skin == 4);
-      s_helloNow = true;
+      PupPreferSamuels(s_skin == MP_SKIN_SAMUELS);
+      s_helloNow = true, s_lobbyDirty = true;
       save = true;
       break;
     }
     case MPA_TAP: s_tap = arg != 0, save = true; break;
     case MPA_SUPPRESS: s_suppress = arg != 0, save = true; break;
+    case MPA_CAMPAIGN_HUMAN:
     case MPA_AVATAR: {
       Lk l;
       if (MpSessionInProgress()) break;
-      s_avatar = std::clamp(arg, 0, AV_COUNT - 1);
+      if (action == MPA_CAMPAIGN_HUMAN) {
+        if (!MpCampaignMode(s_lobbyMode) || (arg != MP_SKIN_AMANDA && !MpNamedCampaignSkin(arg))) break;
+        s_skin = arg;
+        PupPreferSamuels(s_skin == MP_SKIN_SAMUELS);
+        s_avatar = AV_HUMAN;
+      } else {
+        s_avatar = std::clamp(arg, 0, AV_COUNT - 1);
+      }
       s_avatarDone = false;  // на этом уровне отдадим нового
-      s_helloNow = true;     // хост сразу увидит
+      s_helloNow = true, s_lobbyDirty = true;
       save = true;
       MpLog("my avatar: %s", MpAvatarName(s_avatar));
       break;
@@ -2423,7 +2598,6 @@ void MpLevelReset() {
     InvalidateLocalWorldLocked();
   }
   s_jr.clear();
-  s_lastTI = 0;
 }
 
 namespace {

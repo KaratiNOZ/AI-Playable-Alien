@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -78,8 +80,19 @@ static bool ReadFileText(const std::wstring& p, std::string& out) {
   return ok && got == n;
 }
 static bool SameFile(const std::wstring& a, const std::wstring& b) {
-  std::string x, y;
-  return ReadFileText(a, x) && ReadFileText(b, y) && x == y;
+  std::ifstream left(std::filesystem::path(a), std::ios::binary | std::ios::ate);
+  std::ifstream right(std::filesystem::path(b), std::ios::binary | std::ios::ate);
+  if (!left || !right || left.tellg() != right.tellg()) return false;
+  left.seekg(0);
+  right.seekg(0);
+  std::vector<char> x(1024 * 1024), y(x.size());
+  do {
+    left.read(x.data(), x.size());
+    right.read(y.data(), y.size());
+    if (left.gcount() != right.gcount() || std::memcmp(x.data(), y.data(), size_t(left.gcount())) != 0)
+      return false;
+  } while (left && right);
+  return left.eof() && right.eof() && !left.bad() && !right.bad();
 }
 static std::wstring Widen(const std::string& s) {
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), nullptr, 0);
@@ -291,8 +304,33 @@ static Report ApplyIntroPreference(const std::wstring& game, bool skip, int lang
     report.Add(RES_RUNNING, std::wstring(T(Text::Running, language)) + L"\r\n" + game);
     return report;
   }
-  struct Rename { std::wstring from, to; };
+  OperationLock lock;
+  const DWORD acquired = lock.mutex ? WaitForSingleObject(lock.mutex, 0) : WAIT_FAILED;
+  if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED) {
+    const DWORD error = acquired == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError();
+    report.Add(RES_FAIL, std::wstring(T(Text::FileOperation, language)) + L"\r\n" + SystemError(error, language));
+    return report;
+  }
+  lock.held = true;
+  struct Rename { std::wstring from, to; bool replace = false; PreviousFile* discard = nullptr; };
   std::vector<Rename> changes;
+  std::vector<std::unique_ptr<PreviousFile>> staging;
+  auto failure = [&](const std::wstring& path, DWORD error) {
+    report.Add(error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD ? RES_ACCESS : RES_FAIL,
+               std::wstring(T(Text::FileOperation, language)) + L"\r\n" + path + L"\r\n" + SystemError(error, language));
+  };
+  // An empty target stages removal so all completed changes can be rolled back.
+  auto stage = [&](const std::wstring& from, const std::wstring& to) {
+    auto temporary = std::make_unique<PreviousFile>();
+    if (!GetTempFileNameW(Parent(to.empty() ? from : to).c_str(), L"AMI", 0, temporary->temporary) ||
+        (!to.empty() && !CopyFileW(from.c_str(), temporary->temporary, FALSE))) {
+      failure(to.empty() ? from : to, GetLastError());
+      return;
+    }
+    if (to.empty()) changes.push_back({from, temporary->temporary, true, temporary.get()});
+    else changes.push_back({temporary->temporary, to});
+    staging.push_back(std::move(temporary));
+  };
   for (const wchar_t* logo : {L"AMD_IDENT.USM", L"CA_IDENT.USM", L"FOX_IDENT.USM"}) {
     const auto original = game + L"\\DATA\\UI\\MOVIES\\" + logo;
     const auto saved = original + L".alienmod-intro.bak";
@@ -303,16 +341,59 @@ static Report ApplyIntroPreference(const std::wstring& game, bool skip, int lang
       report.Add(RES_FAIL, std::wstring(T(Text::FileOperation, language)) + L"\r\n" + from + L"\r\n" + to +
                            L"\r\n" + SystemError(ERROR_ALREADY_EXISTS, language));
   }
+  const auto bundle = ExeDir() + L"\\data\\no-intro";
+  if (!skip || Exists(bundle)) {
+    struct IntroFile { const wchar_t* relative; bool movie; };
+    const IntroFile files[] = {{L"\\d3d11.dll", false}, {L"\\AlienIsolationNoIntro.asi", false},
+                              {L"\\DATA\\UI\\MOVIES\\ATTRACT.USM", true}};
+    for (const auto& file : files) {
+      const auto source = bundle + file.relative;
+      const auto target = game + file.relative;
+      // The ownership copy identifies the exact bytes that this launcher may remove.
+      const auto owned = target + L".alienmod-intro.owned";
+      const auto backup = target + L".alienmod-intro.bak";
+      const bool present = Exists(target), managed = Exists(owned), saved = file.movie && Exists(backup);
+      if (skip && !Exists(source))
+        report.Add(RES_NO_SOURCE, std::wstring(T(Text::FileMissing, language)) + L"\r\n" + source);
+      else if (managed && present && !SameFile(target, owned))
+        failure(target, ERROR_ALREADY_EXISTS);
+      else if (skip) {
+        if (managed && !SameFile(source, owned)) {
+          failure(owned, ERROR_ALREADY_EXISTS);
+        } else if (!managed && present && SameFile(source, target)) {
+          continue;
+        } else if (!managed && present && (!file.movie || saved)) {
+          failure(target, ERROR_ALREADY_EXISTS);
+        } else {
+          if (!managed && present) changes.push_back({target, backup});
+          if (!managed) stage(source, owned);
+          if (!present || !managed) stage(source, target);
+        }
+      } else {
+        if (saved && present && !managed) {
+          failure(target, ERROR_ALREADY_EXISTS);
+          continue;
+        }
+        if (managed && present) stage(target, {});
+        if (saved) changes.push_back({backup, target});
+        if (managed) stage(owned, {});
+      }
+    }
+  }
   if (report.code != RES_OK) return report;
   for (size_t i = 0; i < changes.size(); ++i) {
-    if (MoveFileExW(changes[i].from.c_str(), changes[i].to.c_str(), MOVEFILE_WRITE_THROUGH)) continue;
+    const auto& change = changes[i];
+    if (MoveFileExW(change.from.c_str(), change.to.c_str(), MOVEFILE_WRITE_THROUGH |
+        (change.replace ? MOVEFILE_REPLACE_EXISTING : 0))) continue;
     const DWORD error = GetLastError();
     report.Add(error == ERROR_ACCESS_DENIED || error == ERROR_PRIVILEGE_NOT_HELD ? RES_ACCESS : RES_FAIL,
                changes[i].from + L"\r\n" + changes[i].to + L"\r\n" + SystemError(error, language));
     while (i > 0) {
       --i;
-      if (!MoveFileExW(changes[i].to.c_str(), changes[i].from.c_str(), MOVEFILE_WRITE_THROUGH))
+      if (!MoveFileExW(changes[i].to.c_str(), changes[i].from.c_str(), MOVEFILE_WRITE_THROUGH)) {
         report.Add(RES_FAIL, changes[i].to + L"\r\n" + SystemError(GetLastError(), language));
+        if (changes[i].discard) changes[i].discard->temporary[0] = L'\0';
+      }
     }
     break;
   }
@@ -327,7 +408,7 @@ static std::wstring StatusReport(const std::wstring& path) {
       !LevelFiles(path + kLevels, L"COMMANDS.PAK.alienmod.bak").empty());
   const bool canRestore = valid && (installed || backup ||
       Exists(directory + L"\\data\\BINARY_BEHAVIOR\\_DIRECTORY_CONTENTS.original.BML"));
-  const bool levels = !LevelFiles(directory + kLevels, L"COMMANDS.PAK").empty();
+  const bool levels = Exists(directory + kAvatarManifest) || !LevelFiles(directory + kLevels, L"COMMANDS.PAK").empty();
   const bool treeSource = Exists(directory + kBmlRel);
   const bool dll = Exists(directory + L"\\AlienModUI.dll");
   const bool injector = Exists(directory + L"\\AlienInjectorUI.exe");

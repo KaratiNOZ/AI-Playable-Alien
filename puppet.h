@@ -34,6 +34,14 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
 // чужое тело пришло (тело пакета без заголовка WHdr); level — хеш своего уровня
 bool PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level,
                 uint64_t sender, int senderAvatar);
+void PupCaptureHostAlien(bool enabled);
+bool PupEncodeHostAlien(uint16_t level, std::vector<uint8_t>& out);
+bool PupOnHostAlien(const uint8_t* body, size_t n, uint16_t level);
+void PupForgetHostAlien();
+// NPC sync: хост захватывает ИИ-персонажей и шлёт батчи кадров WState (кадр: u16 len + blob)
+void PupCaptureNpcs(bool enabled);
+bool PupEncodeNpcs(uint16_t level, std::vector<std::vector<uint8_t>>& batches);
+bool PupOnNpcBatch(const uint8_t* body, size_t n, uint16_t level);
 void PupForget(uint64_t who);  // игрок вышел
 void PupRemoteAttack(uint64_t who);  // хост: его Чужой ударил (нажал кнопку) — наш Чужой-кукла бьёт здесь
 // кем играю я (подсказка от лобби: кампания — AMANDA, выживание — выбранный персонаж; пусто — узнать по своей модели)
@@ -46,13 +54,24 @@ uint16_t PupLevelHash(const std::string& shortLevel);
 
 // ---- меню / отладка ----
 std::vector<PupRow> PupSnapshot();
+// Slot-indexed positions and facing yaw from current-world packets, including players whose model has not spawned.
+void PupMapPositions(V3* positions, bool* present, float* yaws, size_t count);
 void PupSetHumanBody(int mode);
 void PupPreferSamuels(bool enabled);
 int PupHumanBody();
 void PupGhost(bool on);  // «зеркало»: своё тело -> кукла в 2.5 м впереди (проверка без второго игрока)
 bool PupGhostOn();
 #ifdef ALIENMOD_DEV_TOOLS
-void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook = false, bool mixedAppearances = false);
+void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook = false, bool mixedAppearances = false,
+                         bool ripleyPose = false, bool nativeDrive = false, bool wireDrive = false);
+void PupCheckNativePeerMovement(int speed);
+void PupCheckNativePeerGaze();
+void PupCheckNativePeerFace();
+void PupCheckNativePeerThreat();
+void PupCalibrateLocalPeers(bool enabled);
+void PupMarkEyeCalibration(const std::string& direction);
+void PupSetEyeCalibrationPitch(float degrees);
+void PupToggleLocalPeerCrouch();
 bool PupLocalPeerTestActive();
 #endif
 

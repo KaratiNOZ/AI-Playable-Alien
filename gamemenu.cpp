@@ -37,9 +37,11 @@
 #include "mp.h"
 #include "mp_concept_portraits_resources.h"
 #include "mp_portraits.h"
+#include "puppet.h"
 #include "state.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -234,6 +236,9 @@ std::atomic<bool> s_busy{ false };
 std::atomic<DWORD> s_uiTid{ 0 };            // поток интерфейса игры (тот, что зовёт SteamAPI_RunCallbacks)
 std::atomic<bool> s_releaseReq{ false };   // загрузка началась не в потоке интерфейса — тик отпустит объекты меню
 std::atomic<bool> s_pauseBackRequested{ false };
+std::atomic<bool> s_mapBackRequested{ false };
+std::atomic<ms_t> s_mapSeenAt{ 0 };
+std::atomic<addr> s_mapScreen{ 0 };
 std::atomic<bool> s_menuUnloading{ false }, s_menuAttached{ false };
 struct Busy {
   bool ok;
@@ -296,6 +301,143 @@ std::atomic<addr> s_pickScreen{ 0 };
 GValue ScreenRoot(addr screen) {
   const addr ptr = screen ? rp(screen + 0x68) : 0;
   return ptr ? *reinterpret_cast<const GValue*>(ptr) : GValue{};
+}
+
+bool InvokeResult(const GValue& object, const char* method, GValue& result, const GValue& argument) {
+  return IsObj(object) && VSlot<InvokeFn>(object.iface, 0x18)(
+      object.iface, object.v[0], &result, method, &argument, 1, IsDObj(object));
+}
+
+bool GetNumber(const GValue& object, const char* property, double& value) {
+  GValue result{};
+  bool ok = Get(object, property, result);
+  if (ok && (result.type & VTC_TypeMask) == VT_Number) std::memcpy(&value, result.v, sizeof value);
+  else if (ok && (result.type & VTC_TypeMask) == VT_Int) value = int32_t(result.v[0]);
+  else if (ok && (result.type & VTC_TypeMask) == VT_UInt) value = result.v[0];
+  else ok = false;
+  Rel(result);
+  return ok && std::isfinite(value);
+}
+
+void UpdateMapMarker(addr movie, const GValue& pan, size_t slot, bool visible, double x, double y, double rotation) {
+  char name[32];
+  std::snprintf(name, sizeof name, "gagenMpPlayer%u", unsigned(slot));
+  GValue marker{};
+  InvokeResult(pan, "getChildByName", marker, Str(name));
+  if (!IsObj(marker) && visible) {
+    Rel(marker);
+    if (const addr asRoot = AsRoot(movie)) {
+      // The native "you are here" marker is the mcMapPlayer symbol; reuse it so the
+      // partner's marker looks identical. Fall back to a plain circle if the class
+      // cannot be instantiated on this movie.
+      VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &marker, "mcMapPlayer", nullptr, 0);
+      const bool native = IsObj(marker);
+      if (!native) {
+        VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &marker, "flash.display.Shape", nullptr, 0);
+        GValue graphics{};
+        if (Get(marker, "graphics", graphics)) {
+          const GValue edge[]{ Int(0x10232a), Number(0.95) }, fill[]{ Int(0x71ecff), Number(1.0) };
+          const GValue outer[]{ Int(0), Int(0), Int(7) }, inner[]{ Int(0), Int(0), Int(4) };
+          Call(graphics, "beginFill", edge, 2);
+          Call(graphics, "drawCircle", outer, 3);
+          Call(graphics, "endFill");
+          Call(graphics, "beginFill", fill, 2);
+          Call(graphics, "drawCircle", inner, 3);
+          Call(graphics, "endFill");
+        }
+        Rel(graphics);
+      }
+      if (IsObj(marker)) {
+        Set(marker, "name", Str(name));
+        Call(pan, "addChild", &marker, 1);
+        static bool logged = false;
+        if (!logged) { Log("mp map: peer marker created (mcMapPlayer=%d)", int(native)); logged = true; }
+      }
+    }
+  }
+  if (visible && IsObj(marker)) {
+    Set(marker, "x", Number(x));
+    Set(marker, "y", Number(y));
+    Set(marker, "rotation", Number(rotation));
+  }
+  Set(marker, "visible", Bool(visible));
+  Rel(marker);
+}
+
+void OnMapFrame(Invocation& inv) {
+  const bool active = MpSessionInProgress();
+  static bool markersDrawn = false;
+  Safe([&] {
+    const addr screen = inv.ecx;
+    if (!screen || !rd<uint8_t>(screen + 0x28) || !rd<uint8_t>(screen + 0x1cc0)) {
+      if (s_mapScreen == screen) s_mapScreen = 0, s_mapSeenAt = 0, s_mapBackRequested = false;
+      return;
+    }
+    const addr rootAddress = rp(screen + 0xc8), movie = rp(screen + 8);
+    const GValue root = rootAddress ? *reinterpret_cast<const GValue*>(rootAddress) : GValue{};
+    if (!movie || !IsObj(root)) return;
+    const ms_t now = NowMs();
+    s_mapScreen = screen;
+    s_mapSeenAt = now;
+    static ms_t lastDraw = 0;
+    const bool backRequested = s_mapBackRequested.load();
+    if (!backRequested && (!active ? !markersDrawn : now - lastDraw < 80)) return;
+    V3 peers[kMpMaxClients]{};
+    bool present[kMpMaxClients]{};
+    float yaws[kMpMaxClients]{};
+    if (active) PupMapPositions(peers, present, yaws, kMpMaxClients);
+    MovieLock lock(movie);
+    if (!lock.ok) return;
+    if (s_mapBackRequested.exchange(false)) {
+      const bool closed = Call(root, "Request_exit_hub");
+      Log("mp map: Escape dispatched=%d", int(closed));
+      return;
+    }
+    if (!active && !markersDrawn) return;
+    markersDrawn = active;
+    lastDraw = now;
+    GValue pan{}, asset{}, anchor{};
+    if (Get(root, "mapParentyo", pan) && IsObj(pan)) {
+      double ax = 0, ay = 0, mx = 0, my = 0;
+      const bool ready = InvokeResult(pan, "getChildAt", asset, Int(0)) &&
+          Get(asset, "startmarker_mc", anchor) && GetNumber(anchor, "x", ax) && GetNumber(anchor, "y", ay) &&
+          GetNumber(asset, "x", mx) && GetNumber(asset, "y", my);
+      // The native map's SetItemPos uses the map origin, two planar basis
+      // vectors and the authored extents, then scales to the 960×540 movie.
+      const addr game = rp(VA(0x016f0c88));
+      const addr mapSystem = game ? rp(game + 0x44) : 0;
+      const addr transform = mapSystem ? rp(mapSystem + 0xbbc) : 0;
+      const float width = transform ? rf(transform + 0x3c) : 0.f;
+      const float height = transform ? rf(transform + 0x40) : 0.f;
+      const addr local = ReadCurrentPlayer();
+      constexpr double kPiD = 3.14159265358979323846;
+      for (size_t i = 0; i < kMpMaxClients; ++i) {
+        double x = 0, y = 0, rotation = 0;
+        bool show = active && ready && present[i] && width > 0.001f && height > 0.001f &&
+            local && std::fabs(peers[i].y - rf(local + 0x74)) < 2.5f;
+        if (show) {
+          const V3 origin = rv3(transform + 0x18);
+          const V3 vertical = rv3(transform + 0x24), horizontal = rv3(transform + 0x30);
+          const V3 d{ peers[i].x - origin.x, peers[i].y - origin.y, peers[i].z - origin.z };
+          const double u = 1.0 - (d.x * horizontal.x + d.y * horizontal.y + d.z * horizontal.z) / width;
+          const double v = 1.0 - (d.x * vertical.x + d.y * vertical.y + d.z * vertical.z) / height;
+          show = u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+          x = ax + mx + u * 960.0;
+          y = ay + my + v * 540.0;
+          // Facing projected onto the same map basis; Flash rotation is clockwise
+          // degrees with y down. The symbol art points up at rotation 0 (+90 offset).
+          const V3 f{ std::sin(yaws[i]), 0.f, std::cos(yaws[i]) };
+          const double dxs = -(f.x * horizontal.x + f.y * horizontal.y + f.z * horizontal.z) / width * 960.0;
+          const double dys = -(f.x * vertical.x + f.y * vertical.y + f.z * vertical.z) / height * 540.0;
+          rotation = std::atan2(dys, dxs) * (180.0 / kPiD) + 90.0;
+        }
+        UpdateMapMarker(movie, pan, i, show, x, y, rotation);
+      }
+    }
+    Rel(anchor);
+    Rel(asset);
+    Rel(pan);
+  });
 }
 
 void MultiplayerPauseTick(bool active) {
@@ -426,12 +568,16 @@ std::string HumanName(const MpSnap& m) {
   if (m.lobbyMode == MPM_TWOTEAMS) return L("экипаж «Ностромо»", "the Nostromo crew");
   return L("Аманда Рипли", "Amanda Ripley");
 }
-std::string RoleName(const MpSnap& m, int avatar, int chr) {
+const char* CampaignSkinLabel(int skin) {
+  return skin == MP_SKIN_TAYLOR ? L("Тейлор", "Taylor") : L("Сэмьюелс", "Samuels");
+}
+std::string RoleName(const MpSnap& m, int avatar, int chr, int skin) {
   if (avatar == AV_SPECTATOR) return MpAvatarName(avatar);
   if (avatar == AV_ALIEN) return L("Чужой", "the Alien");
   if (avatar == AV_ANDROID) return L("рабочий Джо (андроид)", "Working Joe (android)");
   if (avatar == AV_FACEHUGGER) return L("лицехват", "facehugger");
   if (m.lobbyMode == MPM_SURVIVOR) return MpCharName(chr);
+  if (MpCampaignMode(m.lobbyMode) && MpNamedCampaignSkin(skin)) return CampaignSkinLabel(skin);
   return HumanName(m);
 }
 const char* RoleDesc(int avatar) {
@@ -488,8 +634,8 @@ Want Compute(const MenuKind&, bool withLabels) {
     w.desc[id] = std::move(desc);
   };
   auto playerName = [](uint64_t id, const std::string& name) { return name.empty() ? std::to_string(id) : name; };
-  auto roleLabel = [&](uint64_t id, const std::string& name, int avatar, int character) {
-    return playerName(id, name) + "(" + RoleName(m, avatar, character) + ")";
+  auto roleLabel = [&](uint64_t id, const std::string& name, int avatar, int character, int skin) {
+    return playerName(id, name) + "(" + RoleName(m, avatar, character, skin) + ")";
   };
   const bool host = m.role == MP_HOST && m.lobbyOpen;
   const bool client = m.role == MP_CLIENT && m.state != MPS_IDLE;
@@ -533,7 +679,8 @@ Want Compute(const MenuKind&, bool withLabels) {
       std::string names;
       std::string roles;
       for (const MpMember& p : m.members) {
-        std::string name = roleLabel(p.id, p.name, p.id == m.me ? m.avatar : p.avatar, p.id == m.me ? m.myChar : p.chr);
+        const bool self = p.id == m.me;
+        std::string name = roleLabel(p.id, p.name, self ? m.avatar : p.avatar, self ? m.myChar : p.chr, self ? m.skin : p.skin);
         if (p.id == m.peer) name += L(" (хост)", " (host)");
         if (!names.empty()) names += ", ";
         names += name;
@@ -544,7 +691,7 @@ Want Compute(const MenuKind&, bool withLabels) {
       row(I_CLIENT_MODE, mode);
       row(I_CLIENT_MISSION, std::string(L("Кампания: Миссия ", "Campaign: Mission ")) + std::to_string(mission));
       row(I_CLIENT_DIFF, std::string(L("Сложность: ", "Difficulty: ")) + DifficultyLabel(m.lobbyDiff));
-      if (!m.started) row(I_CLIENT_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar));
+      if (!m.started) row(I_CLIENT_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar, m.skin));
       row(I_CLIENT_START, m.started ? L("Хост начал игру", "The host started the game")
                                     : L("Ожидание запуска хостом", "Waiting for the host to start"), m.status);
     } else {
@@ -553,12 +700,12 @@ Want Compute(const MenuKind&, bool withLabels) {
     row(I_LEAVE, m.state == MPS_CONNECTING ? L("Отменить подключение", "Cancel connecting") : L("Выйти из лобби", "Leave the lobby"));
   }
 
-  const std::string self = roleLabel(m.me, m.name.empty() ? L("Ты", "You") : m.name, m.avatar, m.myChar);
+  const std::string self = roleLabel(m.me, m.name.empty() ? L("Ты", "You") : m.name, m.avatar, m.myChar, m.skin);
   std::string names = std::string(L("Игроки: ", "Players: ")) + self;
   row(I_PV0, self + L(" (хост)", " (host)"));
   for (size_t i = 0; host && i < std::min(m.members.size(), size_t(kPlayers)); ++i) {
     const MpMember& p = m.members[i];
-    const std::string name = roleLabel(p.id, p.name, p.avatar, p.chr);
+    const std::string name = roleLabel(p.id, p.name, p.avatar, p.chr, p.skin);
     names += ", " + name;
     row(I_PL0 + int(i), name);
     row(I_KICK0 + int(i), L("Выгнать", "Kick"));
@@ -591,7 +738,7 @@ Want Compute(const MenuKind&, bool withLabels) {
   w.step[I_MISSION] = mission - 1;
   row(I_DIFF, L("Сложность", "Difficulty"));
   w.step[I_DIFF] = m.lobbyDiff;
-  row(I_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar));
+  row(I_ROLE, std::string(L("Роль: ", "Role: ")) + RoleName(m, m.avatar, m.myChar, m.skin));
   if (!haveMission) {
     row(I_START, L("Нет сохранения миссии", "Mission save missing"),
         L("Сначала начни эту миссию в одиночной кампании.", "Start this mission in the single-player campaign first."));
@@ -682,11 +829,17 @@ bool OpenPicker(MenuKind& k, Picker what) {  // внутри AS3 (нажатие
   VSlot<CreateArrayFn>(as, 0xbc)(as, &arr);
   if (!IsObj(arr)) return false;
   const MpSnap m = MpSnapshot();
+  auto addCampaignSkins = [&] {
+    if (!MpCampaignMode(m.lobbyMode)) return;
+    const char* description = L("Другие игроки увидят этот аватар на картах, где он установлен.",
+                                "Other players see this avatar on maps where it is installed.");
+    AddCard(as, arr, "MP_TAYLOR", CampaignSkinLabel(MP_SKIN_TAYLOR), description, "", "mp_concept_taylor_v2.dds");
+    AddCard(as, arr, "MP_SAMUELS", CampaignSkinLabel(MP_SKIN_SAMUELS), description, "", "mp_concept_samuels_v2.dds");
+  };
   if (what == PICK_HOST) {
     const char* unavailable = L("Эта роль пока недоступна в кампании.", "This role is not yet playable in the campaign.");
     AddCard(as, arr, "MP_H0", L("Аманда Рипли", "Amanda Ripley"), RoleDesc(AV_HUMAN), kChar[0].icon, kChar[0].image);
-    AddCard(as, arr, "MP_TAYLOR", L("Тейлор (недоступна)", "Taylor (unavailable)"), unavailable, "", "mp_concept_taylor_v2.dds");
-    AddCard(as, arr, "MP_SAMUELS", L("Сэмьюелс (недоступен)", "Samuels (unavailable)"), unavailable, "", "mp_concept_samuels_v2.dds");
+    addCampaignSkins();
     AddCard(as, arr, "MP_JOE", L("Рабочий Джо (недоступен)", "Working Joe (unavailable)"), unavailable, "", "mp_concept_working_joe.dds");
     AddCard(as, arr, "MP_H1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_concept_alien_v2.dds");
     AddCard(as, arr, "MP_H4", MpAvatarName(AV_SPECTATOR), RoleDesc(AV_SPECTATOR), "", "");
@@ -694,6 +847,7 @@ bool OpenPicker(MenuKind& k, Picker what) {  // внутри AS3 (нажатие
     const std::string human = std::string(L("Человек — ", "Human — ")) + HumanName(m);
     const int hc = m.lobbyMode == MPM_SURVIVOR ? m.myChar : m.lobbyMode == MPM_RIPLEY ? 4 : 1;
     AddCard(as, arr, "MP_R0", human, RoleDesc(AV_HUMAN), kChar[hc - 1].icon, kChar[hc - 1].image);
+    addCampaignSkins();
     // только те, кто есть на уровнях выбранного режима (миссии, карты) — по моделям уровня (mp.cpp, ModeRoles)
     if ((m.lobbyRoles >> AV_ALIEN) & 1) AddCard(as, arr, "MP_R1", L("Чужой", "The Alien"), RoleDesc(AV_ALIEN), "", "mp_concept_alien_v2.dds");
     if ((m.lobbyRoles >> AV_FACEHUGGER) & 1)
@@ -734,26 +888,29 @@ void PickMade(addr screen, const char* id) {
   MenuKind* k = nullptr;
   for (MenuKind& mk : s_menus)
     if (mk.injected && mk.screen == screen) k = &mk;
-  if (picker == PICK_HOST) {
+  const MpSnap m = MpSnapshot();
+  if (m.started || (k && k->roleFadeAt)) return;
+  const bool campaignPicker = (picker == PICK_HOST || picker == PICK_CLIENT) && MpCampaignMode(m.lobbyMode);
+  const int skin = !strcmp(id, "MP_TAYLOR") ? MP_SKIN_TAYLOR
+                 : !strcmp(id, "MP_SAMUELS") ? MP_SKIN_SAMUELS : MP_SKIN_AMANDA;
+  bool again = false;
+  if (campaignPicker && (MpNamedCampaignSkin(skin) || !strcmp(id, picker == PICK_HOST ? "MP_H0" : "MP_R0"))) {
+    MpCmd(MPA_CAMPAIGN_HUMAN, skin, 0);
+    Log("game menu: campaign human picked — %d", skin);
+  } else if (picker == PICK_HOST) {
     if (!k || k->roleFadeAt || (strcmp(id, "MP_H0") && strcmp(id, "MP_H1") && strcmp(id, "MP_H4"))) return;
     MpCmd(MPA_AVATAR, id[4] - '0', 0);
-    k->roleFadeIn = false;
-    k->roleFadeAt = NowMs();
     Log("game menu: host role picked, returning to lobby");
-    return;
-  }
-  const MpSnap m = MpSnapshot();
-  bool again = false;
-  if (id[3] == 'R') {
+  } else if (picker == PICK_CLIENT && id[3] == 'R' && id[4] >= '0' && id[4] < '0' + AV_COUNT && !id[5]) {
     const int av = id[4] - '0';
     MpCmd(MPA_AVATAR, av, 0);
     Log("game menu: role picked — %d", av);
     again = av == AV_HUMAN && m.lobbyMode == MPM_SURVIVOR;  // человек в выживании — дальше выбрать персонажа
-  } else if (id[3] == 'C') {
+  } else if (picker == PICK_SURVIVOR && id[3] == 'C') {
     MpCmd(MPA_AVATAR, AV_HUMAN, 0);
     MpCmd(MPA_MYCHAR, atoi(id + 4), 0);
     Log("game menu: survivor character picked — %s", id + 4);
-  }
+  } else return;
   if (again && k && OpenPicker(*k, PICK_SURVIVOR)) return;
   if (k) {
     k->roleFadeIn = false;
@@ -834,18 +991,21 @@ void Pressed(MenuKind* k, int id) {  // внутри AS3 — Movie уже наш
     MpCmd(MPA_MODE, MPM_CAMPAIGN, 0);
     MpCmd(MPA_AVATAR, AV_HUMAN, 0);
     MpCmd(MPA_LOBBY_OPEN, 0, 0);
-  } else if (id >= I_SERVER0 && id < I_STATUS && k->serverIds[id - I_SERVER0])
+  } else if (id >= I_SERVER0 && id < I_STATUS && k->serverIds[id - I_SERVER0]) {
     MpCmd(MPA_CONNECT, 0, k->serverIds[id - I_SERVER0]);
-  else if (id >= I_FRIEND0 && id < I_LAST && k->friendIds[id - I_FRIEND0])
+    ShowLobbyPage(*k, I_JOIN);  // сразу на страницу лобби (а не «сначала выйди» в списке серверов)
+  } else if (id >= I_FRIEND0 && id < I_LAST && k->friendIds[id - I_FRIEND0]) {
     MpCmd(MPA_CONNECT, 0, k->friendIds[id - I_FRIEND0]);
+    ShowLobbyPage(*k, I_JOIN);
+  }
   else if (id == I_INVITE) MpOpenInviteOverlay();
   else if (id == I_LOBBY_ID) AlienMod::RequestLobbyIdInput();
   else if (id >= I_INVITE0 && id < I_COUNT && k->inviteIds[id - I_INVITE0])
     MpCmd(MPA_INVITE, 0, k->inviteIds[id - I_INVITE0]);
-  else if (id == I_LAST && m.peer) MpCmd(MPA_CONNECT, 0, m.peer);
+  else if (id == I_LAST && m.peer) { MpCmd(MPA_CONNECT, 0, m.peer); ShowLobbyPage(*k, I_JOIN); }
   else if (id == I_CLIP) {
     const uint64_t to = ClipboardId();
-    if (to && to != m.me) MpCmd(MPA_CONNECT, 0, to);
+    if (to && to != m.me) { MpCmd(MPA_CONNECT, 0, to); ShowLobbyPage(*k, I_JOIN); }
     else Log("game menu: no Steam ID in the clipboard");
   } else if (id == I_ROLE && !m.started) OpenPicker(*k, PICK_HOST);
   else if (id == I_CLIENT_ROLE && m.role == MP_CLIENT && m.state == MPS_CONNECTED && !m.started) OpenPicker(*k, PICK_CLIENT);
@@ -1119,6 +1279,7 @@ void OnRunCallbacks(Invocation&) {
 void OnScreenClose(Invocation& inv) {
   const addr screen = inv.ecx;
   if (!screen) return;
+  if (s_mapScreen == screen) s_mapScreen = 0, s_mapSeenAt = 0, s_mapBackRequested = false;
   Busy busy;
   if (!busy.ok) return;
   for (MenuKind& k : s_menus) {
@@ -1204,6 +1365,15 @@ void InstallPortraits() {
 }  // namespace
 
 void GameMenuPauseBack() { s_pauseBackRequested = true; }
+bool GameMenuMapActive() {
+  const ms_t seen = s_mapSeenAt.load();
+  return seen && NowMs() - seen <= 250;
+}
+bool GameMenuMapBack() {
+  if (!GameMenuMapActive()) return false;
+  s_mapBackRequested = true;
+  return true;
+}
 
 // мультиплеер запускает режим (mp.cpp, StartMode — поток интерфейса, секция интерфейса взята): свои объекты меню отпустить
 // до закрытия экрана. Изнутри слушателя SteamAPI_RunCallbacks перехват FUN_00804f30 не срабатывает (вложенные хуки в
@@ -1236,6 +1406,10 @@ void InstallGameMenu() {
   if (rc) Attach(rc, OnRunCallbacks, nullptr, false);  // без общего замка: только своё состояние и игра
   else Log("game menu: steam_api.dll / SteamAPI_RunCallbacks not found — no buttons in the game menu");
   Attach(VA(gva::ScreenClose), OnScreenClose, nullptr, false);       // экран закрывают — свои объекты отпустить сразу
+  constexpr addr mapFrame = 0x008275e0;
+  uint32_t mapSignature = 0;
+  if (ResolveSteam() && SafeRead(VA(mapFrame), mapSignature) && mapSignature == 0x83EC8B55u)
+    Attach(VA(mapFrame), nullptr, OnMapFrame, false);
   Attach(VA(gva::GameplayStart), OnGameplayStart, nullptr, false);   // выбор на экране персонажа: наши карточки — себе
   Attach(VA(gva::ScreenSetState), OnSetState, nullptr, false);       // «назад» с нашего экрана — в меню
   for (addr a : { gva::LoadSave, gva::GameReset, gva::QueueLevel, gva::MenuLoadLevel })

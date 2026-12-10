@@ -33,6 +33,10 @@ static bool PauseMenuKey(uint32_t vk) {
   return vk != VK_ESCAPE && (PassKey(vk) || vk == VK_RETURN || vk == VK_BACK || (vk >= VK_LEFT && vk <= VK_DOWN));
 }
 static void OnGetAsyncKeyStateLeave(Invocation& inv) {
+  if (inv.arg[0] == VK_ESCAPE && InGame(inv.ra) && GameMenuMapActive()) {
+    inv.replaceRet(0);
+    return;
+  }
   if (g_mpPauseMenuOpen && InGame(inv.ra) && !PauseMenuKey(inv.arg[0])) {
     inv.replaceRet(0);
     return;
@@ -46,7 +50,9 @@ static void OnGetMessageLeave(Invocation& inv) {  // PeekMessage/GetMessage: MSG
   if (ret == 0 || ret == addr(-1) || !inv.arg[0]) return;
   addr msg = inv.arg[0];
   uint32_t m = rd<uint32_t>(msg + 4);
-  if (g_mpPauseMenuOpen && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && !PauseMenuKey(rd<uint32_t>(msg + 8))) {
+  const uint32_t keyCode = rd<uint32_t>(msg + 8);
+  if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) &&
+      ((g_mpPauseMenuOpen && !PauseMenuKey(keyCode)) || (keyCode == VK_ESCAPE && GameMenuMapActive()))) {
     wr<uint32_t>(msg + 4, WM_KEYUP);
     return;
   }
@@ -61,6 +67,7 @@ static void OnGetRawInputDataLeave(Invocation& inv) {  // (hRawInput, uiCommand,
   addr data = inv.arg[2];
   // открыто меню: движение мыши до игры не доходит — камера (и фоторежим) стоит, пока крутишь ползунки
   const bool pauseMenu = g_mpPauseMenuOpen;
+  const bool mapOpen = GameMenuMapActive();
   if (g_uiMenuShown && InGame(inv.ra) && data && inv.arg[1] == RID_INPUT && int(inv.retval()) > 0 &&
       rd<uint32_t>(data) == RIM_TYPEMOUSE && !(rd<uint16_t>(data + sizeof(RAWINPUTHEADER)) & MOUSE_MOVE_ABSOLUTE)) {
     wr<int32_t>(data + sizeof(RAWINPUTHEADER) + 12, 0);
@@ -68,14 +75,15 @@ static void OnGetRawInputDataLeave(Invocation& inv) {  // (hRawInput, uiCommand,
   }
   // открыто меню: кнопки и клавиши до Аманды тоже не пускаем (тестер: клик мимо окна меню — Рипли бьёт); ImGui
   // читает сообщения окна, а не Raw Input — ему это не мешает. Колесо в меню — прокрутка меню, не камере
-  if ((!Blocking() && !pauseMenu) || inv.arg[1] != RID_INPUT || !data || int(inv.retval()) <= 0) return;
+  if ((!Blocking() && !pauseMenu && !mapOpen) || inv.arg[1] != RID_INPUT || !data || int(inv.retval()) <= 0) return;
   uint32_t type = rd<uint32_t>(data);
   addr body = data + sizeof(RAWINPUTHEADER);
   if (type == RIM_TYPEKEYBOARD) {
     const uint16_t key = rd<uint16_t>(body + 6);
-    if (pauseMenu ? PauseMenuKey(key) : PassKey(key)) return;
+    const bool mapBack = mapOpen && key == VK_ESCAPE;
+    if (!mapBack && (pauseMenu ? PauseMenuKey(key) : (!Blocking() || PassKey(key)))) return;
     wr<uint16_t>(body + 2, rd<uint16_t>(body + 2) | RI_KEY_BREAK);  // Flags: отпускание
-    if (!pauseMenu) wr<uint16_t>(body + 6, 0);  // a held movement key still receives its release
+    if (!pauseMenu && !mapBack) wr<uint16_t>(body + 6, 0);  // a held movement key still receives its release
     wr<uint32_t>(body + 8, WM_KEYUP);      // Message
   } else if (type == RIM_TYPEMOUSE && pauseMenu) {
     const uint16_t buttons = rd<uint16_t>(body + 4);
@@ -85,7 +93,7 @@ static void OnGetRawInputDataLeave(Invocation& inv) {  // (hRawInput, uiCommand,
     // Let the game release a button held before Esc. Presses stay with the menu.
     wr<uint32_t>(body + 4, buttons & RI_MOUSE_LEFT_BUTTON_UP);
     wr<uint32_t>(body + 8, 0);
-  } else if (type == RIM_TYPEMOUSE) {
+  } else if (type == RIM_TYPEMOUSE && Blocking()) {
     if (!g_uiMenuShown && (rd<uint16_t>(body + 4) & RI_MOUSE_WHEEL)) {
       if (g_photoOn) photoWheel += int16_t(rd<uint16_t>(body + 6));  // фоторежим: колесо — FOV
       else camWheel += int16_t(rd<uint16_t>(body + 6));              // камера у Чужого: колесо — настройка камеры

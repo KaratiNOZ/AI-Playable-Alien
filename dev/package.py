@@ -16,6 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("version", nargs="?", default=DEFAULT_VERSION)
 parser.add_argument("--replace", action="store_true")
 parser.add_argument("--level-packages", type=Path, help="Root containing staged <level>/COMMANDS.PAK files")
+parser.add_argument("--avatar-data", type=Path, help="Data directory containing avatar-levels.tsv and its Zstandard deltas")
 options = parser.parse_args()
 VERSION = options.version
 if VERSION != DEFAULT_VERSION:
@@ -35,6 +36,7 @@ FILES = [
     r"setup\launcher\assets\Unbounded-OFL.txt",
     r"setup\launcher\assets\InterTight-OFL.txt",
     r"setup\launcher\assets\CREDITS.md",
+    r"setup\zstd-LICENSE.txt",
     "alienmod_api.h",
     "API.md",
     r"data\BINARY_BEHAVIOR\_DIRECTORY_CONTENTS.BML",
@@ -58,6 +60,21 @@ if options.level_packages:
     if not LEVEL_PACKAGES:
         parser.error("--level-packages does not contain staged level packages")
     FILES.extend(LEVEL_PACKAGES)
+
+if options.avatar_data:
+    manifest = options.avatar_data / "avatar-levels.tsv"
+    if not manifest.is_file():
+        parser.error("--avatar-data must contain avatar-levels.tsv")
+    avatar_files = {r"data\avatar-levels.tsv": manifest}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        relative, original, patched, size = line.split("\t")
+        level = Path(relative)
+        if level.is_absolute() or ".." in level.parts or not size.isdecimal():
+            parser.error("invalid avatar manifest entry: " + relative)
+        patch = Path("ENV", "PRODUCTION", relative + ".zst")
+        avatar_files[str(Path("data") / patch)] = options.avatar_data / patch
+    FILES.extend(avatar_files)
+    LEVEL_PACKAGES.update(avatar_files)
 
 def run(cmd):
     env = dict(os.environ, PATH=MINGW + os.pathsep + os.environ.get("PATH", ""))

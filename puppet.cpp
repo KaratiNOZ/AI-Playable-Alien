@@ -30,11 +30,10 @@
 #include "interceptor.h"
 #include "mp.h"
 #include "mp_world.h"
+#include "resolve.h"
 #include "mp_avatar_spawn.h"
 #include "pose_math.h"
-#ifdef ALIENMOD_DEV_TOOLS
 #include "photo_animation.h"
-#endif
 #include "state.h"
 #include <algorithm>
 #include <cmath>
@@ -46,7 +45,9 @@ void MpNote(const char* fmt, ...);  // mp.cpp: строка в AlienModUI.mp.log
 namespace {
 
 constexpr int kMaxB = 256;
-constexpr int kSlots = kMpMaxClients + 1;  // remote participants plus the local mirror
+constexpr int kGhostSlot = kMpMaxClients, kHostAlienSlot = kGhostSlot + 1;
+constexpr int kNpcBase = kHostAlienSlot + 1, kNpcSlots = 18;  // NPC sync: replicated AI characters (ActiveChars cap)
+constexpr int kSlots = kNpcBase + kNpcSlots;
 static_assert(kMpHumanSlots == kMpMaxClients);
 constexpr int kFr = 6;               // кадров на игрока (между ними — интерполяция)
 constexpr ms_t kDelayMs = 125;       // запас для джиттера пакетов, 20 кадров в секунду
@@ -81,6 +82,32 @@ constexpr int kMidTorsoBone = 3;
 constexpr int kLowerTorsoBones[] = {0, 1, 2};  // Hips, Pelvis, Spine
 constexpr float kLowerTorsoStrafeFactor = 0.40f, kMidTorsoStrafeFactor = 0.20f;
 constexpr float kNeckLookFactor = 0.20f, kUpperTorsoLookFactor = 0.15f, kMidTorsoLookFactor = 0.05f;
+struct EyeLookLimits {
+  float yaw, up, down;
+};
+constexpr EyeLookLimits AvatarEyeLimits(int faceRig) {
+  constexpr float radians = kPi / 180.f;
+  if (faceRig == 0) return {24.46f * radians, 16.94f * radians, 17.f * radians};
+  if (faceRig == 1) return {21.88f * radians, 15.08f * radians, 14.96f * radians};
+  return {20.f * radians, 12.f * radians, 12.f * radians};
+}
+struct EyeLookPoint {
+  float yaw, pitch;
+};
+EyeLookPoint SampleEyeLookPoint(EyeLookLimits limits, bool moving, float tension, float yawDraw, float pitchDraw) {
+  const float signedYaw = 2.f * yawDraw - 1.f;
+  const float spread = std::clamp(tension, 0.f, 1.f);
+  const float x = moving ? signedYaw * 0.24f :
+      std::copysign(0.17f + (0.39f + 0.36f * spread) * std::fabs(signedYaw), signedYaw);
+  const float verticalRoom = std::sqrt(std::max(0.f, 1.f - x * x));
+  const float y = (2.f * pitchDraw - 1.f) * verticalRoom * (moving ? 0.20f : 0.42f + 0.36f * spread);
+  return {x * limits.yaw, y * (y < 0.f ? limits.down : limits.up)};
+}
+EyeLookPoint EyeAnglesForTarget(const float direction[3], EyeLookLimits limits) {
+  const float yaw = std::atan2(direction[0], direction[2]);
+  const float pitch = std::atan2(direction[1], std::hypot(direction[0], direction[2]));
+  return {std::clamp(yaw, -limits.yaw, limits.yaw), std::clamp(pitch, -limits.down, limits.up)};
+}
 constexpr std::array<int, 16> kCurlJoints{32, 33, 35, 36, 38, 39, 41, 42, 47, 48, 50, 51, 53, 54, 56, 57};
 
 // ---------------- провод: тело STATE (после WHdr) ----------------
@@ -101,9 +128,13 @@ struct WState {
   int16_t hips[3];       // Hips (или корень) в пространстве модели, мм
   uint32_t skelHash;     // скелет (родители + число): «тот же скелет» — кости по номерам
   uint16_t nb;           // костей в позе: по номерам — все, по именам — kNamed
+  uint8_t crouched;      // 0/1 for the human player animation tree
+  uint8_t gazeActive;
+  int16_t gazeYaw, gazePitch;  // radians multiplied by 10000
   char ident[12];        // кем играет человек (AMANDA, DALLAS...), пусто — не знаем
 };
 #pragma pack(pop)
+static_assert(sizeof(WState) == kMpStateHeaderBytes, "WState header size must match mp_world.h");
 // дальше: маска (nb бит), номер большей компоненты кватерниона (по 2 бита на кость), по 3 int16 на каждую кость из маски
 constexpr float kQS = 32767.f / 0.70710678f;
 
@@ -138,6 +169,14 @@ inline int16_t Mm(float m) { return int16_t(std::clamp(std::lround(m * 1000.f), 
 
 Q PitchRotation(float angle) { return {-std::sin(angle * 0.5f), 0, 0, std::cos(angle * 0.5f)}; }
 Q YawRotation(float angle) { return {0, std::sin(angle * 0.5f), 0, std::cos(angle * 0.5f)}; }
+Q LimitedGazeRotation(const Q& direction, float weight, float maxDegrees) {
+  const float axisLength = std::hypot(direction.x, direction.y, direction.z);
+  if (axisLength < 1e-6f) return {0, 0, 0, 1};
+  const float halfAngle = std::min(weight * std::atan2(axisLength, direction.w),
+                                  maxDegrees * (kPi / 360.f));
+  const float scale = std::sin(halfAngle) / axisLength;
+  return {direction.x * scale, direction.y * scale, direction.z * scale, std::cos(halfAngle)};
+}
 float ForwardPitch(const Q& q) {
   const float y = 2.f * (q.y * q.z - q.w * q.x);
   const float x = 2.f * (q.x * q.z + q.w * q.y), z = 1.f - 2.f * (q.x * q.x + q.y * q.y);
@@ -169,15 +208,29 @@ struct Skel {
   int hips = -1;         // «Hips» или первый корень
   float restHips = 0;    // высота hips в позе привязки, м
   bool fromNames = false;
-#ifdef ALIENMOD_DEV_TOOLS
   std::array<Q, kLastLegBone - kFirstLegBone + 1> legRest{}, legParentRest{};
   bool legRestReady = false;
-  std::array<Q, PhotoAnimationLibrary::HumanoidPose::Count> namedModelRest{};
-#endif
+  Q modelRootRest{0, 0, 0, 1};
+  float standingHips = 0.93f;
+  std::array<Q, kNamed> namedModelRest{}, namedLocalRest{}, namedParentRest{};
+  std::array<int, 2> eyes{-1, -1};
+  std::array<Q, 2> eyeRest{};
+  std::array<int, 4> lids{-1, -1, -1, -1};
+  std::array<int, PhotoAnimationLibrary::FaceJoints.size()> expressionBones{};
+  std::array<bool, kMaxB> mouthBones{};
+  std::array<float, kMaxB> lipOffset{};
+  std::array<float, 3> faceUp{};
+  int faceRig = -1;
 };
 // анимация персонажа = персонаж+0x3f0; поза слоя 7 — *(анимация+0x24c): +0 скелет, +0x10 поза модели, +0x14 число.
 // hkaSkeleton: +0xc родители (int16), +0x18 кости (hkaBone по 8 байт: имя), +0x1c число, +0x24 поза привязки, +0x28 число
 bool ReadSkel(addr ch, Skel& s) {  // поток игры (BoneIndex — функция игры)
+  s.faceRig = -1;
+  s.eyes.fill(-1);
+  s.lids.fill(-1);
+  s.expressionBones.fill(-1);
+  s.mouthBones.fill(false);
+  s.lipOffset.fill(0.f);
   const addr anim = ch + 0x3f0;
   bool ok = Safe([&] {
     const addr P7 = rp(anim + 0x24c);
@@ -226,9 +279,15 @@ bool ReadSkel(addr ch, Skel& s) {  // поток игры (BoneIndex — фун�
       if (idx >= 0 && idx < s.n) s.named[k] = int16_t(idx), s.found++;
     }
   s.hips = s.named[0];
-#ifdef ALIENMOD_DEV_TOOLS
   s.legRestReady = false;
+  s.standingHips = 0.93f;
   if (s.n == 155 || s.n == 158) Safe([&] {
+    const addr pose = rp(anim + 0x24c);
+    const addr transforms = pose ? rp(pose + 0x10) : 0;
+    if (transforms && s.hips >= 0 && !rd<uint8_t>(ch + 0x2af)) {
+      const float y = rf(transforms + addr(s.hips) * 0x30 + 4);
+      if (y >= 0.75f && y <= 1.15f) s.standingHips = y;
+    }
     const addr ref = rp(s.skel + 0x24);
     if (!ref || rd<int>(s.skel + 0x28) != s.n) return;
     std::array<Q, kMaxB> model{};
@@ -248,11 +307,105 @@ bool ReadSkel(addr ch, Skel& s) {  // поток игры (BoneIndex — фун�
       s.legRest[k - kFirstLegBone] = rest(bone);
       s.legParentRest[k - kFirstLegBone] = model[s.par[bone]];
     }
-    for (size_t k = 0; k < s.namedModelRest.size(); ++k)
-      if (s.named[k] >= 0) s.namedModelRest[k] = model[s.named[k]];
+    for (size_t k = 0; k < s.namedModelRest.size(); ++k) {
+      const int bone = s.named[k];
+      if (bone < 0) continue;
+      const int parent = s.par[bone];
+      s.namedModelRest[k] = model[bone];
+      s.namedLocalRest[k] = rest(bone);
+      s.namedParentRest[k] = parent >= 0 ? model[parent] : Q{0, 0, 0, 1};
+    }
+    s.modelRootRest = model[0];
     s.legRestReady = true;
   });
-#endif
+  if (s.legRestReady && (s.n == 155 || s.n == 158)) Safe([&] {
+    const addr name = rp(s.skel + 8);
+    if (!name) return;
+    const char* rig = reinterpret_cast<const char*>(name);
+    const int kind = !strcmp(rig, "TAYLOR") ? 0 : !strcmp(rig, "SAMUELS") ? 1 : -1;
+    const int head = s.named[kHeadBone];
+    if (kind < 0 || head < 0) return;
+    const auto find = [&](const char* bone) {
+      const int i = Fn<BoneIndexFn>(va::BoneIndex)(anim, bone, 7);
+      if (i <= head || i >= s.n) return -1;
+      for (int p = s.par[i]; p >= 0; p = s.par[p])
+        if (p == head) return i;
+      return -1;
+    };
+    s.eyes = {find("LeftEye"), find("RightEye")};
+    s.lids = {find("LeftBottomLidNew"), find("LeftTopLidNew"), find("RightBottomLidNew"), find("RightTopLidNew")};
+    for (size_t i = 0; i < s.expressionBones.size(); ++i) {
+      s.expressionBones[i] = find(PhotoAnimationLibrary::FaceJoints[i].name);
+      const int bone = s.expressionBones[i], source = PhotoAnimationLibrary::FaceJoints[i].source;
+      if (bone >= 0 && source < 74 && PhotoAnimationLibrary::OppositeBrowTrack(source) < 0)
+        s.mouthBones[bone] = true;
+    }
+    if (s.eyes[0] < 0 || s.eyes[1] < 0) return;
+    const addr ref = rp(s.skel + 0x24);
+    for (size_t eye = 0; eye < s.eyes.size(); ++eye) {
+      const addr q = ref + addr(s.eyes[eye]) * 0x30 + 0x10;
+      s.eyeRest[eye] = QNorm({rf(q), rf(q + 4), rf(q + 8), rf(q + 12)});
+    }
+    const Q neutralHead = QMul(QConj(s.modelRootRest), s.namedModelRest[kHeadBone]);
+    const float up[]{0.f, 1.f, 0.f};
+    QRot(QConj(neutralHead), up, s.faceUp.data());
+    const auto lip = [&](const char* name) {
+      const int bone = find(name);
+      if (bone < 0 || s.par[bone] != head) return -1;
+      s.mouthBones[bone] = true;
+      return bone;
+    };
+    const auto height = [&](int bone) {
+      const addr t = ref + addr(bone) * 0x30;
+      return rf(t) * s.faceUp[0] + rf(t + 4) * s.faceUp[1] + rf(t + 8) * s.faceUp[2];
+    };
+    constexpr const char* pairs[][4]{
+      {"MidUpperLip", "MidLowerLip", nullptr, nullptr},
+      {"LeftUpperLip2", "LeftLowerLip2", "RightUpperLip2", "RightLowerLip2"},
+      {"LeftUpperLip3", "LeftLowerLip3", "RightUpperLip3", "RightLowerLip3"},
+      {"LeftUpperLip4", "LeftLowerLip4", "RightUpperLip4", "RightLowerLip4"},
+    };
+    float upperShift[4]{}, lowerShift[4]{};
+    for (size_t j = 0; j < std::size(pairs); ++j) {
+      const auto& group = pairs[j];
+      const int leftUpper = lip(group[0]), leftLower = lip(group[1]);
+      if (leftUpper < 0 || leftLower < 0) continue;
+      float gap = height(leftUpper) - height(leftLower);
+      const int rightUpper = group[2] ? lip(group[2]) : -1;
+      const int rightLower = group[3] ? lip(group[3]) : -1;
+      if (rightUpper >= 0 && rightLower >= 0)
+        gap = 0.5f * (gap + height(rightUpper) - height(rightLower));
+      const float seal = std::clamp(gap - 0.001f, 0.f, 0.014f);
+      upperShift[j] = -0.44f * seal;
+      lowerShift[j] = 0.56f * seal;
+      s.lipOffset[leftUpper] = upperShift[j];
+      s.lipOffset[leftLower] = lowerShift[j];
+      if (rightUpper >= 0) s.lipOffset[rightUpper] = upperShift[j];
+      if (rightLower >= 0) s.lipOffset[rightLower] = lowerShift[j];
+    }
+    constexpr const char* outer[][4]{
+      {"LeftOuterUpperLip2", "LeftOuterLowerLip2", "RightOuterUpperLip2", "RightOuterLowerLip2"},
+      {"LeftOuterUpperLip4", "LeftOuterLowerLip4", "RightOuterUpperLip4", "RightOuterLowerLip4"},
+    };
+    for (size_t j = 0; j < std::size(outer); ++j) {
+      for (size_t k = 0; k < std::size(outer[j]); ++k) {
+        const int bone = lip(outer[j][k]);
+        const size_t inner = j == 0 ? 1 : 3;
+        if (bone >= 0) s.lipOffset[bone] = k % 2 == 0 ? upperShift[inner] : lowerShift[inner];
+      }
+    }
+    constexpr const char* corners[][2]{
+      {"LeftMouthCorner", "RightMouthCorner"}, {"LeftOuterMouthCorner", "RightOuterMouthCorner"}
+    };
+    for (const auto& pair : corners) {
+      const int left = lip(pair[0]), right = lip(pair[1]);
+      if (left < 0 || right < 0) continue;
+      const float correction = 0.5f * (height(right) - height(left));
+      s.lipOffset[left] = correction;
+      s.lipOffset[right] = -correction;
+    }
+    s.faceRig = kind;
+  });
   if (s.hips < 0)
     for (int i = 0; i < s.n; i++)
       if (s.par[i] < 0) {
@@ -293,6 +446,8 @@ struct Frame {
   uint32_t ts = 0;
   ms_t recv = 0;
   uint8_t flags = 0, avatar = 0;
+  bool crouched = false, gazeActive = false;
+  float gazeYaw = 0.f, gazePitch = 0.f;
   uint32_t ent = 0, inst = 0;
   float pos[3]{}, yaw = 0, wt[3]{}, hips[3]{}, restHips = 0;
   Q wq{ 0, 0, 0, 1 };
@@ -307,6 +462,31 @@ struct Frame {
 #endif
 };
 enum BodyKind { BK_NONE = 0, BK_ALIEN, BK_ANDROID, BK_NPC, BK_PLAYER, BK_SAME, BK_HUGGER, BK_MP_HUMAN };
+struct PuppetGaze {
+  bool active = false;
+  float yaw = 0.f, pitch = 0.f;
+};
+struct AvatarFace {
+  float yaw = 0.f, pitch = 0.f, blink = 0.f, attention = 0.f;
+  V3 target{};
+  V3 heldPoint{};
+  float holdWeight = 0.f;
+  const PhotoAnimationLibrary::FaceClips* clips = nullptr;
+  std::array<float, size_t(PhotoAnimationLibrary::FaceExpression::Count)> expressions{};
+};
+struct AvatarHands {
+  const PhotoAnimationLibrary::HandIdlePose *from = nullptr, *to = nullptr;
+  float blend = 0.f;
+};
+struct ViewActivity {
+  bool valid = false;
+  float yaw = 0.f, pitch = 0.f;
+  V3 origin{};
+  ms_t lastInput = 0;
+};
+ViewActivity s_viewActivity;
+PuppetGaze s_viewGaze;  // published to the state sender under s_lock
+
 struct Slot {
   bool used = false, ghost = false, forget = false;
   uint64_t who = 0;
@@ -327,6 +507,10 @@ struct Slot {
   ms_t ventTryAt = 0, pickTryAt = 0;
   float dist = -1;
   bool worldLogged = false;
+  bool nativeVisual = false;
+  PuppetGaze gaze;
+  AvatarFace face;
+  AvatarHands hands;
   int moves = 0;
   bool same = false;                 // тот же персонаж в третьем лице
   bool attacking = false;            // его Чужой бьёт: кукла отпущена (поток игры пишет под s_lock)
@@ -339,6 +523,24 @@ Slot s_slot[kSlots];
 std::atomic<addr> s_animKey[kSlots];      // анимация куклы — для горячего хука (без замка)
 std::atomic<uint32_t> s_applied[kSlots];  // поз подменено (для меню)
 std::atomic<bool> s_poseOk[kSlots];
+std::atomic<bool> s_gazeApplied[kSlots]{};
+std::atomic<unsigned> s_ventPoseFrame[kSlots]{};  // current frame, previous frame, blend byte; zero: standing
+struct VentPoseLoop {
+  unsigned start = 0, count = 0;
+};
+std::array<VentPoseLoop, 2> s_ventLoops{};
+std::vector<PhotoAnimationLibrary::HumanoidPose> s_ventPoses;  // immutable after publication
+struct VentPoseClock {
+  addr actor = 0;
+  bool moving = false;
+  ms_t lastTick = 0;
+  float seconds = 0.f;
+  V3 previous{};
+  bool hasPosition = false;
+  unsigned transitionFrom = 0;
+  ms_t transitionAt = 0;
+};
+std::array<VentPoseClock, kSlots> s_ventClocks{};
 SRWLOCK s_lock = SRWLOCK_INIT;
 struct Shared {
   Shared() { AcquireSRWLockShared(&s_lock); }
@@ -349,8 +551,33 @@ struct Excl {
   ~Excl() { ReleaseSRWLockExclusive(&s_lock); }
 };
 
+PuppetGaze ReadCameraGaze(ms_t now, addr actor) {
+  V3 origin{}, direction{};
+  if (!actor || !ViewDir(origin, direction)) return {};
+  const float yaw = std::atan2(direction.x, direction.z);
+  const float pitch = std::atan2(direction.y, std::hypot(direction.x, direction.z));
+  if (!std::isfinite(yaw) || !std::isfinite(pitch)) return {};
+  V3 position = s_viewActivity.origin;
+  Safe([&] { position = rv3(actor + 0x70); });
+  auto& previous = s_viewActivity;
+  const bool moved = !previous.valid ||
+      std::fabs(WrapPi(yaw - previous.yaw)) > 0.006f || std::fabs(pitch - previous.pitch) > 0.006f ||
+      std::hypot(position.x - previous.origin.x, position.y - previous.origin.y,
+                 position.z - previous.origin.z) > 0.035f;
+  const bool input = Down('W') || Down('A') || Down('S') || Down('D') ||
+      Down(VK_UP) || Down(VK_DOWN) || Down(VK_LEFT) || Down(VK_RIGHT) ||
+      Down(VK_CONTROL) || Down(VK_LBUTTON) || Down(VK_RBUTTON);
+  if (!previous.valid || (GameFocused() && (moved || input))) previous = {true, yaw, pitch, position, now};
+  return {now - previous.lastInput < 4500, yaw, pitch};
+}
+
 struct Mine { addr ch = 0; int avatar = 0; Skel sk; char fp[12]{}; };
 Mine s_mine;  // своё тело (под s_lock)
+Mine s_hostAlien;
+std::atomic<bool> s_captureHostAlien{ false };
+struct NpcMine { Mine m; uint32_t ent = 0, inst = 0; bool live = false; };
+NpcMine s_npcMine[kNpcSlots];                 // NPC хоста для репликации (под s_lock)
+std::atomic<bool> s_captureNpcs{ false };
 char s_identHint[12]{};                    // кем играю — подсказка лобби (под s_lock)
 bool s_identWeak = false;                  // подсказка — только если по своей модели не узнать
 std::atomic<addr> s_myChar{ 0 };          // своё тело — для горячего хука удара
@@ -403,8 +630,13 @@ int SlotOf(uint64_t who, bool alloc) {  // под s_lock (исключитель
   for (int i = 0; i < kSlots; i++)
     if (s_slot[i].used && s_slot[i].who == who) return i;
   if (!alloc) return -1;
-  for (int i = 0; i < kSlots; i++)
-    if ((i == kSlots - 1) == (who == kGhostId) && !s_slot[i].used && !s_slot[i].body) {
+  int begin, end;
+  if (who == kGhostId) { begin = kGhostSlot; end = begin + 1; }
+  else if (who == kMpHostAlienId) { begin = kHostAlienSlot; end = begin + 1; }
+  else if (MpIsNpcId(who)) { begin = kNpcBase; end = kSlots; }
+  else { begin = 0; end = kMpMaxClients; }
+  for (int i = begin; i < end; i++)
+    if (!s_slot[i].used && !s_slot[i].body) {
       Slot& s = s_slot[i];
       s.used = true, s.ghost = who == kGhostId, s.forget = false;
       s.who = who, s.count = 0, s.head = -1, s.offOk = false, s.pk = 0, s.fps = 0, s.lastRecv = 0;
@@ -428,12 +660,15 @@ bool OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
   WState h;
   memcpy(&h, b, sizeof h);
   if (!ghost && (h.who == me || h.who <= kGhostId)) return false;
+  if ((h.who == kMpHostAlienId) != (sender == kMpHostAlienId)) return false;
   if (sender && (h.who != sender || h.avatar != senderAvatar)) return false;
   if (h.level != level || h.nb > kMaxB || h.avatar >= AV_COUNT || h.avatar == AV_SPECTATOR) return false;
   for (int i = 0; i < 3; ++i)
     if (!std::isfinite(h.pos[i]) || !std::isfinite(h.wt[i])) return false;
   if (!std::isfinite(h.yaw)) return false;
 
+  if (h.crouched > 1 || h.gazeActive > 1 || ((h.crouched || h.gazeActive) && h.avatar != AV_HUMAN)) return false;
+  if (std::abs(int(h.gazeYaw)) > 31416 || std::abs(int(h.gazePitch)) > 15708) return false;
   const bool posed = (h.flags & F_POSE) != 0;
   const size_t maskN = (size_t(h.nb) + 7) / 8, idxN = (size_t(h.nb) + 3) / 4;
   if (posed != (h.nb != 0)) return false;
@@ -451,6 +686,10 @@ bool OnState(const uint8_t* b, size_t n, uint64_t me, uint16_t level, bool ghost
   if (preview) f.previewPose = *preview;
 #endif
   f.ts = h.ts, f.recv = NowMs(), f.flags = h.flags, f.avatar = h.avatar, f.ent = h.ent, f.inst = h.inst;
+  f.crouched = h.crouched != 0;
+  f.gazeActive = h.gazeActive != 0;
+  f.gazeYaw = h.gazeYaw / 10000.f;
+  f.gazePitch = h.gazePitch / 10000.f;
   memcpy(f.pos, h.pos, sizeof f.pos);
   f.yaw = h.yaw;
   f.wq = QNorm({ h.wq[0] / 32767.f, h.wq[1] / 32767.f, h.wq[2] / 32767.f, h.wq[3] / 32767.f });
@@ -504,11 +743,28 @@ struct Target {
   int16_t par[kMaxB];
   uint8_t has[kMaxB];
   uint8_t headDelta[kMaxB];
-#ifdef ALIENMOD_DEV_TOOLS
   uint8_t localRotation[kMaxB];
   float upperWeight[kMaxB];
   Q upperBase[kMaxB];
+  float localBlend = 1.f;
+  bool useOwnWorld = false;
+  PuppetGaze gaze;
+  AvatarFace face;
+  std::array<int, 2> eyes;
+  std::array<Q, 2> eyeRest;
+  std::array<int, 4> eyelids;
+  std::array<int8_t, kMaxB> expressionTrack;
+  std::array<bool, kMaxB> mouthBones;
+  std::array<float, kMaxB> lipOffset;
+  std::array<float, 3> faceUp;
+  EyeLookLimits eyeLimits = AvatarEyeLimits(-1);
+  bool animateFace = false;
+  int gazeMidTorso = -1, gazeTorso = -1, gazeNeck = -1, gazeHead = -1;
+  bool gazeTorsoInheritsMid = false;
+  Q gazeRootRest, gazeNeckRest, gazeHeadRest;
+#ifdef ALIENMOD_DEV_TOOLS
   bool nativeLegPose = false;
+  std::array<float, 2> footContact{};
 #endif
   Q q[kMaxB];
   std::array<int16_t, kCurlJoints.size()> curlJoint{}, curlChild{};
@@ -527,9 +783,13 @@ bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (раз
   memcpy(T.par, s.sk.par, sizeof(int16_t) * size_t(T.n));
   memset(T.has, 0, size_t(T.n));
   memset(T.headDelta, 0, size_t(T.n));
-#ifdef ALIENMOD_DEV_TOOLS
   memset(T.localRotation, 0, size_t(T.n));
   std::fill_n(T.upperWeight, T.n, 0.f);
+  T.localBlend = 1.f;
+  T.useOwnWorld = false;
+  T.gaze = {};
+  T.animateFace = false;
+#ifdef ALIENMOD_DEV_TOOLS
   T.nativeLegPose = false;
 #endif
   T.relaxHands = false;
@@ -624,6 +884,9 @@ bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (раз
         }
         T.hipsHeight = a.nativePreview
             ? previous.hipsHeight + (pose.hipsHeight - previous.hipsHeight) * m.t : pose.hipsHeight;
+        for (size_t side = 0; side < T.footContact.size(); ++side)
+          T.footContact[side] = a.nativePreview && m.t < 0.99f
+              ? std::min(previous.footContact[side], pose.footContact[side]) : pose.footContact[side];
         T.nativeLegPose = true;
       }
 #endif
@@ -646,12 +909,135 @@ bool BuildTarget(const Slot& s, ms_t now, Target& T) {  // под s_lock (раз
   }
   return true;
 }
+bool BuildNativeAvatarTarget(const Slot& s, const PhotoAnimationLibrary::HumanoidPose* pose, Target& t) {
+  if (!s.sk.legRestReady || s.kind != BK_MP_HUMAN) return false;
+  t.n = s.sk.n;
+  std::copy_n(s.sk.par, t.n, t.par);
+  std::fill_n(t.has, t.n, 0);
+  std::fill_n(t.headDelta, t.n, 0);
+  std::fill_n(t.localRotation, t.n, 0);
+  std::fill_n(t.upperWeight, t.n, 0.f);
+  t.useOwnWorld = true;
+  t.localBlend = 1.f;
+  t.hidden = t.hips = t.relaxHands = false;
+  t.hipsIdx = pose ? s.sk.hips : -1;
+  t.hipsHeight = pose ? s.sk.standingHips + pose->hipsHeight : 0.f;
+  t.gaze = s.gaze;
+  t.animateFace = s.sk.faceRig >= 0;
+  t.face = s.face;
+  t.eyes = s.sk.eyes;
+  t.eyeLimits = AvatarEyeLimits(s.sk.faceRig);
+  t.eyeRest = s.sk.eyeRest;
+  t.eyelids = s.sk.lids;
+  std::copy_n(s.sk.mouthBones.begin(), t.n, t.mouthBones.begin());
+  std::copy_n(s.sk.lipOffset.begin(), t.n, t.lipOffset.begin());
+  t.faceUp = s.sk.faceUp;
+  std::fill_n(t.expressionTrack.begin(), t.n, int8_t{-1});
+  for (size_t i = 0; i < s.sk.expressionBones.size(); ++i) {
+    const int bone = s.sk.expressionBones[i];
+    if (bone >= 0) t.expressionTrack[bone] = int8_t(i);
+  }
+  t.gazeMidTorso = s.sk.named[kMidTorsoBone];
+  t.gazeTorso = -1;
+  for (const int bone : kUpperTorsoBones) {
+    if (s.sk.named[bone] < 0) continue;
+    t.gazeTorso = s.sk.named[bone];
+    break;
+  }
+  t.gazeTorsoInheritsMid = false;
+  if (t.gazeTorso >= 0 && t.gazeMidTorso >= 0) {
+    for (int p = t.par[t.gazeTorso]; p >= 0; p = t.par[p]) {
+      if (p != t.gazeMidTorso) continue;
+      t.gazeTorsoInheritsMid = true;
+      break;
+    }
+  }
+  t.gazeNeck = s.sk.named[kFirstNeckBone];
+  const int head = s.sk.named[kHeadBone] >= 0 ? kHeadBone : kHeadChildBone;
+  t.gazeHead = s.sk.named[head];
+  t.gazeRootRest = s.sk.modelRootRest;
+  t.gazeNeckRest = s.sk.namedModelRest[kFirstNeckBone];
+  t.gazeHeadRest = s.sk.namedModelRest[head];
+#ifdef ALIENMOD_DEV_TOOLS
+  t.nativeLegPose = false;
+#endif
+  if (pose) {
+    for (size_t k = 0; k < pose->Count; ++k) {
+      const int own = s.sk.named[k];
+      if (own < 0 || !pose->has[k]) continue;
+      const Q parent = s.sk.namedParentRest[k];
+      const Q delta = QMul(QMul(QConj(parent), pose->rotation[k]), parent);
+      t.q[own] = QNorm(QMul(delta, s.sk.namedLocalRest[k]));
+      t.has[own] = t.localRotation[own] = 1;
+    }
+  }
+  if (s.hands.from) {
+    constexpr int joints = PhotoAnimationLibrary::HandIdleJointsPerSide;
+    constexpr int firstWrist = 24;
+    constexpr int firstFinger = 32;
+    static_assert(firstFinger + 2 * (joints - 1) == kNamed);
+    for (int i = 0; i < 2 * joints; ++i) {
+      const int side = i / joints, joint = i % joints;
+      const int k = joint == 0 ? firstWrist + side * 7 : firstFinger + side * (joints - 1) + joint - 1;
+      const int own = s.sk.named[k];
+      if (own < 0) continue;
+      const Q turn = QNlerp((*s.hands.from)[i], (*s.hands.to)[i], s.hands.blend);
+      const Q parent = s.sk.namedParentRest[k];
+      const Q delta = QMul(QMul(QConj(parent), turn), parent);
+      t.q[own] = QNorm(QMul(delta, s.sk.namedLocalRest[k]));
+      t.has[own] = t.localRotation[own] = 1;
+    }
+  }
+  return pose || t.gaze.active || t.animateFace || s.hands.from;
+}
+
 struct X { float t[3]; Q q; float s[3]; };
 #ifdef ALIENMOD_DEV_TOOLS
 std::atomic<addr> s_probeRestAnim{0};
 std::atomic<bool> s_probeRestReported{false};
+std::array<std::atomic<addr>, 2> s_calibrationAnim{};
+std::array<std::atomic<bool>, 2> s_calibrationReported{};
+std::array<std::atomic<int>, 2> s_calibrationYaw{}, s_calibrationPitch{};
+struct EyeCalibration {
+  bool hasObserver = false;
+  V3 observer{};
+  float pitch = 0.f;
+};
+EyeCalibration s_calibrationEyes;
+constexpr float kCalibrationYawLimit = 45.f * kPi / 180.f;
+constexpr float kCalibrationPitchLimit = 35.f * kPi / 180.f;
+float CalibrationEyePitch(int faceRig) {
+  if (faceRig < 0) return s_calibrationEyes.pitch;
+  const auto limits = AvatarEyeLimits(faceRig);
+  return std::clamp(s_calibrationEyes.pitch, -limits.down, limits.up);
+}
 
-bool ApplyProbeReferencePose(addr anim) {
+void RotateReferenceBranch(X* model, addr parents, int count, int joint, const Q& turn) {
+  const X pivot = model[joint];
+  bool follows[kMaxB]{};
+  follows[joint] = true;
+  for (int i = joint; i < count; ++i) {
+    const int parent = rd<int16_t>(parents + i * 2);
+    if (i != joint && (parent < joint || !follows[parent])) continue;
+    follows[i] = true;
+    X& bone = model[i];
+    const float relative[]{bone.t[0] - pivot.t[0], bone.t[1] - pivot.t[1], bone.t[2] - pivot.t[2]};
+    float rotated[3]{};
+    QRot(turn, relative, rotated);
+    for (int axis = 0; axis < 3; ++axis) bone.t[axis] = pivot.t[axis] + rotated[axis];
+    bone.q = QNorm(QMul(turn, bone.q));
+  }
+}
+
+void StraightenCalibrationArm(X* model, addr parents, int count, int joint, int end, float side) {
+  const X& pivot = model[joint];
+  const X& tip = model[end];
+  const float dx = tip.t[0] - pivot.t[0], dy = tip.t[1] - pivot.t[1], dz = tip.t[2] - pivot.t[2];
+  const Q turn = QNorm({0.f, dz * side, -dy * side, std::hypot(dx, dy, dz) + dx * side});
+  RotateReferenceBranch(model, parents, count, joint, turn);
+}
+
+bool ApplyReferencePose(addr anim, const Skel* calibration = nullptr, float* yawOut = nullptr) {
   const addr pose = rp(anim + 0x24c);
   if (!pose) return false;
   const addr skeleton = rp(pose);
@@ -672,6 +1058,7 @@ bool ApplyProbeReferencePose(addr anim) {
       if (!std::isfinite(local.t[axis]) || !std::isfinite(local.s[axis])) return false;
     if (!std::isfinite(local.q.x) || !std::isfinite(local.q.y) || !std::isfinite(local.q.z) || !std::isfinite(local.q.w)) return false;
     local.q = QNorm(local.q);
+    if (calibration && i == 0) local.q = {0, 0, 0, 1};
     model[i] = local;
     if (parent < 0) continue;
     const X& p = model[parent];
@@ -685,10 +1072,41 @@ bool ApplyProbeReferencePose(addr anim) {
     }
     m.q = QNorm(QMul(p.q, local.q));
   }
+  if (calibration) {
+    // The models bind in an A-pose. Raise the arms and straighten the elbows for calibration.
+    constexpr int arms[][3]{{19, 21, 24}, {26, 28, 31}};
+    for (const auto& arm : arms) {
+      const int upper = calibration->named[arm[0]], forearm = calibration->named[arm[1]], hand = calibration->named[arm[2]];
+      if (upper < 0 || forearm <= upper || hand <= forearm || hand >= count) return false;
+      const float side = model[forearm].t[0] > model[upper].t[0] ? 1.f : -1.f;
+      StraightenCalibrationArm(model, parents, count, upper, forearm, side);
+      StraightenCalibrationArm(model, parents, count, forearm, hand, side);
+    }
+    float yaw = 0.f;
+    if (s_calibrationEyes.hasObserver && calibration->eyes[0] >= 0 && calibration->eyes[1] >= 0) {
+      float world[16];
+      for (int i = 0; i < 16; ++i) world[i] = rf(anim + 0x10 + addr(i) * 4);
+      const auto& observer = s_calibrationEyes.observer;
+      const float delta[]{observer.x - world[12], observer.y - world[13], observer.z - world[14]};
+      float target[3]{};
+      QRot(QConj(QFromRowMatrix(world)), delta, target);
+      const auto& left = model[calibration->eyes[0]];
+      const auto& right = model[calibration->eyes[1]];
+      const float x = target[0] - 0.5f * (left.t[0] + right.t[0]);
+      const float z = target[2] - 0.5f * (left.t[2] + right.t[2]);
+      const int rig = calibration->faceRig;
+      const float limit = rig >= 0 ? AvatarEyeLimits(rig).yaw : kCalibrationYawLimit;
+      yaw = std::clamp(std::atan2(x, z), -limit, limit);
+    }
+    const Q gaze = QMul(YawRotation(yaw), PitchRotation(CalibrationEyePitch(calibration->faceRig)));
+    for (const int eye : calibration->eyes)
+      if (eye >= 0 && eye < count) RotateReferenceBranch(model, parents, count, eye, gaze);
+    *yawOut = yaw;
+  }
 
   const addr header = Fn<PoseSyncFn>(kPoseSync)(pose);
   const addr output = header ? rp(header) : 0;
-  if (!output || rd<int>(header + 4) != count || s_probeRestAnim.load() != anim) return false;
+  if (!output || rd<int>(header + 4) != count) return false;
   for (int i = 0; i < count; ++i) {
     const addr bone = output + addr(i) * 0x30;
     const X& m = model[i];
@@ -701,12 +1119,29 @@ bool ApplyProbeReferencePose(addr anim) {
   return true;
 }
 #endif
-bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
+bool AvatarIsInLocomotion(addr actor) {
+  const addr action = rp(actor + 0x36c);
+  if (!action) return false;
+  const auto primary = rd<uint8_t>(action + 0x1a);
+  return primary == 1 || primary == 13 || primary == 18 || (primary >= 55 && primary <= 59);
+}
+bool AvatarAnimationAllowsGaze(addr actor) {
+  if (!AvatarIsInLocomotion(actor)) return false;
+  const addr secondary = rp(actor + va::SecActOff + 2 * 8);
+  if (!secondary) return true;
+  const auto type = rd<uint16_t>(secondary + 0x1e);
+  return type != 0x13 && (type < 0x0f || type > 0x12 || !rd<uint8_t>(actor + va::CharLookValid));
+}
+
+bool ApplyTarget(addr anim, const Target& T, bool& gazeApplied) {  // под Safe, без s_lock
   const addr P7 = rp(anim + 0x24c);
   if (!P7) return false;
   const addr hdr = Fn<PoseSyncFn>(kPoseSync)(P7);  // синхронизировать позу модели (игра сделает то же сразу после)
   if (!hdr) return false;
   const addr arr = rp(hdr);
+  const addr nativeLocal = rp(P7 + 4);
+  const addr faceSkeleton = T.animateFace ? rp(P7) : 0;
+  const addr faceRest = faceSkeleton ? rp(faceSkeleton + 0x24) : 0;
   const int n = rd<int>(hdr + 4);
   if (!arr || n != T.n) return false;
   float a[16];
@@ -714,9 +1149,12 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
   const Q qw = QFromRowMatrix(a);
   const float tw[3] = { a[12], a[13], a[14] };
   // поправка: тело на экране — там и так, как у него: M' = conj(qw)·qs·M, t' = conj(qw)(ts − tw)
-  const Q cw = QConj(qw), qc = QNorm(QMul(cw, T.ws));
-  float dt[3] = { T.wt[0] - tw[0], T.wt[1] - tw[1], T.wt[2] - tw[2] }, tc[3];
-  QRot(cw, dt, tc);
+  const Q cw = QConj(qw), qc = T.useOwnWorld ? Q{0, 0, 0, 1} : QNorm(QMul(cw, T.ws));
+  float tc[3]{};
+  if (!T.useOwnWorld) {
+    const float dt[3] = { T.wt[0] - tw[0], T.wt[1] - tw[1], T.wt[2] - tw[2] };
+    QRot(cw, dt, tc);
+  }
   if (T.hidden) {  // в вентиляции: все кости в одну точку, масштаб 0
     for (int i = 0; i < n; i++) {
       const addr b = arr + addr(i) * 0x30;
@@ -728,12 +1166,12 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
   static thread_local X* L = nullptr;  // своя поза в локальном виде (у каждого рабочего потока свой буфер)
   if (!L) L = static_cast<X*>(HeapAlloc(GetProcessHeap(), 0, sizeof(X) * kMaxB));
   if (!L) return false;
-  auto load = [&](int i, X& x) {
-    const addr b = arr + addr(i) * 0x30;
+  const auto loadTransform = [](addr b, X& x) {
     x.t[0] = rf(b), x.t[1] = rf(b + 4), x.t[2] = rf(b + 8);
     x.q = { rf(b + 0x10), rf(b + 0x14), rf(b + 0x18), rf(b + 0x1c) };
     x.s[0] = rf(b + 0x20), x.s[1] = rf(b + 0x24), x.s[2] = rf(b + 0x28);
   };
+  const auto load = [&](int i, X& x) { loadTransform(arr + addr(i) * 0x30, x); };
   for (int i = 0; i < n; i++) {  // локальная = (модель родителя)^-1 · модель
     X m;
     load(i, m);
@@ -772,12 +1210,80 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
       L[joint].q = QMul(L[joint].q, {local[0] * factor, local[1] * factor, local[2] * factor, std::cos(half)});
     }
   }
+  Q midTorsoLook{}, torsoLook{}, neckLook{}, headLook{};
+  Q eyeLook{0, 0, 0, 1};
+  const bool animationOwnsHead = T.useOwnWorld && !AvatarAnimationAllowsGaze(anim - 0x3f0);
+  const bool facialLocomotion = T.animateFace && T.face.clips && AvatarIsInLocomotion(anim - 0x3f0);
+  const bool expressionActive = facialLocomotion &&
+      std::any_of(T.face.expressions.begin(), T.face.expressions.end(), [](float weight) { return weight > 0.001f; }) &&
+      nativeLocal;
+  const bool follow = T.gaze.active && !animationOwnsHead;
+  gazeApplied = follow && (T.gazeMidTorso >= 0 || T.gazeTorso >= 0 || T.gazeNeck >= 0 || T.gazeHead >= 0);
+  if (follow) {
+    const float cosPitch = std::cos(T.gaze.pitch);
+    const float worldDirection[3]{std::sin(T.gaze.yaw) * cosPitch, std::sin(T.gaze.pitch),
+                                  std::cos(T.gaze.yaw) * cosPitch};
+    float direction[3]{};
+    QRot(cw, worldDirection, direction);
+    const float yaw = std::atan2(direction[0], direction[2]);
+    const float pitch = std::atan2(direction[1], std::hypot(direction[0], direction[2]));
+    const Q look = QMul(YawRotation(yaw), PitchRotation(pitch));
+    const Q rootBasis = QMul(L[0].q, QConj(T.gazeRootRest));
+    midTorsoLook = LimitedGazeRotation(look, 0.05f, 30.f);
+    torsoLook = LimitedGazeRotation(look, 0.20f, 30.f);
+    // The upper torso already receives its ancestor's camera turn.
+    if (T.gazeTorsoInheritsMid) torsoLook = QMul(torsoLook, QConj(midTorsoLook));
+    neckLook = QNorm(QMul(LimitedGazeRotation(look, 0.40f, 20.f), QMul(rootBasis, T.gazeNeckRest)));
+    headLook = QNorm(QMul(LimitedGazeRotation(look, 1.f, 80.f), QMul(rootBasis, T.gazeHeadRest)));
+  }
   for (int i = 0; i < n; i++) {  // новая поза модели: повороты — его, длины костей — свои; родители раньше детей
     const int p = T.par[i];
     X m = L[i];
-#ifdef ALIENMOD_DEV_TOOLS
-    if (T.localRotation[i]) m.q = T.q[i];
-#endif
+    if (nativeLocal && follow && (i == T.gazeMidTorso || i == T.gazeTorso)) {
+      const addr q = nativeLocal + addr(i) * 0x30 + 0x10;
+      m.q = QNorm({rf(q), rf(q + 4), rf(q + 8), rf(q + 12)});
+    }
+    if (nativeLocal && T.animateFace && T.face.clips) {
+      const auto lid = std::find(T.eyelids.begin(), T.eyelids.end(), i);
+      const bool isLid = lid != T.eyelids.end();
+      const int expression = T.expressionTrack[i];
+      const bool closedMouth = facialLocomotion && faceRest && T.mouthBones[i];
+      const int browPartner = expression >= 0 ?
+          PhotoAnimationLibrary::OppositeBrowTrack(PhotoAnimationLibrary::FaceJoints[expression].source) : -1;
+      const bool matchedBrow = facialLocomotion && faceRest && browPartner >= 0;
+      if (isLid || closedMouth || matchedBrow || (expressionActive && expression >= 0)) {
+        // Rebase additive layers on the native pose, which is not changed by repeated model submissions.
+        const addr base = closedMouth || matchedBrow ? faceRest : nativeLocal;
+        loadTransform(base + addr(i) * 0x30, m);
+        const Q neutral{0, 0, 0, 1};
+        const auto apply = [&](const ReplayPose::Bone& delta, float weight) {
+          m.q = QNorm(QMul(m.q, QNlerp(neutral, delta.rotation, weight)));
+          for (int axis = 0; axis < 3; ++axis) m.t[axis] += delta.translation[axis] * weight;
+        };
+        if (closedMouth)
+          for (int axis = 0; axis < 3; ++axis) m.t[axis] += T.lipOffset[i] * T.faceUp[axis];
+        if (!closedMouth && expressionActive && expression >= 0) {
+          for (size_t layer = 0; layer < T.face.expressions.size(); ++layer) {
+            const float influence = isLid ? 1.f - T.face.blink : 1.f;
+            const float weight = T.face.expressions[layer] * influence;
+            if (weight <= 0.001f || !T.face.clips->expressionReady[layer]) continue;
+            const auto& delta = T.face.clips->expressions[layer][expression];
+            if (matchedBrow) {
+              const auto& opposite = T.face.clips->expressions[layer][browPartner];
+              float lift = 0.f;
+              for (int axis = 0; axis < 3; ++axis)
+                lift += 0.5f * (delta.translation[axis] + opposite.translation[axis]) * T.faceUp[axis];
+              for (int axis = 0; axis < 3; ++axis) m.t[axis] += T.faceUp[axis] * lift * weight;
+            } else {
+              apply(delta, weight);
+            }
+          }
+        }
+        if (isLid) apply(T.face.clips->blink[lid - T.eyelids.begin()], T.face.blink);
+      }
+    }
+    const bool preserveNativeRotation = animationOwnsHead && (i == T.gazeNeck || i == T.gazeHead);
+    if (T.localRotation[i] && !preserveNativeRotation) m.q = QNlerp(m.q, T.q[i], T.localBlend);
     if (p >= 0 && p < i) {
       const X& P = L[p];  // уже новая
       const float st[3] = { P.s[0] * m.t[0], P.s[1] * m.t[1], P.s[2] * m.t[2] };
@@ -786,26 +1292,46 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
       for (int k = 0; k < 3; k++) m.t[k] = P.t[k] + o[k], m.s[k] = P.s[k] * m.s[k];
       m.q = QMul(P.q, m.q);
     }
-    #ifdef ALIENMOD_DEV_TOOLS
     if (T.upperWeight[i] > 0.f) {
       X nativePose;
       load(i, nativePose);
       m.q = QNlerp(nativePose.q, T.upperBase[i], T.upperWeight[i]);
       if (T.headDelta[i]) m.q = ApplyHeadDelta(T.q[i], m.q);
-    } else
-    #endif
-    if (T.headDelta[i]) {
+    } else if (T.headDelta[i]) {
       X nativePose;
       load(i, nativePose);
       m.q = ApplyHeadDelta(T.q[i], nativePose.q);
-    } else if (T.has[i]
-#ifdef ALIENMOD_DEV_TOOLS
-               && !T.localRotation[i]
-#endif
-    ) m.q = T.q[i];
+    } else if (T.has[i] && !T.localRotation[i]) m.q = T.q[i];
+    if (follow && i == T.gazeMidTorso) m.q = QNorm(QMul(midTorsoLook, m.q));
+    if (follow && i == T.gazeTorso) m.q = QNorm(QMul(torsoLook, m.q));
+    if (follow && i == T.gazeNeck) m.q = neckLook;
+    if (follow && i == T.gazeHead) m.q = headLook;
+    if (T.animateFace && i == T.gazeHead) {
+      const Q neutralHead = QMul(QConj(T.gazeRootRest), T.gazeHeadRest);
+      const Q headBasis = QNorm(QMul(m.q, QConj(neutralHead)));
+      float yaw = T.face.yaw, pitch = T.face.pitch;
+      const auto aimAt = [&](const V3& point, float weight, bool retainPointBehindHead) {
+        if (weight <= 0.f) return;
+        const float delta[3]{point.x - tw[0], point.y - tw[1], point.z - tw[2]};
+        float target[3]{}, fromHead[3]{}, direction[3]{};
+        QRot(cw, delta, target);
+        for (int axis = 0; axis < 3; ++axis) fromHead[axis] = target[axis] - m.t[axis];
+        QRot(QConj(headBasis), fromHead, direction);
+        if (!retainPointBehindHead && direction[2] <= 0.f) return;
+        const auto angles = EyeAnglesForTarget(direction, T.eyeLimits);
+        yaw += (angles.yaw - yaw) * weight;
+        pitch += (angles.pitch - pitch) * weight;
+      };
+      aimAt(T.face.heldPoint, T.face.holdWeight, true);
+      aimAt(T.face.target, T.face.attention, false);
+      eyeLook = QMul(QMul(headBasis, QMul(YawRotation(yaw), PitchRotation(pitch))), QConj(headBasis));
+    }
+    if (T.animateFace && (i == T.eyes[0] || i == T.eyes[1]))
+      m.q = QNorm(QMul(eyeLook, QMul(L[p].q, T.eyeRest[i == T.eyes[1]])));
     if (i == T.hipsIdx) {
       if (T.hips) memcpy(m.t, T.hipsT, sizeof m.t);
-      m.t[1] += T.hipsHeight;
+      if (T.useOwnWorld) m.t[1] = T.hipsHeight;
+      else m.t[1] += T.hipsHeight;
     }
     L[i] = m;
   }
@@ -820,6 +1346,9 @@ bool ApplyTarget(addr anim, const Target& T) {  // под Safe, без s_lock
   }
   return true;
 }
+#ifdef ALIENMOD_DEV_TOOLS
+thread_local std::array<float, 2> s_ikFootContact{};
+#endif
 void ApplyPuppetPose(addr anim, bool beforeIk = false) {  // горячий: рабочий поток рендера
   int si = -1;
   for (int i = 0; i < kSlots; i++)
@@ -835,7 +1364,27 @@ void ApplyPuppetPose(addr anim, bool beforeIk = false) {  // горячий: р�
   {
     Shared l;
     const Slot& s = s_slot[si];
-    ok = s.body && s.body + 0x3f0 == anim && BuildTarget(s, NowMs(), *T);
+    const unsigned ventState = s_ventPoseFrame[si].load();
+    const unsigned frame = ventState & 0xffu, from = (ventState >> 8) & 0xffu;
+    ok = false;
+    if (s.body && s.body + 0x3f0 == anim) {
+      if (!s.nativeVisual) {
+        ok = BuildTarget(s, NowMs(), *T);
+      } else if (!beforeIk && !frame) {
+        ok = BuildNativeAvatarTarget(s, nullptr, *T);
+      } else if (!beforeIk) {
+        auto pose = s_ventPoses[frame - 1];
+        if (from) {
+          const auto& previous = s_ventPoses[from - 1];
+          const float blend = float(ventState >> 16) / 255.f;
+          for (size_t k = 0; k < pose.Count; ++k)
+            if (previous.has[k] && pose.has[k])
+              pose.rotation[k] = QNlerp(previous.rotation[k], pose.rotation[k], blend);
+          pose.hipsHeight = previous.hipsHeight + (pose.hipsHeight - previous.hipsHeight) * blend;
+        }
+        ok = BuildNativeAvatarTarget(s, &pose, *T);
+      }
+    }
   }
   if (!ok) return;
 #ifdef ALIENMOD_DEV_TOOLS
@@ -843,19 +1392,38 @@ void ApplyPuppetPose(addr anim, bool beforeIk = false) {  // горячий: р�
 #endif
   bool pose = false;
   for (int i = 0; i < T->n && !pose; i++) pose = T->has[i] != 0;
-  bool applied = false;
-  if (Safe([&] { applied = ApplyTarget(anim, *T); }) && applied) {
+  bool applied = false, gazeApplied = false;
+  if (Safe([&] { applied = ApplyTarget(anim, *T, gazeApplied); }) && applied) {
+#ifdef ALIENMOD_DEV_TOOLS
+    if (beforeIk) s_ikFootContact = T->footContact;
+#endif
     s_applied[si].fetch_add(1, std::memory_order_relaxed);
   }
-  s_poseOk[si].store(applied && pose, std::memory_order_relaxed);
+  s_gazeApplied[si].store(applied && gazeApplied, std::memory_order_relaxed);
+  s_poseOk[si].store(applied && (pose || gazeApplied || T->animateFace), std::memory_order_relaxed);
 }
 
 void OnAnimWorldLeave(Invocation& inv) {
 #ifdef ALIENMOD_DEV_TOOLS
   if (inv.ecx && s_probeRestAnim.load() == inv.ecx) {
     bool applied = false;
-    if (Safe([&] { applied = ApplyProbeReferencePose(inv.ecx); }) && applied && !s_probeRestReported.exchange(true))
+    if (Safe([&] { applied = ApplyReferencePose(inv.ecx); }) && applied && !s_probeRestReported.exchange(true))
       Log("mp avatar probe: skeleton reference pose applied");
+    return;
+  }
+  for (size_t i = 0; i < s_calibrationAnim.size(); ++i) {
+    if (!inv.ecx || s_calibrationAnim[i].load() != inv.ecx) continue;
+    Shared lock;
+    const auto& slot = s_slot[i];
+    if (!slot.body || slot.body + 0x3f0 != inv.ecx) return;
+    bool applied = false;
+    float yaw = 0.f;
+    if (Safe([&] { applied = ApplyReferencePose(inv.ecx, &slot.sk, &yaw); }) && applied) {
+      constexpr float hundredthsOfDegree = 18000.f / kPi;
+      s_calibrationYaw[i] = int(std::lround(yaw * hundredthsOfDegree));
+      s_calibrationPitch[i] = int(std::lround(CalibrationEyePitch(slot.sk.faceRig) * hundredthsOfDegree));
+      if (!s_calibrationReported[i].exchange(true)) Log("mp avatar calibration: slot=%u T-pose applied", unsigned(i));
+    }
     return;
   }
 #endif
@@ -864,38 +1432,64 @@ void OnAnimWorldLeave(Invocation& inv) {
 
 #ifdef ALIENMOD_DEV_TOOLS
 thread_local int s_ikPassSlot = -1;
+bool IsLocalPeer(uint64_t who);
 void OnAvatarIkPass(Invocation& inv) {
   s_ikPassSlot = -1;
+  s_ikFootContact = {};
   if (!PupLocalPeerTestActive()) return;
   for (int i = 0; i < kSlots; ++i) {
     if (!inv.ecx || s_animKey[i].load(std::memory_order_relaxed) != inv.ecx) continue;
-    s_ikPassSlot = i;
+    {
+      Shared lock;
+      const auto& slot = s_slot[i];
+      if (slot.kind == BK_MP_HUMAN && IsLocalPeer(slot.who)) s_ikPassSlot = i;
+    }
     if (inv.arg[0] == 7) ApplyPuppetPose(inv.ecx, true);
     break;
   }
 }
 
-void ObserveAvatarIk(Invocation& inv) {
+struct IkWeight { addr field; float original; };
+void GateAvatarFootIk(Invocation& inv) {
   if (inv.arg[0] > 7 || s_ikPassSlot < 0) return;
-  static std::array<std::atomic<unsigned>, kSlots> seen{};
-  const int i = s_ikPassSlot;
-  {
-    const unsigned layer = inv.arg[0];
-    const addr begin = rp(inv.ecx + 8), end = rp(inv.ecx + 12);
-    if (end < begin || (end - begin) % 4 || (end - begin) / 4 > 256) return;
-    unsigned feet = 0;
-    for (addr it = begin; it < end; it += 4) {
-      const addr target = rp(it);
-      if (target && rd<unsigned>(target + 8) == layer && rf(target + 0x68) > 0.f) {
-        const unsigned id = rd<unsigned>(target + 12);
-        if (id < 2) feet |= 1u << id;
-      }
+  const unsigned layer = inv.arg[0];
+  const addr begin = rp(inv.ecx + 8), end = rp(inv.ecx + 12);
+  if (end < begin || (end - begin) % 4 || (end - begin) / 4 > 256) return;
+  std::array<IkWeight, 2> weights{};
+  std::array<float, 2> adjusted{};
+  unsigned active = 0, contact = 0;
+  bool mixed = false;
+  for (addr it = begin; it < end; it += 4) {
+    const addr target = rp(it);
+    if (target && rd<unsigned>(target + 8) == layer && rf(target + 0x68) > 0.f) {
+      const unsigned id = rd<unsigned>(target + 12);
+      if (id >= 2) { mixed = true; continue; }
+      if (weights[id].field) return;  // expected one target per foot
+      weights[id] = {target + 0x68, rf(target + 0x68)};
+      active |= 1u << id;
+      adjusted[id] = weights[id].original * s_ikFootContact[id];
+      if (adjusted[id] > 0.f) contact |= 1u << id;
     }
-    const unsigned flag = 1u << (layer + (feet ? 8 : 0));
-    if (!(seen[i].fetch_or(flag) & flag))
-      Log("mp native IK: slot=%d layer=%u targets=%u activeFeet=%u", i, layer, unsigned((end - begin)/4), feet);
-    return;
   }
+  if (!active) return;
+  if (!contact && !mixed) {
+    inv.skip = true;
+    inv.skipPop = 0x10;
+  } else {
+    static_assert(sizeof(weights) <= sizeof(inv.text));
+    memcpy(inv.text, weights.data(), sizeof weights);
+    for (size_t i = 0; i < weights.size(); ++i)
+      if (weights[i].field) wf(weights[i].field, adjusted[i]);
+  }
+  static std::array<std::atomic<unsigned>, kSlots> seen{};
+  if (!(seen[s_ikPassSlot].fetch_or(1u << contact) & (1u << contact)))
+    Log("mp native IK: slot=%d layer=%u grounded feet=%u", s_ikPassSlot, layer, contact);
+}
+void RestoreAvatarIkWeights(Invocation& inv) {
+  std::array<IkWeight, 2> weights{};
+  memcpy(weights.data(), inv.text, sizeof weights);
+  for (const auto& weight : weights)
+    if (weight.field) wf(weight.field, weight.original);
 }
 #endif
 
@@ -1082,13 +1676,564 @@ addr PickBody(int avatar, const Frame& f, addr mine, const std::vector<addr>& ta
   return 0;
 }
 
+struct NativePeerMovement {
+  addr actor = 0;
+  ms_t correctedAt = 0;
+  struct MoveNode {
+    addr vtable = 0;
+    uint32_t shutdownSpeed = 1;
+    int speed = 0;
+    float direction = 0;
+    float distance = 0.5f;
+  } node;
+  // ActionMoveInDirection holds its movement and optional facing requests here.
+  std::array<addr, 0x40 / sizeof(addr)> state{};
+  int lastSpeed = -1;
+  bool crouched = false;
+
+  void Stop() {
+    if (!state[0x30 / sizeof(addr)] && !state[0x38 / sizeof(addr)]) return;
+    using Shutdown = void(__thiscall*)(MoveNode*, addr, addr*);
+    Safe([&] { Fn<Shutdown>(va::MoveShutdown)(&node, actor, state.data()); });
+    state = {};
+    lastSpeed = -1;
+  }
+
+  void Tick(addr body, int speed, bool crouch, float yaw) {
+    if (actor != body) {
+      Stop();
+      actor = body;
+      uint8_t posture = 0;
+      crouched = SafeRead(body + 0x2af, posture) && posture != 0;
+    }
+    if (crouch != crouched) {
+      const auto posture = crouch ? va::CrouchEnter : va::CrouchExit;
+      if (posture) Safe([&] {
+        // The native helper sets the crouch flag independently of the animation context.
+        // Dedicated NPCs can lack the context selector that is set on the local player.
+        constexpr addr animationContextOverride = 0x3e34;
+        const auto previous = rd<uint8_t>(body + animationContextOverride);
+        if (crouch && !previous) wr<uint8_t>(body + animationContextOverride, 1);
+        Safe([&] { Fn<CharacterPostureFn>(posture)(body); });
+        wr<uint8_t>(body + animationContextOverride, previous);
+        crouched = rd<uint8_t>(body + 0x2af) != 0;
+      });
+    }
+    if (speed < 0 || lastSpeed != speed) Stop();
+    if (speed < 0) return;
+    Safe([&] {
+      const addr loco = rp(body + va::CharLocoOff);
+      if (!loco) return;
+      auto& request = state[0x2c / sizeof(addr)];
+      if (request && rd<uint32_t>(request + 0xc) >= 4) Stop();
+      if (!request) {
+        node.vtable = VA(va::VT_MOVE);
+        node.speed = speed;
+        node.direction = WrapPi(yaw - rf(body + 0x174));
+        // The Steam x86 Start slot returns with RET 0x14.
+        using Start = void(__thiscall*)(MoveNode*, addr, addr*, addr, addr, addr);
+        Fn<Start>(va::MoveStart)(&node, body, state.data(), 0, 0, 0);
+        if (request) lastSpeed = speed;
+      } else {
+        wf(request + 0x1c, yaw);
+        wf(request + 0x24, node.distance);
+        wr<uint8_t>(request + 0x34, 1);
+      }
+    });
+  }
+};
+
+std::array<NativePeerMovement, kMpMaxClients> s_remoteDrive{};
+
+struct NearbyPlayer {
+  uint64_t id = 0;
+  V3 position{};
+  float height = 0.f;
+};
+struct AvatarEyesClock {
+  addr body = 0;
+  bool moving = false;
+  uint32_t random = 0;
+  ms_t blinkAt = 0, wanderAt = 0, nextWander = 0, scanAt = 0;
+  ms_t startedAt = 0, lastTick = 0, lastVisibleAt = 0, startledUntil = 0;
+  float tension = 0.f, threatLevel = 0.f, transitionMs = 220.f;
+  V3 threatTarget{};
+  float fromYaw = 0.f, fromPitch = 0.f, yaw = 0.f, pitch = 0.f;
+  ms_t holdPointUntil = 0, idleExpressionUntil = 0;
+  V3 heldPoint{};
+  PhotoAnimationLibrary::FaceExpression idleExpression = PhotoAnimationLibrary::FaceExpression::Curious;
+  uint64_t focus = 0;
+  ms_t focusAt = 0, focusUntil = 0, nextFocus = 0;
+  V3 target{};
+  std::array<NearbyPlayer, kMpMaxClients + 1> previous{};
+  std::array<float, size_t(PhotoAnimationLibrary::FaceExpression::Count)> expressions{};
+#ifdef ALIENMOD_DEV_TOOLS
+  ms_t testThreatUntil = 0;
+#endif
+};
+std::array<AvatarEyesClock, kMpMaxClients> s_avatarEyes;
+
+const PhotoAnimationLibrary::FaceClips* AvatarFaceAssets(int rig) {
+  struct Asset {
+    PhotoAnimationLibrary::FaceClips clips{};
+    bool ready = false;
+    explicit Asset(bool samuels) : ready(PhotoAnimationLibrary::LoadHumanoidFace(samuels, clips)) {
+      Log("mp avatar face: %s blink %s suspect=%d friendly=%d startled=%d concerned=%d brows=%d",
+          samuels ? "SAMUELS" : "TAYLOR", ready ? "loaded" : "unavailable",
+          int(clips.expressionReady[0]), int(clips.expressionReady[1]), int(clips.expressionReady[2]),
+          int(clips.expressionReady[3]), int(clips.expressionReady[4]));
+    }
+  };
+  if (rig == 0) {
+    static const Asset taylor(false);
+    return taylor.ready ? &taylor.clips : nullptr;
+  }
+  static const Asset samuels(true);
+  return samuels.ready ? &samuels.clips : nullptr;
+}
+
+AvatarHands SampleAvatarHandIdle(const AvatarEyesClock& clock, ms_t now) {
+  static const auto frames = [] {
+    std::vector<PhotoAnimationLibrary::HandIdlePose> animation;
+    PhotoAnimationLibrary::LoadHumanoidHandIdle(animation);
+    Log("mp avatar hands: HAND_POSE_IDLE %u frames", unsigned(animation.size()));
+    return animation;
+  }();
+  if (frames.empty()) return {};
+  const auto elapsed = now - clock.startedAt;
+  const auto phase = elapsed * 30 % (ms_t(frames.size()) * 1000);
+  const size_t current = size_t(phase / 1000);
+  return {&frames[current], &frames[(current + 1) % frames.size()], float(phase % 1000) / 1000.f};
+}
+
+float EaseFace(float fraction) {
+  const float t = std::clamp(fraction, 0.f, 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+
+bool ChooseHeldEyePoint(addr body, const Skel& rig, EyeLookPoint look, V3& result) {
+  const int head = rig.named[kHeadBone];
+  if (head < 0) return false;
+  bool ready = false;
+  return Safe([&] {
+    const addr anim = body + 0x3f0;
+    const addr pose = rp(anim + va::AnimFinalPoseOff);
+    if (!pose || rp(pose) != rig.skel || rd<int>(pose + 0x14) != rig.n) return;
+    const addr transforms = rp(pose + 0x10);
+    if (!transforms) return;
+    const addr bone = transforms + addr(head) * 0x30;
+    const Q headPose = QNorm({rf(bone + 0x10), rf(bone + 0x14), rf(bone + 0x18), rf(bone + 0x1c)});
+    const Q neutral = QMul(QConj(rig.modelRootRest), rig.namedModelRest[kHeadBone]);
+    const Q direction = QMul(QMul(headPose, QConj(neutral)), QMul(YawRotation(look.yaw), PitchRotation(look.pitch)));
+    const float forward[]{0, 0, 6.f};
+    float offset[3]{};
+    QRot(direction, forward, offset);
+    const float point[]{rf(bone) + offset[0], rf(bone + 4) + offset[1], rf(bone + 8) + offset[2]};
+    float world[16];
+    for (int i = 0; i < 16; ++i) world[i] = rf(anim + 0x10 + addr(i) * 4);
+    float position[3]{};
+    QRot(QFromRowMatrix(world), point, position);
+    result = {position[0] + world[12], position[1] + world[13], position[2] + world[14]};
+    ready = std::isfinite(result.x) && std::isfinite(result.y) && std::isfinite(result.z);
+  }) && ready;
+}
+
+void ScanAvatarThreat(addr body, ms_t now, bool crouched, float facing, PuppetGaze gaze, AvatarEyesClock& eyes) {
+  V3 bodyAt{};
+  std::array<V3, kMpMaxClients + 2> threats{};
+  size_t count = 0;
+  if (!Safe([&] {
+    bodyAt = rv3(body + 0x70);
+    if (npc && !alienBackstage && DeathState(npc) == 0) threats[count++] = rv3(npc + 0x70);
+  })) return;
+  if (s_active) {
+    Shared lock;
+    for (size_t i = 0; i <= size_t(kHostAlienSlot); ++i) {
+      if (i == kGhostSlot) continue;
+      const auto& slot = s_slot[i];
+      if (!slot.used || slot.ghost || slot.forget || !slot.count || now - slot.lastRecv > 450) continue;
+      const Frame& frame = slot.fr[slot.head];
+      if (frame.avatar != AV_ALIEN || (frame.flags & (F_HIDDEN | F_DEAD | F_NOBODY))) continue;
+      threats[count++] = {frame.pos[0], frame.pos[1], frame.pos[2]};
+    }
+  }
+  const bool hasCamera = gaze.active || gaze.yaw != 0.f || gaze.pitch != 0.f;
+  const float yaw = hasCamera ? gaze.yaw : facing;
+  const float pitch = hasCamera ? gaze.pitch : 0.f;
+  V3 observer{bodyAt.x, bodyAt.y + (crouched ? 1.12f : 1.58f), bodyAt.z};
+  V3 heading{std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
+  if (!s_active) {
+    V3 origin{}, direction{};
+    if (ViewDir(origin, direction)) observer = origin, heading = direction;
+  }
+  float proximity = 0.f, visibleDistance = 14.f;
+  V3 visibleTarget{};
+  for (size_t i = 0; i < count; ++i) {
+    const auto& alien = threats[i];
+    if (std::fabs(alien.y - bodyAt.y) > 2.2f) continue;
+    const float distance = std::hypot(alien.x - bodyAt.x, alien.y - bodyAt.y, alien.z - bodyAt.z);
+    proximity = std::max(proximity, 0.62f * std::clamp((9.f - distance) / 7.f, 0.f, 1.f));
+    const V3 target{alien.x, alien.y + 1.35f, alien.z};
+    const V3 delta{target.x - observer.x, target.y - observer.y, target.z - observer.z};
+    const float range = std::hypot(delta.x, delta.y, delta.z);
+    if (!hkWorld || range >= visibleDistance || range < 0.1f ||
+        heading.x * delta.x + heading.y * delta.y + heading.z * delta.z < 0.73f * range) continue;
+    V3 hit{};
+    if (RayHit(observer, target, hit) &&
+        std::hypot(hit.x - target.x, hit.y - target.y, hit.z - target.z) > 0.52f) continue;
+    visibleDistance = range;
+    visibleTarget = target;
+  }
+#ifdef ALIENMOD_DEV_TOOLS
+  if (now < eyes.testThreatUntil) {
+    visibleDistance = 2.f;
+    visibleTarget = {bodyAt.x + 2.f * std::sin(facing), bodyAt.y + 1.54f, bodyAt.z + 2.f * std::cos(facing)};
+  }
+#endif
+  const bool visible = visibleDistance < 14.f;
+  eyes.threatLevel = visible ? 1.f : proximity;
+  if (visible) {
+    if (!eyes.lastVisibleAt || now - eyes.lastVisibleAt > 2800) eyes.startledUntil = now + 850;
+    eyes.lastVisibleAt = now;
+    eyes.threatTarget = visibleTarget;
+  }
+}
+
+void ScanAvatarAttention(size_t index, addr body, ms_t now, bool moving, AvatarEyesClock& eyes) {
+  eyes.scanAt = now + 120;
+  std::array<NearbyPlayer, kMpMaxClients + 1> nearby{};
+  V3 position{};
+  float facing = 0.f;
+  if (!Safe([&] {
+    position = rv3(body + 0x70);
+    facing = rf(body + 0x174);
+    const addr local = s_myChar.load();
+    if (local && local != body && local != npc && DeathState(local) == 0)
+      nearby.back() = {1, rv3(local + 0x70), rd<uint8_t>(local + 0x2af) ? 1.15f : 1.58f};
+  })) return;
+  if (s_active) {
+    Shared lock;
+    for (size_t i = 0; i < kMpMaxClients; ++i) {
+      const auto& slot = s_slot[i];
+      if (i == index || !slot.used || slot.ghost || slot.forget || !slot.count || now - slot.lastRecv > 350) continue;
+      const Frame& frame = slot.fr[slot.head];
+      if (frame.flags & (F_HIDDEN | F_DEAD | F_NOBODY) || frame.avatar == AV_ALIEN) continue;
+      const float height = frame.avatar == AV_FACEHUGGER ? 0.2f : frame.crouched ? 1.15f : 1.58f;
+      nearby[i] = {slot.who, {frame.pos[0], frame.pos[1], frame.pos[2]}, height};
+    }
+  }
+
+  const auto distance = [](const V3& a, const V3& b) { return std::hypot(a.x - b.x, a.z - b.z); };
+  float closest = 3.2f;
+  const NearbyPlayer* approaching = nullptr;
+  bool focusPresent = false;
+  for (size_t i = 0; i < nearby.size(); ++i) {
+    const auto& peer = nearby[i];
+    if (!peer.id || std::fabs(peer.position.y - position.y) > 1.05f) continue;
+    const float d = distance(peer.position, position);
+    const float yaw = std::atan2(peer.position.x - position.x, peer.position.z - position.z);
+    if (d < 0.2f || std::fabs(WrapPi(yaw - facing)) > 1.05f) continue;
+    if (peer.id == eyes.focus && d < 3.6f) {
+      eyes.target = {peer.position.x, peer.position.y + peer.height, peer.position.z};
+      focusPresent = true;
+    }
+    const auto& previous = eyes.previous[i];
+    if (!moving && now >= eyes.nextFocus && d < closest && previous.id == peer.id &&
+        distance(peer.position, previous.position) >= 0.045f && distance(previous.position, position) - d >= 0.04f) {
+      approaching = &peer;
+      closest = d;
+    }
+  }
+  eyes.previous = nearby;
+  if ((moving || !focusPresent) && eyes.focusUntil > now + 160) eyes.focusUntil = now + 160;
+  if (approaching) {
+    eyes.focus = approaching->id;
+    eyes.target = {approaching->position.x, approaching->position.y + approaching->height, approaching->position.z};
+    eyes.focusAt = now;
+    eyes.focusUntil = now + 820;
+    eyes.nextFocus = now + 2700;
+#ifdef ALIENMOD_DEV_TOOLS
+    Log("mp avatar face: slot=%u briefly looking at approaching player (%.2f m)", unsigned(index), double(closest));
+#endif
+  }
+}
+
+AvatarFace SampleAvatarFace(size_t index, addr body, bool moving, bool crouched, float facing, PuppetGaze gaze) {
+  const int rig = s_slot[index].sk.faceRig;
+  if (rig < 0) return {};
+  const ms_t now = NowMs();
+  auto& eyes = s_avatarEyes[index];
+  if (eyes.body != body) {
+    eyes = {};
+    eyes.body = body;
+    eyes.random = uint32_t(now) ^ uint32_t(body) ^ (uint32_t(index) << 16);
+    eyes.blinkAt = now + 700 + eyes.random % 2100;
+    eyes.startedAt = now - ms_t(eyes.random % 1500);
+    eyes.lastTick = now;
+    Log("mp avatar face: slot=%u eye rig ready", unsigned(index));
+  }
+  const auto random = [&] {
+    eyes.random = eyes.random * 1664525u + 1013904223u;
+    return float(eyes.random >> 8) * (1.f / 16777216.f);
+  };
+  if (now >= eyes.scanAt) {
+    ScanAvatarAttention(index, body, now, moving, eyes);
+    ScanAvatarThreat(body, now, crouched, facing, gaze, eyes);
+  }
+  const float elapsedMs = std::min(float(now - eyes.lastTick), 100.f);
+  eyes.lastTick = now;
+  const float tensionTime = eyes.threatLevel > eyes.tension ? 420.f : 3200.f;
+  eyes.tension += (eyes.threatLevel - eyes.tension) * std::min(elapsedMs / tensionTime, 1.f);
+  if (now >= eyes.nextWander || moving != eyes.moving) {
+    const bool firstGlance = !eyes.nextWander;
+    const float blend = EaseFace(float(now - eyes.wanderAt) / eyes.transitionMs);
+    eyes.fromYaw += (eyes.yaw - eyes.fromYaw) * blend;
+    eyes.fromPitch += (eyes.pitch - eyes.fromPitch) * blend;
+    eyes.moving = moving;
+    const float yawDraw = random(), pitchDraw = random();
+    const auto target = SampleEyeLookPoint(AvatarEyeLimits(rig), moving, eyes.tension, yawDraw, pitchDraw);
+    eyes.yaw = target.yaw;
+    eyes.pitch = target.pitch;
+    eyes.wanderAt = now;
+    eyes.transitionMs = 220.f - 100.f * eyes.tension;
+    const float idleTime = rig == 0 ? 4450.f : 3900.f;
+    const float hold = moving ? 2200.f : idleTime;
+    eyes.nextWander = now + ms_t(hold * (1.f - 0.55f * eyes.tension) + random() * (moving ? 1300.f : 3500.f));
+    eyes.holdPointUntil = 0;
+    eyes.idleExpressionUntil = 0;
+    if (!moving) {
+      if ((firstGlance || random() < 0.57f) && ChooseHeldEyePoint(body, s_slot[index].sk, target, eyes.heldPoint))
+        eyes.holdPointUntil = now + 1450 + ms_t(random() * 1450.f);
+      if (firstGlance || random() < 0.62f) {
+        using PhotoAnimationLibrary::FaceExpression;
+        eyes.idleExpression = random() < 0.52f ? FaceExpression::Curious : FaceExpression::Friendly;
+        eyes.idleExpressionUntil = now + 1750 + ms_t(random() * 1100.f);
+      }
+    }
+  }
+  const float saccade = EaseFace(float(now - eyes.wanderAt) / eyes.transitionMs);
+  AvatarFace frame;
+  frame.yaw = eyes.fromYaw + (eyes.yaw - eyes.fromYaw) * saccade;
+  frame.pitch = eyes.fromPitch + (eyes.pitch - eyes.fromPitch) * saccade;
+  if (now < eyes.holdPointUntil) {
+    frame.heldPoint = eyes.heldPoint;
+    frame.holdWeight = saccade * EaseFace(float(eyes.holdPointUntil - now) / 380.f);
+  }
+  const float social = now < eyes.focusUntil
+      ? EaseFace(float(now - eyes.focusAt) / 110.f) * EaseFace(float(eyes.focusUntil - now) / 180.f) : 0.f;
+  const float remembered = eyes.lastVisibleAt ? 1.f - EaseFace(float(now - eyes.lastVisibleAt) / 1200.f) : 0.f;
+  if (remembered > 0.f) {
+    frame.target = eyes.threatTarget;
+    frame.attention = remembered * std::min(1.f, 0.65f + 0.45f * eyes.tension);
+  } else {
+    frame.target = eyes.target;
+    frame.attention = social;
+  }
+  using PhotoAnimationLibrary::FaceExpression;
+  std::array<float, size_t(FaceExpression::Count)> target{};
+  const float startled = now < eyes.startledUntil ? std::min(1.f, float(eyes.startledUntil - now) / 400.f) : 0.f;
+  const float easeThreat = std::clamp(eyes.tension * 1.8f, 0.f, 1.f);
+  target[size_t(FaceExpression::Curious)] = easeThreat * 0.62f * (1.f - startled);
+  target[size_t(FaceExpression::Friendly)] = social * (1.f - easeThreat) * (rig == 0 ? 0.50f : 0.58f);
+  target[size_t(FaceExpression::Startled)] = std::max(startled * (rig == 0 ? 0.88f : 0.83f), remembered * 0.24f);
+  target[size_t(FaceExpression::Attentive)] = std::max(remembered, social * 0.65f) * (0.32f + 0.10f * startled);
+  if (eyes.lastVisibleAt && now - eyes.lastVisibleAt > 600 && now - eyes.lastVisibleAt < 3700) {
+    const float since = float(now - eyes.lastVisibleAt);
+    target[size_t(FaceExpression::Concerned)] = 0.41f * EaseFace((since - 600.f) / 550.f) *
+        EaseFace((3700.f - since) / 1200.f);
+  }
+  if (now < eyes.idleExpressionUntil) {
+    const auto index = size_t(eyes.idleExpression);
+    const float brief = EaseFace(float(now - eyes.wanderAt) / 560.f) *
+        EaseFace(float(eyes.idleExpressionUntil - now) / 650.f) * (1.f - easeThreat);
+    const float weight = eyes.idleExpression == FaceExpression::Friendly ? 0.35f : 0.38f;
+    target[index] = std::max(target[index], weight * brief);
+  }
+  float expressionWeight = 0.f;
+  for (size_t i = 0; i < target.size(); ++i) {
+    const float blend = std::min(elapsedMs / (target[i] > eyes.expressions[i] ? 170.f : 360.f), 1.f);
+    eyes.expressions[i] += (target[i] - eyes.expressions[i]) * blend;
+    expressionWeight += eyes.expressions[i];
+  }
+  for (size_t i = 0; i < target.size(); ++i)
+    frame.expressions[i] = eyes.expressions[i] / std::max(1.f, expressionWeight);
+  frame.clips = AvatarFaceAssets(rig);
+  const auto elapsed = now - eyes.blinkAt;
+  if (elapsed >= 190) {
+    eyes.blinkAt = now + 2100 + ms_t(random() * 3600.f);
+  } else if (elapsed >= 0) {
+    frame.blink = EaseFace(float(elapsed) / 65.f) * EaseFace(float(190 - elapsed) / 95.f);
+  }
+  return frame;
+}
+
+bool LoadRipleyCrouchPoses() {
+  using namespace PhotoAnimationLibrary;
+  constexpr std::array<HumanoidMotion, 2> clips{HumanoidMotion::RipleyCrouchIdle, HumanoidMotion::RipleyCrouchWalk};
+  for (size_t i = 0; i < clips.size(); ++i) {
+    const float duration = HumanoidLoopDuration(clips[i]);
+    if (duration <= 0.f || duration > 20.f) return false;
+    auto& loop = s_ventLoops[i];
+    loop.start = unsigned(s_ventPoses.size());
+    loop.count = unsigned(std::lround(30.f * duration));
+    if (!loop.count || loop.start + loop.count > 255) return false;
+    for (unsigned frame = 0; frame < loop.count; ++frame) {
+      HumanoidPose pose;
+      if (!SampleHumanoid(clips[i], float(frame) * duration / float(loop.count), false, pose)) return false;
+      if (i == 1) {
+        const auto& idle = s_ventPoses.front();
+        for (size_t k = 2; k < pose.Count; ++k)
+          if (!pose.has[k] && idle.has[k]) pose.rotation[k] = idle.rotation[k], pose.has[k] = true;
+      }
+      s_ventPoses.push_back(pose);
+    }
+    // The clips are scripted takes. Ease the last few frames back to the
+    // starting pose to avoid a visible jerk at the repeat.
+    const auto& start = s_ventPoses[loop.start];
+    constexpr unsigned blendFrames = 5;
+    for (unsigned j = 0; j < blendFrames && j < loop.count; ++j) {
+      auto& end = s_ventPoses[loop.start + loop.count - 1 - j];
+      const float weight = 1.f - float(j) / float(blendFrames);
+      for (size_t k = 0; k < end.Count; ++k)
+        if (end.has[k] && start.has[k]) end.rotation[k] = QNlerp(end.rotation[k], start.rotation[k], weight);
+      end.hipsHeight += (start.hipsHeight - end.hipsHeight) * weight;
+    }
+  }
+  Log("mp native crouch: Ripley unarmed idle (%u frames), WALK_F_CROUCH legs (%u frames)",
+      s_ventLoops[0].count, s_ventLoops[1].count);
+  return true;
+}
+
+void SetNativeAvatarVisual(size_t index, addr body, bool crouch, int speed, PuppetGaze gaze, float facing) {
+  const bool moving = speed >= 0;
+  const AvatarFace face = SampleAvatarFace(index, body, moving, crouch, facing, gaze);
+  bool useIdleHands = false;
+  if (speed < 3 && s_slot[index].sk.faceRig >= 0)
+    Safe([&] { useIdleHands = AvatarIsInLocomotion(body); });
+  const AvatarHands hands = useIdleHands ? SampleAvatarHandIdle(s_avatarEyes[index], NowMs()) : AvatarHands{};
+  unsigned sample = 0;
+  auto& clock = s_ventClocks[index];
+  if (crouch) {
+    static const bool ready = LoadRipleyCrouchPoses();
+    if (ready) {
+      const ms_t now = NowMs();
+      const auto& loop = s_ventLoops[moving ? 1 : 0];
+      const unsigned previousFrame = s_ventPoseFrame[index] & 0xffu;
+      if (!previousFrame || clock.actor != body || clock.moving != moving) {
+        const unsigned transitionFrom = clock.actor == body ? previousFrame : 0;
+        clock = {body, moving, now, 0.f};
+        clock.transitionFrom = transitionFrom;
+        clock.transitionAt = now;
+        Log("mp native crouch: actor=%08X Ripley %s", unsigned(body), moving ? "walk" : "idle");
+      }
+      const float duration = float(loop.count) / 30.f;
+      float step = std::min(float(now - clock.lastTick) * 0.001f, 0.1f);
+      if (moving) {
+        V3 position{};
+        if (Safe([&] { position = rv3(body + 0x70); })) {
+          if (clock.hasPosition) {
+            const float distance = std::hypot(position.x - clock.previous.x, position.z - clock.previous.z);
+            const float stride = PhotoAnimationLibrary::HumanoidStrideSpeed(
+                PhotoAnimationLibrary::HumanoidMotion::RipleyCrouchWalk);
+            step = distance < 0.25f && stride > 0.f ? distance / stride : 0.f;
+          }
+          clock.previous = position;
+          clock.hasPosition = true;
+        }
+      }
+      clock.seconds = std::fmod(clock.seconds + step, duration);
+      clock.lastTick = now;
+      sample = loop.start + std::min(unsigned(clock.seconds * 30.f), loop.count - 1) + 1;
+      constexpr ms_t transitionMs = 180;
+      if (clock.transitionFrom && now - clock.transitionAt < transitionMs) {
+        const unsigned blend = unsigned((now - clock.transitionAt) * 255 / transitionMs);
+        sample |= (clock.transitionFrom << 8) | (blend << 16);
+      }
+    }
+  }
+  Excl lock;
+#ifdef ALIENMOD_DEV_TOOLS
+  if (s_slot[index].who >= 2 && s_slot[index].who < 2 + kMpMaxClients &&
+      s_slot[index].gaze.active != gaze.active)
+    Log("mp local peer: slot=%u camera gaze %s", unsigned(index), gaze.active ? "on" : "off");
+#endif
+  s_slot[index].nativeVisual = true;
+  s_slot[index].gaze = gaze;
+  s_slot[index].face = face;
+  s_slot[index].hands = hands;
+  if (!gaze.active) s_gazeApplied[index] = false;
+  s_ventPoseFrame[index] = sample;
+  s_animKey[index] = sample || gaze.active || s_slot[index].sk.faceRig >= 0 ? body + 0x3f0 : 0;
+}
+
+bool NativePeerMovementAvailable() {
+  return ResolveSteam() && !g_uiUnload && va::MoveStart && va::MoveShutdown &&
+      va::VT_MOVE && va::CrouchEnter && va::CrouchExit;
+}
+
+void StopRemoteDrive(size_t index, bool restorePose) {
+  auto& drive = s_remoteDrive[index];
+  if (!drive.actor) return;
+  drive.Stop();
+  {
+    Excl lock;
+    s_ventPoseFrame[index] = 0;
+    s_slot[index].nativeVisual = false;
+    s_slot[index].gaze = {};
+  }
+  if (restorePose) {
+    if (drive.crouched) Safe([&] { Fn<CharacterPostureFn>(va::CrouchExit)(drive.actor); });
+    s_animKey[index] = drive.actor + 0x3f0;
+  }
+  drive = {};
+}
+
+void DriveRemoteHuman(size_t index, addr body, ms_t now, const V3& target, const V3& velocity, float yaw,
+                      bool crouched, bool fresh, PuppetGaze gaze) {
+  auto& drive = s_remoteDrive[index];
+  const bool first = drive.actor != body;
+  s_poseOk[index] = false;
+  if (first) MpNote("puppet: slot %u using native human locomotion", unsigned(index));
+  V3 position{};
+  if (!Safe([&] { position = rv3(body + 0x70); })) return;
+  const float error = std::hypot(target.x - position.x, target.z - position.z);
+  // Place a new body and recover discontinuities. Ordinary movement stays in the engine.
+  if (fresh && (first || ((error > 2.5f || std::fabs(target.y - position.y) > 0.85f) &&
+                         now - drive.correctedAt > 700))) {
+    drive.Stop();
+    TpMove(body, target.x, target.y, target.z);
+    Safe([&] { wf(body + 0x174, yaw); });
+    position = target;
+    drive.correctedAt = now;
+  }
+  const float pace = std::hypot(velocity.x, velocity.z);
+  const float lead = pace > 0.16f ? 0.18f : 0.f;
+  const float dx = target.x + velocity.x * lead - position.x;
+  const float dz = target.z + velocity.z * lead - position.z;
+  const float distance = std::hypot(dx, dz);
+  const float tolerance = drive.lastSpeed < 0 ? 0.23f : 0.10f;
+  int speed = -1;
+  if (fresh && distance > tolerance)
+    speed = crouched ? 0 : pace > 2.5f && distance > 0.35f ? 3 : 1;
+  drive.node.distance = std::clamp(distance, 0.2f, 0.7f);
+  drive.Tick(body, speed, crouched, distance > 0.f ? std::atan2(dx, dz) : yaw);
+  SetNativeAvatarVisual(index, body, drive.crouched, speed, gaze, yaw);
+}
+
 void Release(Slot& s, const char* why, bool present) {  // поток игры, общий замок мода; s_lock — НЕ держим
   if (!s.body) return;
   const addr b = s.body;
+  const auto index = size_t(&s - s_slot);
+  if (index < s_remoteDrive.size()) {
+    StopRemoteDrive(index, false);
+    s_avatarEyes[index] = {};
+  }
   {
     Excl l;
-    for (int i = 0; i < kSlots; i++)
-      if (&s_slot[i] == &s) s_animKey[i] = 0;
+    s_animKey[index] = 0;
+    s_ventPoseFrame[index] = 0;
+    s.nativeVisual = false;
+    s.gaze = {};
     s.body = 0;
     s.kind = BK_NONE;
   }
@@ -1108,6 +2253,82 @@ addr MyBody() {
   if (av == AV_ANDROID) return hugger && !IsHugger(hugger) ? hugger : 0;
   if (av == AV_FACEHUGGER) return hugger && IsHugger(hugger) ? hugger : 0;
   return player;
+}
+
+void RefreshHostAlienCapture(ms_t now) {  // game thread, skeleton lookup may call the engine
+  const addr actor = s_captureHostAlien && aiMode == 2 ? npc : 0;
+  addr skeleton = 0;
+  if (actor) Safe([&] {
+    const addr pose = rp(actor + 0x3f0 + 0x24c);
+    if (pose) skeleton = rp(pose);
+  });
+  static ms_t retryAt = 0;
+  {
+    Shared lock;
+    if (s_hostAlien.ch == actor && s_hostAlien.sk.skel == skeleton &&
+        (!skeleton || s_hostAlien.sk.n || now < retryAt)) return;
+  }
+  retryAt = now + 500;
+  static Skel rig;
+  const bool ready = skeleton && ReadSkel(actor, rig);
+  {
+    Excl lock;
+    s_hostAlien.ch = actor;
+    if (ready) s_hostAlien.sk = rig;
+    else s_hostAlien.sk.skel = skeleton, s_hostAlien.sk.n = 0;
+  }
+  if (ready) MpNote("AI Alien sync: captured host actor %08X (%d bones)", unsigned(actor), rig.n);
+}
+
+void RefreshNpcCapture(ms_t now) {  // поток игры: снимок ИИ-персонажей хоста для репликации
+  static ms_t s_at = 0;
+  if (now - s_at < 100) return;
+  s_at = now;
+  NpcMine fresh[kNpcSlots]{};
+  int nf = 0;
+  if (s_captureNpcs.load()) {
+    const std::vector<addr> act = ActiveChars();
+    const addr mine = MyBody();
+    uint32_t pEnt[kMpMaxClients], pInst[kMpMaxClients];
+    int np = 0;
+    {
+      Shared l;
+      for (int i = 0; i < kMpMaxClients; i++) {
+        const Slot& s = s_slot[i];
+        if (s.used && s.count) { const Frame& f = s.fr[s.head]; pEnt[np] = f.ent; pInst[np] = f.inst; np++; }
+      }
+    }
+    for (addr e : act) {
+      if (nf >= kNpcSlots) break;
+      if (!e || e == npc || e == player || e == mine || PupIsBody(e)) continue;
+      const int avatar = IsHugger(e) ? AV_FACEHUGGER : IsAndroid(e) ? AV_ANDROID : IsHumanNpc(e) ? AV_HUMAN : -1;
+      if (avatar < 0) continue;
+      uint32_t ent = 0, inst = 0;
+      if (!Safe([&] { ent = rd<uint32_t>(e + 0x54); inst = rd<uint32_t>(e + 0x58); })) continue;
+      bool claimed = false;  // игрок важнее: этот {ent,inst} уже занят player-слотом
+      for (int k = 0; k < np; k++) if (pEnt[k] == ent && pInst[k] == inst) { claimed = true; break; }
+      if (claimed) continue;
+      addr skelNow = 0;
+      Safe([&] { const addr P7 = rp(e + 0x3f0 + 0x24c); skelNow = P7 ? rp(P7) : 0; });
+      NpcMine& out = fresh[nf++];
+      out.m.ch = e, out.m.avatar = avatar, out.ent = ent, out.inst = inst, out.live = true;
+      bool cached = false;
+      {
+        Shared l;
+        for (int i = 0; i < kNpcSlots; i++)
+          if (s_npcMine[i].m.ch == e && s_npcMine[i].m.sk.skel == skelNow && s_npcMine[i].m.sk.n) {
+            out.m.sk = s_npcMine[i].m.sk; cached = true; break;
+          }
+      }
+      if (!cached) {
+        static Skel sk;
+        if (skelNow && ReadSkel(e, sk)) out.m.sk = sk;
+        else out.m.sk.skel = skelNow, out.m.sk.n = 0;
+      }
+    }
+  }
+  Excl l;
+  for (int i = 0; i < kNpcSlots; i++) s_npcMine[i] = fresh[i];
 }
 
 #ifdef ALIENMOD_DEV_TOOLS
@@ -1154,9 +2375,19 @@ bool PreviewLegs(std::vector<uint8_t>& packet, const WState& frame, WalkSample& 
   return true;
 }
 
+static bool EncodeRipleyPreview(uint64_t who, uint16_t level, std::vector<uint8_t>& out);
+
 struct LocalPeer {
   int requested = 0, joined = 0;
   bool samplePose = false, mirrorLook = false, mixedAppearances = false;
+  bool ripleyPose = false, nativeDrive = false, wireDrive = false;
+  bool crouchLatched = false, ctrlWasDown = false;
+  bool calibrating = false;
+  ms_t calibrationTick = 0;
+  std::array<NativePeerMovement, 2> drive{};
+  int checkSpeed = -1;
+  ms_t checkUntil = 0;
+  int ripleyAction = -1, ripleyCrouched = -1;
   ms_t joinedAt = 0, sentAt = 0;
   std::array<ms_t, kMpMaxClients> reportAt{};
   uint16_t level = 0;
@@ -1175,6 +2406,7 @@ struct LocalPeer {
   int nativeMotion = -1;
   bool nativeMirror = false;
   float nativeTime = 0.f;
+  float nativeBlendTime = 0.f;
 };
 LocalPeer s_localPeer;
 std::atomic<bool> s_localPeerActive{false};
@@ -1265,26 +2497,24 @@ bool TickNativePreview(LocalPeer& peer, float dt) {
   const bool moving = !crouch && (side != 0.f || forward != 0.f);
   HumanoidMotion motion = HumanoidMotion::TaylorIdle;
   bool mirror = false;
-  float speed = 0.f;
   if (crouch) motion = HumanoidMotion::Crouch;
   else if (moving) {
     if (lateral) {
       motion = run ? HumanoidMotion::RunStrafe : HumanoidMotion::Strafe;
       mirror = side > 0.f;  // the avatars face the player
-      speed = run ? 3.2f : 2.2f;
     } else if (forward > 0.f) {
       motion = HumanoidMotion::Back;
-      speed = 1.65f;
     } else {
       motion = run ? (Down(VK_MENU) ? HumanoidMotion::Sprint : HumanoidMotion::Run) : HumanoidMotion::Walk;
-      speed = motion == HumanoidMotion::Sprint ? 4.5f : run ? 3.5f : 2.2f;
     }
   }
   const bool changed = peer.nativeMotion != int(motion) || peer.nativeMirror != mirror;
   if (changed) {
     peer.transitionPose = peer.nativePose;
     peer.nativeTime = 0.f;
+    peer.nativeBlendTime = 0.f;
   }
+  const float speed = moving ? HumanoidStrideSpeed(motion) : 0.f;
   const float f = lateral ? 0.f : forward;
   const float s = lateral ? side : 0.f;
   const float x = speed * (f * std::sin(peer.controlYaw) + s * std::cos(peer.controlYaw));
@@ -1292,9 +2522,9 @@ bool TickNativePreview(LocalPeer& peer, float dt) {
   const float ease = std::clamp(dt * 8.f, 0.f, 1.f);
   peer.previewVelocity.x += (x - peer.previewVelocity.x) * ease;
   peer.previewVelocity.z += (z - peer.previewVelocity.z) * ease;
-  const float stride = moving ? HumanoidStrideSpeed(motion) : 0.f;
-  const float rate = stride > 0.1f ? std::hypot(peer.previewVelocity.x, peer.previewVelocity.z) / stride : 1.f;
+  const float rate = speed > 0.1f ? std::hypot(peer.previewVelocity.x, peer.previewVelocity.z) / speed : 1.f;
   peer.nativeTime += dt * std::clamp(rate, 0.f, 4.f);
+  peer.nativeBlendTime = std::min(peer.nativeBlendTime + dt, 0.18f);
   for (size_t i = 0; i < peer.nativePose.size(); ++i) {
     HumanoidPose pose;
     const auto clip = i == 1 && motion == HumanoidMotion::TaylorIdle ? HumanoidMotion::SamuelsIdle : motion;
@@ -1305,7 +2535,7 @@ bool TickNativePreview(LocalPeer& peer, float dt) {
       return false;
     }
     const auto& from = peer.transitionPose[i];
-    const float blend = std::clamp(peer.nativeTime / 0.18f, 0.f, 1.f);
+    const float blend = peer.nativeBlendTime / 0.18f;
     for (size_t k = 0; k < pose.Count; ++k) {
       if (from.has[k] && pose.has[k])
         pose.rotation[k] = QNlerp(from.rotation[k], pose.rotation[k], blend);
@@ -1314,11 +2544,15 @@ bool TickNativePreview(LocalPeer& peer, float dt) {
         pose.has[k] = true;
       }
     }
+    if (blend < 1.f)
+      for (size_t side = 0; side < pose.footContact.size(); ++side)
+        pose.footContact[side] = std::min(from.footContact[side], pose.footContact[side]);
     pose.upperWeight = from.upperWeight + (pose.upperWeight - from.upperWeight) * blend;
     pose.hipsHeight = from.hipsHeight + (pose.hipsHeight - from.hipsHeight) * blend;
     peer.nativePose[i] = pose;
   }
-  if (changed) Log("mp local peer: native locomotion clip=%d mirror=%d", int(motion), int(mirror));
+  if (changed) Log("mp local peer: native locomotion clip=%d mirror=%d root speed=%.2f m/s",
+      int(motion), int(mirror), double(speed));
   peer.nativeMotion = int(motion);
   peer.nativeMirror = mirror;
   peer.origin.x += peer.previewVelocity.x * dt;
@@ -1326,7 +2560,7 @@ bool TickNativePreview(LocalPeer& peer, float dt) {
   return true;
 }
 
-bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
+bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer, const PuppetGaze& previewGaze) {
   auto& peer = s_localPeer;
   const uint16_t level = map ? PupLevelHash(map) : 0;
   if (!map || (peer.joinedAt && peer.level != level)) {
@@ -1400,10 +2634,25 @@ bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
   WState frame{};
   bool captured = false;
   bool native = false;
-  if (peer.samplePose && PupEncodeLocal(AV_HUMAN, kLocalPeerId, peer.level, packet)) {
+  const bool dedicatedPreview = _stricmp(map, "ENG_TowPlatform") != 0 || MpHumanAvatarMap();
+  if (peer.samplePose && (peer.ripleyPose
+      ? EncodeRipleyPreview(kLocalPeerId, peer.level, packet)
+      : PupEncodeLocal(AV_HUMAN, kLocalPeerId, peer.level, packet))) {
     memcpy(&frame, packet.data(), sizeof frame);
     frame.flags &= (F_POSE | F_HIPS | F_HEAD_DELTA);
     captured = true;
+    if (peer.ripleyPose && (frame.flags & F_POSE)) {
+      int action = -1, crouched = -1;
+      Safe([&] {
+        const addr state = rp(currentPlayer + 0x36c);
+        if (state) action = rd<uint8_t>(state + 0x1a);
+        crouched = rd<uint8_t>(currentPlayer + 0x2af) != 0;
+      });
+      if (action != peer.ripleyAction || crouched != peer.ripleyCrouched)
+        Log("mp local peer: Ripley live pose action=%d crouched=%d bones=%u", action, crouched, unsigned(frame.nb));
+      peer.ripleyAction = action;
+      peer.ripleyCrouched = crouched;
+    }
   } else {
     packet.resize(sizeof frame);
   }
@@ -1415,8 +2664,19 @@ bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
     V3 viewOrigin{}, direction{};
     if (ViewDir(viewOrigin, direction) && std::hypot(direction.x, direction.z) > 0.01f)
       peer.controlYaw = std::atan2(direction.x, direction.z);
-    native = s_nativeLegHook && _stricmp(map, "ENG_TowPlatform") != 0 && TickNativePreview(peer, dt);
-    if (!native) PreviewWalkTick(peer, packet, frame, dt);
+    if (peer.wireDrive) {
+      frame.gazeActive = previewGaze.active;
+      frame.gazeYaw = int16_t(std::lround(previewGaze.yaw * 10000.f));
+      frame.gazePitch = int16_t(std::lround(previewGaze.pitch * 10000.f));
+      const bool checking = now < peer.checkUntil;
+      frame.crouched = checking && peer.checkSpeed <= 0;
+      const float speed = !checking || peer.checkSpeed < 0 ? 0.f : peer.checkSpeed == 0 ? 0.9f : peer.checkSpeed == 3 ? 3.8f : 1.5f;
+      peer.origin.x += dt * speed * std::sin(peer.controlYaw);
+      peer.origin.z += dt * speed * std::cos(peer.controlYaw);
+    } else if (!peer.ripleyPose && !peer.nativeDrive) {
+      native = s_nativeLegHook && dedicatedPreview && TickNativePreview(peer, dt);
+      if (!native) PreviewWalkTick(peer, packet, frame, dt);
+    }
     frame.yaw = WrapPi(peer.controlYaw + kPi);
     const auto world = YawRotation(frame.yaw);
     frame.wq[0] = frame.wq[2] = 0;
@@ -1438,7 +2698,7 @@ bool LocalPeerTick(ms_t now, const char* map, addr currentPlayer) {
     if (samuels) frame.flags |= F_SAMUELS;
     else frame.flags &= ~F_SAMUELS;
     std::snprintf(frame.ident, sizeof frame.ident, "%s",
-        samuels ? "SAMUELS" : _stricmp(map, "ENG_TowPlatform") == 0 ? "AMANDA" : "TAYLOR");
+        samuels ? "SAMUELS" : dedicatedPreview ? "TAYLOR" : "AMANDA");
     const float lateral = (peer.joined == 1 ? 0.f : (i % 2 == 0 ? -.48f : .48f)) + (peer.mixedAppearances ? 0.f : .8f * step);
     const float forward = float(i / 2) * 1.05f;
     frame.pos[0] = peer.origin.x + lateral * std::cos(peer.viewYaw) + forward * std::sin(peer.viewYaw);
@@ -1462,6 +2722,8 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
   const ms_t now = NowMs();
   if (now - s_tickAt < 10) return;
   s_tickAt = now;
+  RefreshHostAlienCapture(now);
+  RefreshNpcCapture(now);
 #ifdef ALIENMOD_DEV_TOOLS
   const char* localPeerLevel = nullptr;
   addr localPlayer = 0;
@@ -1517,9 +2779,15 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
                ok && !sk.fromNames ? " (game lookup)" : "", ok ? sk.hips : -1, double(ok ? sk.restHips : 0.f));
     }
   }
+  const PuppetGaze localGaze = ReadCameraGaze(now, mine);
+  {
+    Excl lock;
+    s_viewGaze = localGaze;
+  }
   bool active = s_active;
 #ifdef ALIENMOD_DEV_TOOLS
-  const bool localPeer = LocalPeerTick(now, localPeerLevel, localPlayer);
+  const PuppetGaze previewGaze{localGaze.active, WrapPi(localGaze.yaw + kPi), localGaze.pitch};
+  const bool localPeer = LocalPeerTick(now, localPeerLevel, localPlayer, previewGaze);
   active = active || localPeer;
 #endif
   // куклы: что известно о каждом игроке (под замком — копия), решения и перенос — без него
@@ -1548,6 +2816,25 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
     Slot& s = s_slot[i];
     const Info& in = info[i];
     const bool drop = !in.used || in.forget || in.stale || !active || (s.ghost && !s_ghost);
+    if (i >= kNpcBase) {  // NPC: смерть реплицируется F_DEAD; освобождаем, только если тело ушло/сменилось
+      if (in.body) {
+        const addr b = in.body;
+        const bool present = std::find(act.begin(), act.end(), b) != act.end();
+        uint32_t be = 0, bi = 0;
+        Safe([&] { be = rd<uint32_t>(b + 0x54); bi = rd<uint32_t>(b + 0x58); });
+        const char* why = drop                                    ? "NPC gone"
+                        : !present                                ? "NPC body gone"
+                        : b == mine                               ? "it's my body now"
+                        : be != in.last.ent || bi != in.last.inst ? "NPC handle changed"
+                                                                  : nullptr;
+        if (why) Release(s, why, present);
+      }
+      if (drop && in.used && (in.forget || !active || now - s.lastRecv > kStaleMs * 4)) {
+        Excl l;
+        s.used = false, s.count = 0;
+      }
+      continue;
+    }
     if (drop || in.nobody || in.avatar != AV_HUMAN) ReleaseMpHuman(size_t(i));
     if (in.body) {
       const addr b = in.body;
@@ -1557,6 +2844,7 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
                         : in.nobody                                       ? "no body over there"
                         : b == mine                                       ? "it's my body now"
                         : !alive                                          ? "body gone or dead"
+                        : i == kHostAlienSlot && b != npc                  ? "the level's Alien changed"
                         : !fits(in.avatar, s.kind)                        ? "avatar changed"
                         : in.avatar == AV_HUMAN && s.kind != BK_SAME && s.kind != BK_MP_HUMAN && s.pref != s_humanBody ? "body choice changed"
                                                                           : nullptr;
@@ -1586,7 +2874,7 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
   for (int i = 0; i < kSlots; i++)
     if (s_slot[i].body) taken.push_back(s_slot[i].body);
   for (int pass = 0; pass < 3 && active; pass++)
-    for (int i = 0; i < kSlots; i++) {
+    for (int i = 0; i < kNpcBase; i++) {  // player-слоты; NPC привязываются отдельным проходом ниже
       Slot& s = s_slot[i];
       const Info& in = info[i];
       if (!in.used || in.forget || in.stale || in.nobody || s.body) continue;
@@ -1597,7 +2885,7 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       int kind = BK_NONE;
       bool ownCharacter = dedicatedHumans && !s.ghost && in.avatar == AV_HUMAN;
 #ifdef ALIENMOD_DEV_TOOLS
-      if (localPeer && IsLocalPeer(s.who)) ownCharacter = _stricmp(localPeerLevel, "ENG_TowPlatform") != 0;
+      if (localPeer && IsLocalPeer(s.who)) ownCharacter = ownCharacter || _stricmp(localPeerLevel, "ENG_TowPlatform") != 0;
 #endif
       bool hasDedicated = false;
       addr b = ownCharacter ? SpawnOrFindMpHuman(size_t(i), (in.last.flags & F_SAMUELS) != 0, &hasDedicated) : 0;
@@ -1609,7 +2897,11 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       if (!ReadSkel(b, sk)) continue;
       if (kind == BK_MP_HUMAN) ReadAvatarKind(b, sk);
       taken.push_back(b);
-      if (kind == BK_ALIEN && aiMode != 0) s.aiTaken = true, s.aiWas = aiMode, ActSetAi(0, true);
+      if (kind == BK_ALIEN && (aiMode != 0 || i == kHostAlienSlot)) {
+        s.aiTaken = true;
+        s.aiWas = aiMode == 0 ? 2 : aiMode;
+        if (aiMode != 0) ActSetAi(0, true);
+      }
       if (kind == BK_PLAYER) s_ownsPlayer = true;
       {
         Excl l;
@@ -1620,9 +2912,46 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
         s_poseOk[i].store(false, std::memory_order_relaxed);
         s_animKey[i] = b + 0x3f0;
       }
+      if (i == kHostAlienSlot) MpNote("AI Alien sync: client bound actor %08X (%d bones)", unsigned(b), sk.n);
       MpNote("puppet of %llu (%s %s): body %s %08X (%s), skeleton %d bones, %d by name, hips %d (%.2f m)", static_cast<unsigned long long>(s.who),
              MpAvatarName(in.avatar), in.last.ident[0] ? in.last.ident : "", CharName(b).c_str(), unsigned(b), KindName(kind), sk.n, sk.found,
              sk.hips, double(sk.restHips));
+    }
+  // NPC: привязка локального тела по {ent,inst}; тела игроков уже в taken (игрок важнее)
+  if (active)
+    for (int i = kNpcBase; i < kSlots; i++) {
+      Slot& s = s_slot[i];
+      const Info& in = info[i];
+      if (!in.used || in.forget || in.stale || in.nobody || s.body) continue;
+      if (now - s.pickTryAt < 1000) continue;
+      s.pickTryAt = now;
+      addr b = 0;
+      for (addr e : act) {
+        if (!e || e == mine || std::find(taken.begin(), taken.end(), e) != taken.end()) continue;
+        uint32_t a = 0, c = 0;
+        if (!Safe([&] { a = rd<uint32_t>(e + 0x54); c = rd<uint32_t>(e + 0x58); })) continue;
+        if (a == in.last.ent && c == in.last.inst) { b = e; break; }
+      }
+      if (!b) {
+        if (now - s.reportAt >= 10000) {
+          s.reportAt = now;
+          MpNote("NPC sync: no local body for ent %08X inst %08X (spawn divergence? retry)", in.last.ent, in.last.inst);
+        }
+        continue;
+      }
+      static Skel sk;
+      if (!ReadSkel(b, sk)) continue;
+      const int kind = in.avatar == AV_FACEHUGGER ? BK_HUGGER : in.avatar == AV_ANDROID ? BK_ANDROID : BK_NPC;
+      taken.push_back(b);
+      {
+        Excl l;
+        s.attacking = false;
+        s.body = b, s.kind = kind, s.sk = sk, s.worldLogged = false, s.moves = 0, s.ventTryAt = 0, s.reportAt = 0;
+        s_poseOk[i].store(false, std::memory_order_relaxed);
+        s_animKey[i] = b + 0x3f0;
+      }
+      MpNote("NPC sync: bound %08X (%s, ent %08X inst %08X), skeleton %d bones, %d by name",
+             unsigned(b), KindName(kind), in.last.ent, in.last.inst, sk.n, sk.found);
     }
   // удар Чужого другого игрока (он нажал кнопку): Аманда рядом и впереди — бьём её, иначе обычный удар мода
   for (int i = 0; i < kSlots; i++) {
@@ -1670,19 +2999,150 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
     }
   }
   // перенос физического тела
+#ifdef ALIENMOD_DEV_TOOLS
+  const bool nativeDrive = localPeer && s_localPeer.nativeDrive && NativePeerMovementAvailable();
+  if (nativeDrive && s_localPeer.calibrating) {
+    V3 observer{}, direction{};
+    const bool visible = ViewDir(observer, direction);
+    const float dt = s_localPeer.calibrationTick ? std::min(float(now - s_localPeer.calibrationTick) / 1000.f, 0.075f) : 0.f;
+    s_localPeer.calibrationTick = now;
+    const int vertical = int(Down(VK_UP)) - int(Down(VK_DOWN));
+    Excl lock;
+    s_calibrationEyes.hasObserver = visible;
+    s_calibrationEyes.observer = observer;
+    const float step = float(vertical) * dt * (30.f * kPi / 180.f);
+    s_calibrationEyes.pitch = std::clamp(s_calibrationEyes.pitch + step, -kCalibrationPitchLimit, kCalibrationPitchLimit);
+  }
+  const bool driveEnabled = nativeDrive && !s_localPeer.calibrating;
+  const int forward = driveEnabled ? int(Down(VK_UP)) - int(Down(VK_DOWN)) : 0;
+  const int side = driveEnabled ? int(Down(VK_RIGHT)) - int(Down(VK_LEFT)) : 0;
+  const bool checking = driveEnabled && now < s_localPeer.checkUntil;
+  if (driveEnabled) {
+    const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (ctrl && !s_localPeer.ctrlWasDown && Down(VK_CONTROL)) PupToggleLocalPeerCrouch();
+    s_localPeer.ctrlWasDown = ctrl;
+  }
+  const bool crouch = driveEnabled && (checking ? s_localPeer.checkSpeed <= 0 : s_localPeer.crouchLatched);
+  int speed = -1;
+  if (checking) speed = s_localPeer.checkSpeed;
+  else if (forward || side) speed = crouch ? 0 : Down(VK_SHIFT) ? 3 : 1;
+  const float relativeYaw = checking ? 0.f : std::atan2(float(side), float(forward));
+  const float driveYaw = WrapPi(s_localPeer.controlYaw + relativeYaw);
+  for (size_t j = 0; j < s_localPeer.drive.size(); ++j) {
+    auto& movement = s_localPeer.drive[j];
+    Slot& slot = s_slot[j];
+    const bool localBody = nativeDrive && slot.who == kLocalPeerId + j && slot.kind == BK_MP_HUMAN && slot.body;
+    const addr calibration = localBody && s_localPeer.calibrating ? slot.body + 0x3f0 : 0;
+    if (s_calibrationAnim[j].exchange(calibration) != calibration) s_calibrationReported[j] = false;
+    if (localBody) {
+      StopRemoteDrive(j, true);
+      movement.Tick(slot.body, speed, crouch, driveYaw);
+      if (calibration) {
+        s_animKey[j] = 0;
+        s_ventPoseFrame[j] = 0;
+        s_gazeApplied[j] = false;
+      } else {
+        float facing = driveYaw;
+        Safe([&] { facing = rf(slot.body + 0x174); });
+        SetNativeAvatarVisual(j, slot.body, movement.crouched, speed, previewGaze, facing);
+      }
+    } else if (movement.actor) {
+      movement.Stop();
+      {
+        Excl lock;
+        s_ventPoseFrame[j] = 0;
+        slot.nativeVisual = false;
+        slot.gaze = {};
+      }
+      if (slot.body == movement.actor) {
+        if (movement.crouched && va::CrouchExit)
+          Safe([&] { Fn<CharacterPostureFn>(va::CrouchExit)(movement.actor); });
+        s_animKey[j] = slot.body + 0x3f0;
+      }
+      movement = {};
+    }
+  }
+#endif
   V3 me{};
   const bool haveMe = mine && Safe([&] { me = rv3(mine + 0x70); });
   for (int i = 0; i < kSlots; i++) {
     Slot& s = s_slot[i];
     if (!s.body || s.attacking) continue;
     Moment m;
-    bool ok;
+    bool ok, crouched = false, fresh = false;
+    PuppetGaze gaze{};
+    V3 velocity{};
     {
       Shared l;
       ok = Interp(s, now, m);
+      if (ok) {
+        crouched = m.b->crouched;
+        fresh = now - s.lastRecv < 350;
+        gaze = {fresh && m.b->gazeActive, m.b->gazeYaw, m.b->gazePitch};
+        if (s.count >= 2 && fresh) {
+          const Frame& latest = s.fr[s.head];
+          const Frame& previous = s.fr[(s.head - 1 + kFr) % kFr];
+          const int32_t elapsed = int32_t(latest.ts - previous.ts);
+          if (elapsed > 0 && elapsed <= 250) {
+            const float dx = latest.pos[0] - previous.pos[0];
+            const float dz = latest.pos[2] - previous.pos[2];
+            if (std::hypot(dx, dz) < 0.012f * float(elapsed))
+              velocity = {dx * 1000.f / float(elapsed), 0.f, dz * 1000.f / float(elapsed)};
+          }
+        }
+      }
     }
     if (!ok) continue;
     const addr b = s.body;
+#ifdef ALIENMOD_DEV_TOOLS
+    if (nativeDrive && size_t(i) < s_localPeer.drive.size() && s_localPeer.drive[i].actor == b) {
+      const auto j = size_t(i);
+      if (now - s_localPeer.reportAt[j] >= 1000) {
+        s_localPeer.reportAt[j] = now;
+        Safe([&] {
+          const V3 at = rv3(b + 0x70);
+          const addr action = rp(b + 0x36c);
+          const addr pose = rp(b + 0x3f0 + 0x24c);
+          const addr transforms = pose ? rp(pose + 0x10) : 0;
+          const addr secondary = rp(b + va::SecActOff + 2 * 8);
+          const float hipsY = transforms && s.sk.hips >= 0 ? rf(transforms + addr(s.sk.hips) * 0x30 + 4) : 0.f;
+          Log("mp native drive: slot=%d actor=%08X pos=%.2f %.2f %.2f action=%d crouch=%d input=%d context=%u hips_y=%.2f gaze=%d secondary=%u look_valid=%u applied=%u head=%d neck=%d hold=%.2f face=%.2f/%.2f/%.2f/%.2f/%.2f",
+              i, unsigned(b), at.x, at.y, at.z, action ? int(rd<uint8_t>(action + 0x1a)) : -1,
+              int(rd<uint8_t>(b + 0x2af)), speed, unsigned(rd<uint8_t>(b + 0x3e3a)), double(hipsY), int(s_gazeApplied[i].load()),
+              secondary ? unsigned(rd<uint16_t>(secondary + 0x1e)) : 0u, unsigned(rd<uint8_t>(b + va::CharLookValid)),
+              unsigned(s_applied[i].load()), s.sk.named[kHeadBone], s.sk.named[kFirstNeckBone],
+              s.face.holdWeight, s.face.expressions[0], s.face.expressions[1], s.face.expressions[2],
+              s.face.expressions[3], s.face.expressions[4]);
+        });
+      }
+      continue;
+    }
+#endif
+    if (size_t(i) < s_remoteDrive.size()) {
+      bool networkDrive = s_active;
+#ifdef ALIENMOD_DEV_TOOLS
+      networkDrive = networkDrive || (localPeer && s_localPeer.wireDrive && IsLocalPeer(s.who));
+#endif
+      if (s.kind == BK_MP_HUMAN && networkDrive && !s.ghost && !(m.flags & (F_HIDDEN | F_DEAD)) &&
+          NativePeerMovementAvailable()) {
+        DriveRemoteHuman(size_t(i), b, now, {m.pos[0], m.pos[1], m.pos[2]}, velocity, m.yaw, crouched, fresh, gaze);
+#ifdef ALIENMOD_DEV_TOOLS
+        if (s_localPeer.wireDrive && IsLocalPeer(s.who) && now - s_localPeer.reportAt[i] >= 1000) {
+          s_localPeer.reportAt[i] = now;
+          Safe([&] {
+            const V3 at = rv3(b + 0x70);
+            const addr action = rp(b + 0x36c);
+            Log("mp wire drive: slot=%d pos=%.2f %.2f %.2f action=%d crouch=%d speed=%d",
+                i, at.x, at.y, at.z, action ? int(rd<uint8_t>(action + 0x1a)) : -1,
+                int(rd<uint8_t>(b + 0x2af)), s_remoteDrive[i].lastSpeed);
+          });
+        }
+#endif
+        continue;
+      }
+      StopRemoteDrive(size_t(i), true);
+    }
+    if (i == kHostAlienSlot && (m.flags & F_HIDDEN)) continue;
     // Чужой-кукла за кулисами, а тот уже в мире — вывести его (ближайшая вентиляция); пока выходит — не переносим
     if (s.kind == BK_ALIEN && alienBackstage) {
       if (!(m.flags & F_HIDDEN) && now - s.ventTryAt > 6000) {
@@ -1731,7 +3191,18 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
           const addr a = b + 0x3f0 + 0x10;
           off = std::hypot(rf(a + 0x30) - m.pos[0], rf(a + 0x38) - m.pos[2]);
         });
-        MpNote("puppet of %llu: %s %08X — %u poses in 10 s (%s), real body %.1f m from the player, %.1f m from me%s",
+        if (i == kHostAlienSlot)
+          MpNote("AI Alien sync: client %.2f %.2f %.2f, %u poses in 10 s (%s), body offset %.2f m",
+                 double(m.pos[0]), double(m.pos[1]), double(m.pos[2]), ap - s.appliedWas,
+                 s_poseOk[i].load() ? "bones applied" : "no bones", double(off));
+        else if (i >= kNpcBase) {
+          const bool mismatch = m.b && (m.b->flags & F_INDEX) && m.b->skelHash != s.sk.hash;
+          MpNote("NPC sync: %s %08X — %u poses in 10 s (%s), body offset %.2f m, %.1f m from me%s",
+                 CharName(b).c_str(), unsigned(b), ap - s.appliedWas,
+                 s_poseOk[i].load() ? "bones applied" : "no bones", double(off), double(s.dist),
+                 mismatch ? ", SKELETON MISMATCH (position only)" : "");
+        }
+        else MpNote("puppet of %llu: %s %08X — %u poses in 10 s (%s), real body %.1f m from the player, %.1f m from me%s",
                static_cast<unsigned long long>(s.who), CharName(b).c_str(), unsigned(b), ap - s.appliedWas,
                s_poseOk[i].load() ? "bones applied" : "no bones", double(off), double(s.dist), (m.flags & F_HIDDEN) ? ", hidden" : "");
       }
@@ -1747,7 +3218,20 @@ void SetMpHumanProbeReferencePose(addr actor) {
   const addr anim = actor ? actor + 0x3f0 : 0;
   if (s_probeRestAnim.exchange(anim) != anim) s_probeRestReported.store(false);
 }
-void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook, bool mixedAppearances) {
+void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook, bool mixedAppearances, bool ripleyPose, bool nativeDrive, bool wireDrive) {
+  if (nativeDrive != s_localPeer.nativeDrive) {
+    s_localPeer.crouchLatched = false;
+    s_localPeer.ctrlWasDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+  }
+  s_localPeer.nativeDrive = nativeDrive;
+  s_localPeer.wireDrive = wireDrive;
+  if (s_localPeer.ripleyPose != ripleyPose) {
+    s_localPeer.ripleyPose = ripleyPose;
+    s_localPeer.ripleyAction = s_localPeer.ripleyCrouched = -1;
+    s_localPeer.nativeMotion = -1;
+    s_localPeer.previewVelocity = {};
+    s_localPeer.haveRipleyPosition = false;
+  }
   if (s_localPeer.mixedAppearances != mixedAppearances) {
     for (int i = 0; i < s_localPeer.joined; ++i) PupForget(kLocalPeerId + i);
     s_localPeer.joined = 0;
@@ -1757,6 +3241,73 @@ void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook, bool mixed
   s_localPeer.samplePose = samplePose;
   s_localPeer.mirrorLook = mirrorLook;
   s_localPeer.mixedAppearances = mixedAppearances;
+}
+void PupToggleLocalPeerCrouch() {
+  if (!s_localPeer.nativeDrive) return;
+  s_localPeer.crouchLatched = !s_localPeer.crouchLatched;
+  Log("mp local peer: crouch toggled %s", s_localPeer.crouchLatched ? "on" : "off");
+}
+void PupCheckNativePeerMovement(int speed) {
+  const bool ready = s_localPeer.wireDrive ? s_remoteDrive[0].actor && s_remoteDrive[1].actor
+      : s_localPeer.nativeDrive && s_localPeer.drive[0].actor && s_localPeer.drive[1].actor;
+  if (!ready) return;
+  s_localPeer.checkSpeed = speed;
+  s_localPeer.checkUntil = NowMs() + (speed < 0 ? 1800 : 1200);
+  s_localPeer.reportAt.fill(0);
+}
+void PupCheckNativePeerGaze() {
+  if (!s_localPeer.nativeDrive && !s_localPeer.wireDrive) return;
+  s_viewActivity.lastInput = NowMs();
+  s_localPeer.reportAt.fill(0);
+}
+void PupCalibrateLocalPeers(bool enabled) {
+  if (s_localPeer.calibrating == enabled) return;
+  s_localPeer.calibrating = enabled;
+  s_localPeer.checkUntil = 0;
+  s_localPeer.calibrationTick = 0;
+  s_localPeer.ctrlWasDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+  if (enabled) {
+    Excl lock;
+    s_calibrationEyes = {};
+  }
+  Log("mp avatar calibration: %s", enabled ? "on" : "off");
+}
+void PupMarkEyeCalibration(const std::string& direction) {
+  if (!s_localPeer.calibrating) return;
+  for (size_t i = 0; i < s_calibrationReported.size(); ++i)
+    if (s_calibrationReported[i])
+      Log("mp avatar calibration: %s %s yaw=%+.2f pitch=%+.2f deg", i == 0 ? "TAYLOR" : "SAMUELS",
+          direction.c_str(), double(s_calibrationYaw[i].load()) / 100.0, double(s_calibrationPitch[i].load()) / 100.0);
+}
+void PupSetEyeCalibrationPitch(float degrees) {
+  if (!s_localPeer.calibrating || !std::isfinite(degrees)) return;
+  Excl lock;
+  s_calibrationEyes.pitch = std::clamp(degrees * (kPi / 180.f), -kCalibrationPitchLimit, kCalibrationPitchLimit);
+}
+void PupCheckNativePeerFace() {
+  if (!s_localPeer.nativeDrive) return;
+  const addr local = s_myChar.load();
+  if (!local) return;
+  const ms_t now = NowMs();
+  for (auto& eyes : s_avatarEyes) if (eyes.body) Safe([&] {
+    const V3 position = rv3(eyes.body + 0x70);
+    const V3 player = rv3(local + 0x70);
+    const float yaw = std::atan2(player.x - position.x, player.z - position.z);
+    eyes.scanAt = eyes.nextFocus = 0;
+    eyes.previous.back() = {1, {player.x + 0.25f * std::sin(yaw), player.y,
+                               player.z + 0.25f * std::cos(yaw)}, 1.58f};
+    eyes.blinkAt = now + 420;
+  });
+}
+void PupCheckNativePeerThreat() {
+  if (!s_localPeer.nativeDrive) return;
+  const ms_t now = NowMs();
+  for (auto& eyes : s_avatarEyes) {
+    if (!eyes.body) continue;
+    eyes.scanAt = 0;
+    eyes.lastVisibleAt = 0;
+    eyes.testThreatUntil = now + 1900;
+  }
 }
 bool PupLocalPeerTestActive() { return s_localPeerActive.load(); }
 #endif
@@ -1799,7 +3350,7 @@ bool PupIsBody(addr ch) {
 uint64_t PupAlienOwner(addr ch) {
   Excl l;
   for (int i = 0; i < kSlots; ++i)
-    if (s_slot[i].body == ch && s_slot[i].kind == BK_ALIEN && !s_slot[i].ghost) return s_slot[i].who;
+    if (i != kHostAlienSlot && s_slot[i].body == ch && s_slot[i].kind == BK_ALIEN && !s_slot[i].ghost) return s_slot[i].who;
   return 0;
 }
 void PupRemoteAttack(uint64_t who) {
@@ -1826,14 +3377,29 @@ void PupClear(const char* why) {
 }
 
 void PupResetWorld() {
+  for (size_t i = 0; i < s_remoteDrive.size(); ++i) StopRemoteDrive(i, false);
+  s_avatarEyes = {};
+#ifdef ALIENMOD_DEV_TOOLS
+  for (auto& anim : s_calibrationAnim) anim = 0;
+  for (auto& reported : s_calibrationReported) reported = false;
+  for (auto& movement : s_localPeer.drive) {
+    movement.Stop();
+    movement = {};
+  }
+  s_localPeer.checkUntil = 0;
+  s_localPeer.crouchLatched = false;
+#endif
   Excl l;
   int bodies = 0;
   for (int i = 0; i < kSlots; ++i) {
     bodies += s_slot[i].body != 0;
     s_animKey[i] = 0;
+    s_ventPoseFrame[i] = 0;
     s_poseOk[i] = false;
     s_slot[i].body = 0;
     s_slot[i].kind = BK_NONE;
+    s_slot[i].nativeVisual = false;
+    s_slot[i].gaze = {};
     s_slot[i].aiTaken = false;
     s_slot[i].attacking = false;
     s_slot[i].used = false;
@@ -1843,6 +3409,12 @@ void PupResetWorld() {
   s_mine.sk.n = 0;
   s_mine.sk.skel = 0;
   s_mine.fp[0] = 0;
+  s_viewActivity = {};
+  s_viewGaze = {};
+  s_hostAlien.ch = 0;
+  s_hostAlien.sk.n = 0;
+  s_hostAlien.sk.skel = 0;
+  for (NpcMine& n : s_npcMine) n = NpcMine{};
   s_myChar = 0;
   s_ownsPlayer = false;
   s_meleeAllowUntil = 0;
@@ -1855,27 +3427,32 @@ void PupResetWorld() {
   if (bodies) Log("puppet: dropped %d bindings for level change", bodies);
 }
 
-bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t>& out) {  // сетевой поток
+static bool EncodeBody(const Mine& m, int avatar, uint64_t who, uint16_t level, std::vector<uint8_t>& out,
+                       bool humanPitch, bool hidden, bool ghostMirror) {
 #ifdef ALIENMOD_DEV_TOOLS
-  static thread_local Mine m;
   static thread_local Q q[kMaxB];
   static thread_local uint8_t has[kMaxB];
 #else
-  static Mine m;
   static Q q[kMaxB];
   static uint8_t has[kMaxB];
 #endif
-  char ident[12];
-  {
+  char ident[12]{};
+  PuppetGaze gaze{};
+  if (humanPitch) {
     Shared l;
-    m = s_mine;
     const bool hint = s_identHint[0] && (!s_identWeak || !s_mine.fp[0]);
     memcpy(ident, hint ? s_identHint : s_mine.fp, sizeof ident);
+    gaze = s_viewGaze;
   }
   WState h{};
-  if (avatar == AV_HUMAN) memcpy(h.ident, ident, sizeof h.ident);
+  if (humanPitch) memcpy(h.ident, ident, sizeof h.ident);
   h.ident[sizeof h.ident - 1] = 0;
-  h.who = me, h.ts = uint32_t(NowMs()), h.level = level, h.avatar = uint8_t(avatar);
+  if (humanPitch) {
+    h.gazeActive = gaze.active;
+    h.gazeYaw = int16_t(std::lround(gaze.yaw * 10000.f));
+    h.gazePitch = int16_t(std::lround(gaze.pitch * 10000.f));
+  }
+  h.who = who, h.ts = uint32_t(NowMs()), h.level = level, h.avatar = uint8_t(avatar);
   h.wq[3] = 32767;
   uint8_t flags = 0;
   int nb = 0;
@@ -1891,6 +3468,7 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
       h.yaw = rf(ch + 0x174);
       for (int k = 0; k < 16; k++) a[k] = rf(anim + 0x10 + addr(k) * 4);
       h.ent = rd<uint32_t>(ch + 0x54), h.inst = rd<uint32_t>(ch + 0x58);
+      if (humanPitch) h.crouched = rd<uint8_t>(ch + 0x2af) != 0;
       dead = rd<uint32_t>(ch + 0x2f90) >= 2;
     });
     if (!ok || !std::isfinite(h.pos[0])) {
@@ -1899,7 +3477,7 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
       Q wq = QFromRowMatrix(a);
       h.wt[0] = a[12], h.wt[1] = a[13], h.wt[2] = a[14];
       if (dead) flags |= F_DEAD;
-      if (avatar == AV_ALIEN && alienBackstage) flags |= F_HIDDEN;
+      if (hidden) flags |= F_HIDDEN;
       const bool index = avatar != AV_HUMAN && MpPoseFitsDatagram(sizeof(WState), size_t(m.sk.n));
       if (m.sk.n) {
         const uint32_t s0 = g_palEditSeq.load();
@@ -1934,7 +3512,7 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
           nb = 0;
         }
       }
-      if (avatar == AV_HUMAN && !dead && (flags & F_POSE)) {
+      if (humanPitch && !dead && (flags & F_POSE)) {
         V3 origin{}, direction{};
         const float view = ViewDir(origin, direction)
             ? std::atan2(direction.y, std::hypot(direction.x, direction.z)) : 0.f;
@@ -1945,7 +3523,7 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
       h.wq[2] = int16_t(std::lround(wq.z * 32767)), h.wq[3] = int16_t(std::lround(wq.w * 32767));
     }
   }
-  h.flags = flags | (avatar == AV_HUMAN && s_preferSamuels ? F_SAMUELS : 0);
+  h.flags = flags | (humanPitch && s_preferSamuels ? F_SAMUELS : 0);
   h.nb = uint16_t(nb);
   out.assign(reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + sizeof h);
   if (flags & F_POSE) {
@@ -1962,11 +3540,120 @@ bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t
       out.insert(out.end(), cb, cb + 6);
     }
   }
-  if (s_ghost && m.ch) OnState(out.data(), out.size(), me, level, true);
+  if (ghostMirror && s_ghost && m.ch) OnState(out.data(), out.size(), who, level, true);
   return true;
 }
+bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t>& out) {
+  Mine m;
+  { Shared l; m = s_mine; }
+  return EncodeBody(m, avatar, me, level, out, avatar == AV_HUMAN, avatar == AV_ALIEN && alienBackstage, true);
+}
+#ifdef ALIENMOD_DEV_TOOLS
+namespace {
+static bool EncodeRipleyPreview(uint64_t who, uint16_t level, std::vector<uint8_t>& out) {
+  Mine m;
+  { Shared l; m = s_mine; }
+  // Forward the evaluated first-person pose without the network upper-body filter.
+  return EncodeBody(m, AV_HUMAN, who, level, out, false, false, false);
+}
+}
+#endif
+void PupCaptureHostAlien(bool enabled) { s_captureHostAlien = enabled; }
+bool PupEncodeHostAlien(uint16_t level, std::vector<uint8_t>& out) {
+  if (!s_captureHostAlien) return false;
+  Mine m;
+  { Shared l; m = s_hostAlien; }
+  return EncodeBody(m, AV_ALIEN, kMpHostAlienId, level, out, false, alienBackstage, false);
+}
+void PupCaptureNpcs(bool enabled) { s_captureNpcs = enabled; }
+bool PupEncodeNpcs(uint16_t level, std::vector<std::vector<uint8_t>>& batches) {  // сетевой поток
+  if (!s_captureNpcs.load()) return false;
+  NpcMine snap[kNpcSlots];
+  {
+    Shared l;
+    for (int i = 0; i < kNpcSlots; i++) snap[i] = s_npcMine[i];
+  }
+  V3 pl[1 + kMpMaxClients];
+  int npl = 0;
+  {
+    Shared l;
+    if (s_mine.ch) Safe([&] { pl[npl++] = rv3(s_mine.ch + 0x70); });
+    for (int i = 0; i < kMpMaxClients; i++) {
+      const Slot& s = s_slot[i];
+      if (s.used && s.count) { const auto& f = s.fr[s.head]; pl[npl++] = V3{ f.pos[0], f.pos[1], f.pos[2] }; }
+    }
+  }
+  int idx[kNpcSlots], ni = 0;
+  float dist[kNpcSlots];
+  for (int i = 0; i < kNpcSlots; i++) {
+    if (!snap[i].live || !snap[i].m.ch) continue;
+    V3 p{};
+    Safe([&] { p = rv3(snap[i].m.ch + 0x70); });
+    float best = 1e30f;
+    for (int k = 0; k < npl; k++) {
+      const float dx = p.x - pl[k].x, dy = p.y - pl[k].y, dz = p.z - pl[k].z;
+      const float d = dx * dx + dy * dy + dz * dz;
+      if (d < best) best = d;
+    }
+    idx[ni] = i, dist[ni] = best, ni++;
+  }
+  for (int a = 1; a < ni; a++) {  // ближайшие к игрокам — с полной позой каждый тик
+    const int ia = idx[a]; const float da = dist[a];
+    int b = a - 1;
+    for (; b >= 0 && dist[b] > da; b--) idx[b + 1] = idx[b], dist[b + 1] = dist[b];
+    idx[b + 1] = ia, dist[b + 1] = da;
+  }
+  constexpr int kNpcFullPose = 6;
+  constexpr size_t kBatchMax = kMpUnreliableLimit - kMpEnvelopeBytes - sizeof(MpWorldLink);
+  std::vector<uint8_t> cur, frame;
+  auto flush = [&] { if (!cur.empty()) { batches.push_back(std::move(cur)); cur.clear(); } };
+  for (int a = 0; a < ni; a++) {
+    const NpcMine& n = snap[idx[a]];
+    frame.clear();
+    EncodeBody(n.m, n.m.avatar, MpNpcId(n.ent, n.inst), level, frame, false, false, false);
+    if (a >= kNpcFullPose && frame.size() > sizeof(WState)) {  // далёкие — только позиция/yaw/состояние
+      WState* h = reinterpret_cast<WState*>(frame.data());
+      h->flags &= uint8_t(~(F_POSE | F_INDEX | F_HIPS));
+      h->nb = 0;
+      frame.resize(sizeof(WState));
+    }
+    const size_t need = 2 + frame.size();
+    if (need > kBatchMax) continue;
+    if (cur.size() + need > kBatchMax) flush();
+    const uint16_t len = uint16_t(frame.size());
+    cur.insert(cur.end(), reinterpret_cast<const uint8_t*>(&len), reinterpret_cast<const uint8_t*>(&len) + 2);
+    cur.insert(cur.end(), frame.begin(), frame.end());
+  }
+  flush();
+  static ms_t s_logAt = 0;
+  const ms_t now = NowMs();
+  if (now - s_logAt >= 10000) {
+    s_logAt = now;
+    MpNote("NPC sync: host captured %d, sent %u batches (%d full pose)", ni, unsigned(batches.size()),
+           ni < kNpcFullPose ? ni : kNpcFullPose);
+  }
+  return !batches.empty();
+}
+bool PupOnHostAlien(const uint8_t* body, size_t n, uint16_t level) {
+  return OnState(body, n, 0, level, false, kMpHostAlienId, AV_ALIEN);
+}
+void PupForgetHostAlien() { PupForget(kMpHostAlienId); }
 bool PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level, uint64_t sender, int senderAvatar) {
   return OnState(body, n, me, level, false, sender, senderAvatar);
+}
+bool PupOnNpcBatch(const uint8_t* body, size_t n, uint16_t level) {  // сетевой поток: кадры W_NPC (u16 len + blob)
+  const uint8_t* p = body;
+  size_t rem = n;
+  bool any = false;
+  while (rem >= 2) {
+    uint16_t len;
+    memcpy(&len, p, 2);
+    p += 2; rem -= 2;
+    if (len < kMpStateHeaderBytes || len > rem) break;
+    if (OnState(p, len, 0, level, false, 0, -1)) any = true;
+    p += len; rem -= len;
+  }
+  return any;
 }
 
 std::vector<PupRow> PupSnapshot() {
@@ -1974,6 +3661,7 @@ std::vector<PupRow> PupSnapshot() {
   const ms_t now = NowMs();
   Shared l;
   for (int i = 0; i < kSlots; i++) {
+    if (i == kHostAlienSlot) continue;
     const Slot& s = s_slot[i];
     if (!s.used) continue;
     PupRow row;
@@ -1992,6 +3680,20 @@ std::vector<PupRow> PupSnapshot() {
   return r;
 }
 
+void PupMapPositions(V3* positions, bool* present, float* yaws, size_t count) {
+  const ms_t now = NowMs();
+  Shared lock;
+  for (size_t i = 0; i < count && i < size_t(kSlots); ++i) {
+    const Slot& slot = s_slot[i];
+    if (!slot.used || slot.ghost || slot.forget || !slot.count || now - slot.lastRecv > kStaleMs) continue;
+    const auto& frame = slot.fr[slot.head];
+    if (frame.flags & F_HIDDEN) continue;
+    positions[i] = { frame.pos[0], frame.pos[1], frame.pos[2] };
+    yaws[i] = frame.yaw;
+    present[i] = true;
+  }
+}
+
 void InstallPuppet() {
   if (!ResolveNeed("Puppet", {{"PoseSync", va::PoseSync}, {"AnimWorldUpd", va::AnimWorldUpd}, {"MeleeStart", va::MeleeStart}, {"LocoUpdate", va::LocoUpdate}})) return;
 
@@ -2007,7 +3709,7 @@ void InstallPuppet() {
   s_nativeLegHook = ResolveSteam() && SafeRead(VA(ikPass), signature) && signature == 0x8B565351u &&
       Attach(VA(ikPass), OnAvatarIkPass, [](Invocation&) { s_ikPassSlot = -1; }, false);
   if (s_nativeLegHook && SafeRead(VA(ikSolve), signature) && signature == 0x83EC8B55u)
-    Attach(VA(ikSolve), ObserveAvatarIk, nullptr, false);
+    Attach(VA(ikSolve), GateAvatarFootIk, RestoreAvatarIkWeights, false);
   // Загрузка сохранения из меню может начаться без вызова HardReset.
   if (ResolveNeed("Puppet load probe", {{"LoadSave", va::LoadSave}}))
     Attach(VA(va::LoadSave), [](Invocation&) {

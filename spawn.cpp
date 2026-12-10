@@ -50,6 +50,7 @@ static size_t s_sel = 0;
 static std::atomic<int> s_scanPct{ -1 };  // -1 — поиск не идёт
 static long s_scanGen = 0;               // меняется при сбросе уровня: результаты старого поиска выбрасываем
 static bool s_scanDone = false;
+static int s_scanNativeAvatars = -1;
 static bool s_autoScanned = false;
 static std::string s_scannedLevel;
 static ms_t s_keysAt = 0, s_recentUntil = 0, s_msgUntil = 0;
@@ -192,6 +193,7 @@ void SpawnReset() {
   s_scanGen++;
   s_scanPct = -1;
   s_scanDone = false;
+  s_scanNativeAvatars = -1;
   s_autoScanned = false;
   s_scannedLevel.clear();
   s_spawnQ.clear();
@@ -219,16 +221,10 @@ static bool IsSpawnLevel(const char* expected) {
   return _stricmp(SpawnLevelName().c_str(), expected) == 0;
 }
 
-bool MpHumanAvatarMap() {
-  const auto level = SpawnLevelName();
-  for (const char* native : {"BSP_Torrens", "HAB_ShoppingCentre", "SCI_AndroidLab", "SCI_Hub", "SOLACE"})
-    if (_stricmp(level.c_str(), native) == 0) return true;
-  return s_mpHumansEnabled && _stricmp(level.c_str(), "SCI_HospitalLower") == 0;
-}
 #ifdef ALIENMOD_DEV_TOOLS
 const char* MpHumanPeerProbeLevel() {
   if (s_mpProbeWanted || s_mpProbeOwnsSlot) return nullptr;
-  for (const char* level : {"BSP_Torrens", "SCI_Hub", "HAB_ShoppingCentre", "SCI_AndroidLab", "SOLACE", "ENG_TowPlatform"}) {
+  for (const char* level : {"BSP_Torrens", "SCI_Hub", "SCI_HospitalLower", "HAB_ShoppingCentre", "SCI_AndroidLab", "SOLACE", "ENG_TowPlatform", "ENG_ALIEN_NEST"}) {
     if (IsSpawnLevel(level)) return level;
   }
   return nullptr;
@@ -249,6 +245,24 @@ static bool MpHumanEntity(size_t slot, SpawnObj& result, uint32_t& instance) {
     return true;
   }
   return false;
+}
+
+bool MpHumanAvatarMap() {
+  const auto level = SpawnLevelName();
+  for (const char* native : {"BSP_Torrens", "HAB_ShoppingCentre", "SCI_AndroidLab", "SCI_Hub", "SOLACE"})
+    if (_stricmp(level.c_str(), native) == 0) return true;
+  if (s_mpHumansEnabled && _stricmp(level.c_str(), "SCI_HospitalLower") == 0) return true;
+  if (level.empty() || _stricmp(level.c_str(), "Frontend") == 0 ||
+      _stricmp(level.c_str(), "BSP_LV426_PT01") == 0 || _stricmp(level.c_str(), "BSP_LV426_PT02") == 0) return false;
+  // Give authored placements a chance to register before selecting a nearby NPC.
+  if (s_scanPct >= 0 || _stricmp(level.c_str(), s_scannedLevel.c_str()) != 0) return true;
+  if (!s_scanDone) return false;
+  if (s_scanNativeAvatars < 0) {
+    SpawnObj object{};
+    uint32_t instance = 0;
+    s_scanNativeAvatars = MpHumanEntity(0, object, instance) && MpHumanEntity(kMpHumanSlots, object, instance);
+  }
+  return s_scanNativeAvatars != 0;
 }
 
 static addr FindMpHumanActor(size_t slot, uint32_t instance, const std::vector<addr>& active) {
@@ -640,6 +654,7 @@ void ActSpawnScan() {
   s_scannedLevel = std::move(level);
   s_objs.clear();
   s_scanDone = false;
+  s_scanNativeAvatars = -1;
   s_scanPct = 0;
   s_scanGen++;
   s_recentUntil = NowMs() + 8000;

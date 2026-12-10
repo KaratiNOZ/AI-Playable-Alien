@@ -484,6 +484,8 @@ void InstallSpawn();
 void InstallInputBlock();
 void ResetPauseMenuMouse();
 void GameMenuPauseBack();
+bool GameMenuMapActive();
+bool GameMenuMapBack();
 void InstallGameMenu();
 void GameMenuPrepareUnload();
 void MenuCursor(bool menuShown);

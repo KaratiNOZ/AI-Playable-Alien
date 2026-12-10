@@ -38,6 +38,11 @@ set_target_properties(AlienInjector PROPERTIES OUTPUT_NAME AlienInjectorUI)
 
 # установщик: находит игру, «Обзор…» — обычный выбор папки Проводника, ставит/убирает BML мода
 add_executable(AlienModSetupWorker WIN32 setup/setup.cpp setup/setup.rc)
+get_filename_component(setup_toolchain_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+find_file(ALIENMOD_ZSTD_LIBRARY NAMES libzstd.a zstd_static.lib HINTS "${setup_toolchain_bin}/../lib" REQUIRED)
+find_path(ALIENMOD_ZSTD_INCLUDE zstd.h HINTS "${setup_toolchain_bin}/../include" REQUIRED)
+target_include_directories(AlienModSetupWorker PRIVATE "${ALIENMOD_ZSTD_INCLUDE}")
+target_link_libraries(AlienModSetupWorker PRIVATE "${ALIENMOD_ZSTD_LIBRARY}")
 target_link_libraries(AlienModSetupWorker PRIVATE ole32 shell32 advapi32 uuid user32)
 if(MSVC)
   target_link_options(AlienModSetupWorker PRIVATE /MANIFEST:NO)  # свой манифест — в setup.rc
