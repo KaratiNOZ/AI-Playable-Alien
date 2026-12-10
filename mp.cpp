@@ -38,6 +38,7 @@
 #include "mp.h"
 #include "mp_avatar_spawn.h"
 #include "mp_world.h"
+#include "mp_mission_checkpoint.h"
 #include "game.h"
 #include "interceptor.h"
 #include "mp_names.h"
@@ -163,11 +164,12 @@ struct WTrig { uint32_t ent, inst, out; float delay; };
 struct WRetreat { uint64_t target; uint16_t level; };
 #pragma pack(pop)
 enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W_FORGET = 7, W_LOBBY = 8,
-       W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13 };
+       W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13,
+       W_MISSION_REQUEST = 15, W_MISSION_PART = 16 };
 enum { ACT_ATTACK = 1 };  // W_ACT клиент -> хост: [что]; удар Чужого по кнопке — Чужой-кукла хоста бьёт (puppet.cpp)
 enum { KICK_KICKED = 0, KICK_BANNED = 1, KICK_CLOSED = 2, KICK_FULL = 3 };
 constexpr uint32_t kMagic = 0x504D4941;  // "AIMP"
-constexpr uint8_t kVer = 13;  // human heads transmit rotation relative to each rig's rest pose
+constexpr uint8_t kVer = 14;  // clients can request missing mission checkpoints
 constexpr int kChan = 3, kSelfChan = 7;
 constexpr size_t kTrigPerPacket = 300;
 constexpr uint32_t kOutOnThink = 0x8FECEA29u, kOutRefreshed = 0xAAB30B8Fu;  // ShortGuid("on_think"), ShortGuid("refreshed")
@@ -243,6 +245,7 @@ struct Member {
   ms_t joinedAt, lastRecv;
   int pingMs;
   MpWorldLink world;
+  ms_t lastMissionRequest = 0;
 };
 struct WorldPeer { uint64_t id; MpWorldLink link; };
 uint64_t s_hostWorld = 0, s_clientLoad = 0;
@@ -268,6 +271,10 @@ int s_lobbyMission = 6;                          // миссия кампани�
 int s_startMission = 6;
 uint32_t s_myMissions = 0;                       // бит n — есть своё сохранение миссии n (MSSVnn.ais)
 ms_t s_missionsAt = 0;
+MpCheckpoint::Download s_checkpointDownload;
+std::vector<uint8_t> s_checkpointReady;
+std::atomic<bool> s_checkpointInstalling{ false };
+ms_t s_checkpointRetryAt = 0, s_checkpointUntil = 0;
 uint8_t s_lobbyRoles = 0xF;                      // какие роли есть на уровнях режима (бит 1 << MpAvatar)
 std::string s_rolesKey;                          // для чего посчитаны (режим, миссия, карта)
 std::string s_startMap;                          // что запускать (главный поток)
@@ -371,6 +378,15 @@ void MpNote(const char* fmt, ...) {  // puppet.cpp: строка в AlienModUI.m
 namespace {
 
 void Status(const char* ru, const char* en, const char* arg = "") {  // под s_mx; ru/en — с одним %s
+  char b[256];
+  std::snprintf(b, sizeof b, ru, arg);
+  s_statusRu = b;
+  std::snprintf(b, sizeof b, en, arg);
+  s_statusEn = b;
+  MpLog("%s", b);
+  ApiEvent(AMEVT_MP_STATE_CHANGE, uint32_t(s_role.load()), uint32_t(s_state.load()), 0, 0, b);
+}
+void Status(const char* ru, const char* en, int arg) {  // под s_mx; ru/en — с одним %d (номер миссии)
   char b[256];
   std::snprintf(b, sizeof b, ru, arg);
   s_statusRu = b;
@@ -603,9 +619,11 @@ bool LocalWorldReadyLocked() {
 }
 
 bool ReplayWorldTriggersLocked() {
-  // The towing platform client can stop rendering shortly after world events
-  // start replaying. Keep player state active while isolating the native triggers.
-  return _stricmp(s_myLevel.c_str(), "ENG_TowPlatform") != 0;
+  // These levels have stalled in native world processing on clients while
+  // replaying host events. Keep player replication active during diagnosis.
+  return _stricmp(s_myLevel.c_str(), "ENG_TowPlatform") != 0 &&
+         _stricmp(s_myLevel.c_str(), "BSP_Torrens") != 0 &&
+         _stricmp(s_myLevel.c_str(), "HAB_Airport") != 0;
 }
 
 MpWorldLink ClientWorldLocked() {
@@ -689,6 +707,56 @@ std::vector<uint8_t> LobbyPacketLocked() {
 }
 
 // ---------------- сохранения миссий ----------------
+void MissionFilename(char (&name)[16], int mission) {
+  std::snprintf(name, sizeof name, "MSSV%02d.ais", mission);
+}
+
+addr MissionStorage() {
+  if (!s_steamDll) return 0;
+  const auto storage = reinterpret_cast<SteamGetFn>(reinterpret_cast<void*>(GetProcAddress(s_steamDll, "SteamRemoteStorage")));
+  return storage ? storage() : 0;
+}
+
+bool MissionExists(addr storage, const char* name) {
+  // The Steam Remote Storage v012 interface used by AI.exe.
+  using ExistsFn = bool(__thiscall*)(addr, const char*);
+  return storage && VSlot<ExistsFn>(storage, 10)(storage, name);
+}
+
+bool InstallMissionCheckpoint(int mission, const std::vector<uint8_t>& bytes) {
+  if (!MpCheckpoint::Valid(bytes.data(), bytes.size(), unsigned(mission))) return false;
+  char name[16];
+  MissionFilename(name, mission);
+  const addr storage = MissionStorage();
+  if (!storage) return false;
+  if (MissionExists(storage, name)) return true;
+  using WriteFn = bool(__thiscall*)(addr, const char*, const void*, int32_t);
+  return VSlot<WriteFn>(storage, 0)(storage, name, bytes.data(), int32_t(bytes.size())) && MissionExists(storage, name);
+}
+
+void SendMissionCheckpoint(uint64_t to, MpCheckpoint::Request request) {
+  char name[16];
+  MissionFilename(name, request.mission);
+  const addr storage = MissionStorage();
+  std::vector<uint8_t> bytes(MpCheckpoint::kSize);
+  using ReadFn = int32_t(__thiscall*)(addr, const char*, void*, int32_t);
+  const int32_t got = storage ? VSlot<ReadFn>(storage, 1)(storage, name, bytes.data(), int32_t(bytes.size())) : 0;
+  if (got != int32_t(bytes.size()) || !MpCheckpoint::Valid(bytes.data(), bytes.size(), request.mission)) {
+    const MpCheckpoint::Part part{ request, MpCheckpoint::kUnavailable };
+    Send(to, W_MISSION_PART, &part, sizeof part, P2P_RELIABLE);
+    MpLog("mission transfer: %s is unavailable or invalid", name);
+    return;
+  }
+  std::vector<uint8_t> packet(sizeof(MpCheckpoint::Part) + MpCheckpoint::kChunk);
+  for (uint8_t i = 0; i < MpCheckpoint::kParts; ++i) {
+    const MpCheckpoint::Part part{ request, i };
+    memcpy(packet.data(), &part, sizeof part);
+    memcpy(packet.data() + sizeof part, bytes.data() + size_t(i) * MpCheckpoint::kChunk, MpCheckpoint::kChunk);
+    if (!Send(to, W_MISSION_PART, packet.data(), packet.size(), P2P_RELIABLE)) return;
+  }
+  MpLog("mission transfer: sent %s to %llu", name, static_cast<unsigned long long>(to));
+}
+
 // какие MSSVnn.ais (начало миссии n — так их грузит меню игры «Загрузить -> миссия») есть в папке Steam Cloud игры:
 // <Steam>\userdata\<ID аккаунта>\214490\remote. Сетевой поток, без s_mx
 uint32_t ScanMissions(uint64_t me) {
@@ -770,6 +838,10 @@ void FollowLocked(ms_t now) {
   s_myGen = s_startGen;
   s_startReq = s_lobbyMode, s_startDiff = s_lobbyDiff, s_startMap = s_lobbyMap, s_startChar = s_myChar, s_startAt = now;
   s_startMission = s_lobbyMission;
+  s_checkpointDownload.Reset();
+  s_checkpointReady.clear();
+  s_checkpointRetryAt = 0;
+  s_checkpointUntil = now + 45000;
   s_avatarDone = false;
   Status("хост начал: %s — запускаю", "the host started: %s — launching", MpModeName(s_lobbyMode));
 }
@@ -806,7 +878,9 @@ void MyLevelTick(ms_t now) {
     s_lobbyDirty = true;
   }
   // запустили, а через 20 с всё ещё в меню — режим недоступен (нет DLC) или игра не приняла запуск
-  if (s_startAt && now - s_startAt > 20000 && s_myLevel.empty() && st != 6) {
+  const bool waitingForCheckpoint = s_role == MP_CLIENT && s_startReq == MPM_MISSION &&
+                                    !(s_myMissions & (1u << s_startMission));
+  if (s_startAt && now - s_startAt > 20000 && s_myLevel.empty() && st != 6 && !waitingForCheckpoint) {
     s_startAt = 0;
     Status("игра не начала загрузку: %s", "the game did not begin loading: %s", MpModeName(s_lobbyMode));
   }
@@ -1315,6 +1389,7 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
   std::vector<WorldPeer> relay;
   WRetreat retreat{};
   WorldPeer retreatRelay{};
+  MpCheckpoint::Request missionToSend{};
   {
     Lk l;
     if (!l.owned || s_mpDisabled.load()) return;
@@ -1342,7 +1417,37 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
     }
     if (s_seenFrom.insert(from).second)
       MpLog("first packet from %llu: type %d, %u bytes", static_cast<unsigned long long>(from), int(h.type), unsigned(n));
-    if (h.type == W_RETREAT) {
+    if (h.type == W_MISSION_REQUEST) {
+      MpCheckpoint::Request request{};
+      if (s_role == MP_HOST && s_lobbyOpen && s_started && s_lobbyMode == MPM_MISSION &&
+          bn == sizeof request && h.n == bn && !BannedLocked(from)) {
+        memcpy(&request, body, sizeof request);
+        Member* member = MemberLocked(from);
+        if (member && request.generation == s_startGen && request.mission == s_lobbyMission &&
+            (!member->lastMissionRequest || now - member->lastMissionRequest >= 4000)) {
+          member->lastMissionRequest = now;
+          missionToSend = request;
+        }
+      }
+    } else if (h.type == W_MISSION_PART) {
+      MpCheckpoint::Part part{};
+      if (s_role != MP_CLIENT || from != s_peer || s_state != MPS_CONNECTED || !s_started ||
+          s_startReq != MPM_MISSION || !s_checkpointRetryAt || s_checkpointInstalling || !s_checkpointReady.empty() ||
+          bn < sizeof part || h.n != bn) return;
+      memcpy(&part, body, sizeof part);
+      if (part.request.generation != s_myGen || part.request.generation != s_startGen ||
+          part.request.mission != s_startMission) return;
+      if (part.index == MpCheckpoint::kUnavailable && bn == sizeof part) {
+        s_startReq = -1;
+        s_startAt = 0;
+        s_checkpointDownload.Reset();
+        Status("у хоста нет пригодного сохранения миссии %d", "the host has no usable save for mission %d", s_startMission);
+      } else if (s_checkpointDownload.Append(part.index, body + sizeof part, bn - sizeof part)) {
+        s_checkpointReady.swap(s_checkpointDownload.bytes);
+        s_checkpointDownload.Reset();
+      }
+      return;
+    } else if (h.type == W_RETREAT) {
       if (bn == sizeof(WRetreat) && s_started && !s_myLevel.empty()) {
         memcpy(&retreat, body, sizeof retreat);
         if (retreat.level == PupLevelHash(s_myLevel)) {
@@ -1382,6 +1487,7 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
       ClientHandle(h.type, body, bn, h.n, now, pongT, replyPong);
     }
   }
+  if (missionToSend.mission) SendMissionCheckpoint(from, missionToSend);
   if (state && !s_mpDisabled.load()) {
     for (const WorldPeer& peer : relay) Send(peer.id, W_STATE, body, bn, P2P_UNRELIABLE, kChan, peer.link);
   }
@@ -1552,6 +1658,8 @@ void NetTick() {
   std::vector<uint64_t> accept, to;  // to — кому слать (хост: все игроки; клиент: хост)
   std::vector<WorldPeer> readyPeers;
   WorldPeer readyMessage{};
+  uint64_t missionHost = 0;
+  MpCheckpoint::Request missionRequest{};
   std::vector<std::pair<uint64_t, int>> kicks;
   std::vector<uint8_t> lobby;
   uint64_t bye = 0, stateLog = 0, me = 0;
@@ -1623,6 +1731,21 @@ void NetTick() {
       }
       if (s_state != MPS_CONNECTED && now - s_lastStateLog >= 5000) stateLog = s_peer, s_lastStateLog = now;
     }
+    if (role == MP_CLIENT && s_state == MPS_CONNECTED && s_started && s_startReq == MPM_MISSION &&
+        !s_checkpointInstalling && s_checkpointReady.empty() && !(s_myMissions & (1u << s_startMission))) {
+      if (now >= s_checkpointUntil) {
+        s_startReq = -1;
+        s_startAt = 0;
+        s_checkpointDownload.Reset();
+        Status("не удалось получить сохранение миссии %d от хоста", "could not receive mission %d from the host", s_startMission);
+      } else if (!s_checkpointRetryAt || now >= s_checkpointRetryAt) {
+        if (!s_checkpointRetryAt)
+          Status("получаю сохранение миссии %d от хоста", "receiving the save for mission %d from the host", s_startMission);
+        s_checkpointRetryAt = now + 5000;
+        missionHost = s_peer;
+        missionRequest = { s_myGen, uint8_t(s_startMission) };
+      }
+    }
     // тела игроков: игра идёт, свой уровень загружен (у клиента — тот же, что у хоста) — своё тело 20 раз в секунду.
     // «Зеркало» (проверка куклы) — и без лобби
     const bool onLevel = !s_myLevel.empty() && (s_myGameState == 4 || s_myGameState == 5);
@@ -1676,6 +1799,7 @@ void NetTick() {
   if (bye) Send(bye, W_BYE, nullptr, 0, P2P_RELIABLE);
   if (s_mpDisabled.load()) return;  // takeover: прощальные пакеты ушли — дальше сеть не ведём
   if (stateLog) LogSession(stateLog);
+  if (missionHost) Send(missionHost, W_MISSION_REQUEST, &missionRequest, sizeof missionRequest, P2P_RELIABLE);
   if (readyMessage.id) Send(readyMessage.id, W_READY, &readyMessage.link, sizeof readyMessage.link, P2P_RELIABLE);
   bool self;
   {
@@ -2112,14 +2236,6 @@ void MpCmd(int action, int arg, uint64_t id) {
           Status("нет своего сохранения: %s", "your save is missing: %s", MpMissionName(s_lobbyMission));
           break;
         }
-        const auto missing = std::find_if(s_members.begin(), s_members.end(), [bit](const Member& member) {
-          return !(member.missions & bit);
-        });
-        if (missing != s_members.end()) {
-          Status("у игрока %s нет сохранения выбранной миссии", "%s is missing a save for the selected mission",
-                 missing->name.c_str());
-          break;
-        }
       }
       s_started = true;
       s_startGen++;
@@ -2370,11 +2486,48 @@ void OnRunCallbacks(Invocation&) {
   s_mainTickAt = NowMs();
   int mode, diff, chr, mission;
   bool haveMission;
+  std::vector<uint8_t> checkpoint;
+  uint8_t checkpointGeneration = 0;
   std::string map;
   {
     Lk l;
+    if (!l.owned) return;
     mode = s_mpDisabled.load() ? -1 : s_startReq, diff = s_startDiff, map = s_startMap, chr = s_startChar, mission = s_startMission;
     haveMission = (s_myMissions >> (mode == MPM_CAMPAIGN ? 1 : std::clamp(mission, 1, kMpMissionCount))) & 1;
+    if (mode == MPM_MISSION && !haveMission && s_role == MP_CLIENT) {
+      if (s_started && s_state == MPS_CONNECTED && s_myGen == s_startGen && !s_checkpointReady.empty()) {
+        if (s_myGameState == 2) {
+          checkpoint.swap(s_checkpointReady);
+          s_checkpointInstalling = true;
+          checkpointGeneration = s_myGen;
+        } else if (!s_saidNotInMenu) {
+          s_saidNotInMenu = true;
+          Status("миссия %d получена — выйди в главное меню", "mission %d received — return to the main menu", mission);
+        }
+      }
+      mode = -1;
+    }
+  }
+  if (!checkpoint.empty()) {
+    bool installed = false;
+    Safe([&] { installed = InstallMissionCheckpoint(mission, checkpoint); });
+    Lk l;
+    s_checkpointInstalling = false;
+    if (!l.owned) return;
+    if (installed) {
+      s_myMissions |= 1u << mission;
+      s_missionsAt = NowMs();
+      s_helloNow = true;
+      MpLog("mission transfer: installed MSSV%02d.ais", mission);
+    }
+    if (s_role == MP_CLIENT && s_myGen == checkpointGeneration && s_startMission == mission) {
+      s_saidNotInMenu = false;
+      if (!installed) {
+        s_startReq = -1;
+        s_startAt = 0;
+        Status("не удалось сохранить миссию %d в Steam", "could not save mission %d to Steam", mission);
+      }
+    }
   }
   if (mode >= 0) {
     int r = START_LATER;

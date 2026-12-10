@@ -21,6 +21,7 @@ stubs = r'''
 #include <limits>
 #include <vector>
 #include "mp_world.h"
+#include "mp_mission_checkpoint.h"
 #include "pose_math.h"
 using namespace PoseMath;
 constexpr int kMaxB = 256, AV_SPECTATOR = 4, AV_COUNT = 5, kFr = 6, kNamed = 68;
@@ -43,6 +44,29 @@ Slot s_slot[1]{};
 int SlotOf(uint64_t, bool) { return 0; }
 '''
 tests = r'''
+void CheckMissionCheckpointTransfer() {
+  using namespace MpCheckpoint;
+  std::vector<uint8_t> save(kSize, 0x5a);
+  std::memcpy(save.data(), "IAAC\x12\0\0\0", 8);
+  constexpr char level[] = "Production\\BSP_LV426_Pt01";
+  std::memcpy(save.data() + 32, level, sizeof level);
+  assert(Valid(save.data(), save.size(), 9));
+  assert(!Valid(save.data(), save.size(), 8) && !Valid(save.data(), save.size(), 0));
+  assert(!Valid(save.data(), save.size() - 1, 9));
+  save[4] = 0;
+  assert(!Valid(save.data(), save.size(), 9));
+  save[4] = 0x12;
+  Download receiver;
+  assert(!receiver.Append(4, save.data(), kChunk) && receiver.bytes.empty());
+  assert(!receiver.Append(0, save.data(), kChunk - 1) && receiver.bytes.empty());
+  assert(!receiver.Append(0, save.data(), kChunk) && receiver.bytes.size() == kChunk);
+  assert(!receiver.Append(2, save.data() + 2 * kChunk, kChunk) && receiver.bytes.size() == kChunk);
+  for (uint8_t i = 0; i < kParts; ++i)
+    assert(receiver.Append(i, save.data() + size_t(i) * kChunk, kChunk) == (i + 1 == kParts));
+  assert(receiver.bytes == save);
+  puts("PASS: mission 9 save format, bounds, ordered chunks and retry");
+}
+
 void CheckWorldLifecycle() {
   const MpWorldLink first{101, 501}, rejoin{101, 502}, reload{102, 503};
   MpWorldLink hostPeer{};
@@ -99,6 +123,7 @@ void CheckHumanPitch() {
 }
 
 int main() {
+  CheckMissionCheckpointTransfer();
   CheckWorldLifecycle();
   CheckHumanPitch();
   WState state{};

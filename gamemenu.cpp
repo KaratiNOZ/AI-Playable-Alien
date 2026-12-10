@@ -583,19 +583,11 @@ Want Compute(const MenuKind&, bool withLabels) {
   }
   row(I_MODE, mode);
 
-  std::string missing;
-  if (host && mission != 1) {
-    for (const MpMember& p : m.members) {
-      if (HasMission(p.missions, mission)) continue;
-      if (!missing.empty()) missing += ", ";
-      missing += playerName(p.id, p.name);
-    }
-  }
   const bool haveMission = mission == 1 || HasMission(m.myMissions, mission);
-  w.canStart = host && haveMission && missing.empty();
+  w.canStart = host && haveMission;
   row(I_MISSION, L("Кампания", "Campaign"),
       mission == 1 ? L("Начать кампанию с первой миссии.", "Start the campaign from mission one.")
-                   : L("Каждому игроку нужно своё сохранение начала этой миссии.", "Each player needs their own mission-start save."));
+                   : L("Игроки без сохранения получат начало миссии от хоста.", "Players missing this mission receive its starting save from the host."));
   w.step[I_MISSION] = mission - 1;
   row(I_DIFF, L("Сложность", "Difficulty"));
   w.step[I_DIFF] = m.lobbyDiff;
@@ -603,9 +595,6 @@ Want Compute(const MenuKind&, bool withLabels) {
   if (!haveMission) {
     row(I_START, L("Нет сохранения миссии", "Mission save missing"),
         L("Сначала начни эту миссию в одиночной кампании.", "Start this mission in the single-player campaign first."));
-  } else if (!missing.empty()) {
-    const std::string warning = L("Нет сохранения у: ", "Mission save missing for: ") + missing;
-    row(I_START, warning, warning);
   } else {
     row(I_START, L("Начать игру", "Start game"),
         L("Запустить выбранную миссию для всех в лобби.", "Start the selected mission for everyone in the lobby."));

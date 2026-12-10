@@ -2358,7 +2358,7 @@ static void MpHost(const MpSnap& m) {
         if (BUI::Combo(TR("Карта###mpmap", "Map###mpmap"), &sel, items.data(), int(items.size())) || cur < 0) MpSetSurvivorMap(maps[size_t(sel)].id);
       }
       MpMyCharCombo(m);
-    } else if (m.lobbyMode == MPM_MISSION) {  // миссия кампании — сохранение её начала (MSSVnn), у каждого своё
+    } else if (m.lobbyMode == MPM_MISSION) {
       const char* ms[kMpMissionCount];
       std::string names[kMpMissionCount];
       for (int i = 0; i < kMpMissionCount; i++) {
@@ -2368,10 +2368,8 @@ static void MpHost(const MpSnap& m) {
       }
       int mi = m.lobbyMission - 1;
       if (BUI::Combo(TR("Миссия###mpmis", "Mission###mpmis"), &mi, ms, kMpMissionCount)) MpCmd(MPA_MISSION, mi + 1, 0);
-      Tip(TR("Как «Загрузить → миссия» в меню игры: начало миссии из сохранения MSSVnn. У каждого грузится своё — миссию надо хоть "
-             "раз начать в своей кампании. Сложность — та, что в сохранении",
-             "Like «Load → mission» in the game's menu: the mission start from the MSSVnn save. Everyone loads their own — the "
-             "mission must have been started once in your campaign. Difficulty is the one in the save"));
+      Tip(TR("Хосту нужен сейв начала миссии. Клиенты без своего сейва получат его от хоста и смогут загрузить миссию в одиночной игре.",
+             "The host needs a mission-start save. Clients who are missing it receive the host's save and can load the mission in single-player."));
       if (!HasMission(m.myMissions, m.lobbyMission))
         BUI::TextWrappedCol(pal.warning, "%s", TR("У тебя нет сохранения этой миссии — начни её в кампании или выбери другую",
                                                   "You have no save of this mission — start it in the campaign or pick another"));
