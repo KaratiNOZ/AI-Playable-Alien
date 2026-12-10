@@ -60,3 +60,33 @@ NoUpdates	You have the latest version.	Уже установлена после�
 UpdateFailed	Could not update the launcher.	Не удалось обновить лаунчер.	No se pudo actualizar el lanzador.	ランチャーを更新できませんでした。	无法更新启动器。	Impossible de mettre à jour le lanceur.
 CloseGameForUpdate	Close Alien: Isolation to apply the downloaded update.	Закройте Alien: Isolation, чтобы применить скачанное обновление.	Cierra Alien: Isolation para aplicar la actualización descargada.	Alien: Isolation を終了して、ダウンロードした更新を適用してください。	请关闭 Alien: Isolation 以应用已下载的更新。	Fermez Alien: Isolation pour appliquer la mise à jour téléchargée.
 ServerLog	Multiplayer host · AlienModUI.server.log / .server.prev.log	Хост мультиплеера · AlienModUI.server.log / .server.prev.log	Anfitrión multijugador · AlienModUI.server.log / .server.prev.log	マルチプレイホスト · AlienModUI.server.log / .server.prev.log	多人游戏主机 · AlienModUI.server.log / .server.prev.log	Hôte multijoueur · AlienModUI.server.log / .server.prev.log
+Coal	Coal	Уголь	Carbón	チャコール	炭黑	Charbon
+Night	Night	Ночь	Noche	夜	深夜	Nuit
+Khaki	Khaki	Хаки	Caqui	カーキ	卡其	Kaki
+Snow	Snow	Снег	Nieve	雪	雪白	Neige
+PosterReady	Ready	Готово	Listo	準備完了	就绪	Prêt
+PosterNotInstalled	Mod not installed	Мод не установлен	Mod no instalado	MOD 未導入	模组未安装	Mod non installé
+PosterPlay	Play →	Играть →	Jugar →	プレイ →	开始游戏 →	Jouer →
+PosterInstall	Install mod →	Установить мод →	Instalar mod →	MOD をインストール →	安装模组 →	Installer le mod →
+PosterChoose	Choose game folder →	Указать папку игры →	Elegir carpeta del juego →	ゲームフォルダーを指定 →	选择游戏文件夹 →	Choisir le dossier du jeu →
+PosterChecking	Verifying files · {0}%	Проверка файлов · {0}%	Comprobando archivos · {0}%	ファイルを確認中 · {0}%	正在验证文件 · {0}%	Vérification des fichiers · {0} %
+PosterIssues	Errors: {0}	Есть ошибки: {0}	Errores: {0}	エラー：{0}	错误数：{0}	Erreurs : {0}
+PosterShow	Show	Показать	Mostrar	表示	显示	Afficher
+PosterJournal	Log	Журнал	Registro	ログ	日志	Journal
+PosterClose	Close	Закрыть	Cerrar	閉じる	关闭	Fermer
+PosterBrowse	Browse	Обзор	Examinar	参照	浏览	Parcourir
+PosterRepair	Repair	Починить	Reparar	修復	修复	Réparer
+PosterTree	Behaviour tree	Дерево поведения	Árbol de comportamiento	ビヘイビアツリー	行为树	Arbre de comportement
+PosterShortcut	Shortcut	Ярлык	Acceso directo	ショートカット	快捷方式	Raccourci
+PosterSkipIntro	Skip intros	Пропускать заставки	Omitir introducciones	イントロをスキップ	跳过开场	Passer les intros
+PosterNoLevels	Not in this archive	Нет в этом архиве	No incluido en este archivo	このアーカイブにはありません	此压缩包不包含	Absent de cette archive
+PosterRestoreTitle	Restore originals?	Вернуть оригиналы?	¿Restaurar originales?	元のファイルに戻しますか？	恢复原始文件？	Restaurer les originaux ?
+PosterRestoreText	The original game files will be restored. The mod will stop working.	Файлы игры будут возвращены к оригинальным. Мод перестанет работать.	Se restaurarán los archivos originales. El mod dejará de funcionar.	ゲームファイルを元に戻します。MOD は動作しなくなります。	游戏将恢复原始文件，模组将停止运行。	Les fichiers d’origine seront restaurés. Le mod cessera de fonctionner.
+PosterCancel	Cancel	Отмена	Cancelar	キャンセル	取消	Annuler
+PosterReturn	Restore	Вернуть	Restaurar	元に戻す	恢复	Restaurer
+PosterContinue	Continue?	Продолжить?	¿Continuar?	続行しますか？	继续？	Continuer ?
+PosterCopy	Copy	Копировать	Copiar	コピー	复制	Copier
+PosterCopied	Copied	Скопировано	Copiado	コピーしました	已复制	Copié
+PosterVerified	Verification complete	Проверка завершена	Verificación completada	確認完了	验证完成	Vérification terminée
+PosterReleases	Releases	Релизы	Versiones	リリース	发行版	Versions
+PosterCredit	Heading font: Barlow, Jeremy Tribby	Шрифт заголовков: Barlow, Jeremy Tribby	Tipografía de títulos: Barlow, Jeremy Tribby	見出し書体：Barlow、Jeremy Tribby	标题字体：Barlow，Jeremy Tribby	Police des titres : Barlow, Jeremy Tribby

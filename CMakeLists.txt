@@ -47,10 +47,12 @@ set(setup_ui "${CMAKE_CURRENT_SOURCE_DIR}/setup/launcher")
 add_custom_command(OUTPUT "${ALIENMOD_BINARY_DIR}/AlienModSetup.exe"
   COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${setup_ui}/build.ps1"
     -Output "${ALIENMOD_BINARY_DIR}/AlienModSetup.exe" -Intermediate "${CMAKE_CURRENT_BINARY_DIR}/setup-ui"
-  DEPENDS "${setup_ui}/build.ps1" "${setup_ui}/Launcher.cs" "${setup_ui}/Launcher.xaml"
+  DEPENDS "${setup_ui}/build.ps1" "${setup_ui}/Launcher.cs" "${setup_ui}/Launcher.xaml" "${setup_ui}/PosterTypography.cs"
     "${setup_ui}/Updater.cs" "${CMAKE_CURRENT_SOURCE_DIR}/version.h"
     "${setup_ui}/launcher.manifest" "${CMAKE_CURRENT_SOURCE_DIR}/setup/strings.h" "${setup_ui}/ui.tsv"
-    "${setup_ui}/assets/launcher-hero.jpg" "${setup_ui}/assets/BarlowSemiCondensed-Bold.ttf"
+    "${setup_ui}/assets/Unbounded-Medium.ttf" "${setup_ui}/assets/Unbounded-SemiBold.ttf" "${setup_ui}/assets/Unbounded-OFL.txt"
+    "${setup_ui}/assets/InterTight-Regular.ttf" "${setup_ui}/assets/InterTight-Medium.ttf"
+    "${setup_ui}/assets/InterTight-SemiBold.ttf" "${setup_ui}/assets/InterTight-OFL.txt"
     "${setup_ui}/assets/OFL.txt" "${setup_ui}/assets/launcher.ico"
   VERBATIM)
 add_custom_target(AlienModSetup ALL DEPENDS "${ALIENMOD_BINARY_DIR}/AlienModSetup.exe")

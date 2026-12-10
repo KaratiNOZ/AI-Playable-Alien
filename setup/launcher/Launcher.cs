@@ -13,11 +13,15 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Data;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using Rectangle = System.Windows.Shapes.Rectangle;
+using Shape = System.Windows.Shapes.Shape;
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
@@ -142,18 +146,21 @@ internal sealed class GameStatus
 
 internal sealed class Launcher
 {
-    private enum Page { Home, Setup, Logs, Links }
+    private enum Page { Home, Setup, Logs, Links, Confirm }
 
     private static readonly string[] Languages = { "English", "Русский", "Español", "日本語", "简体中文", "Français" };
-    private static readonly string[] ThemeNames = { "Amber", "Terminal", "Ice", "Containment" };
-    private static readonly string[] PaletteKeys = { "Canvas", "Rail", "ControlFill", "FieldFill", "SelectedFill", "Line", "Accent" };
+    private static readonly string[] ThemeNames = { "Coal", "Night", "Khaki", "Snow" };
+    private static readonly string[] PaletteKeys = { "bg", "panel", "rule", "ink", "dim", "acc", "accink", "ok", "red" };
     private static readonly string[][] Palettes =
     {
-        new[] { "#111615", "#171C19", "#252D29", "#131917", "#36392F", "#45483D", "#FFB77D" },
-        new[] { "#0C1915", "#10211B", "#19372A", "#0D2118", "#234436", "#35604E", "#91E5A8" },
-        new[] { "#101722", "#141E2A", "#213041", "#131D2A", "#25394C", "#364A5E", "#A1D8FF" },
-        new[] { "#0A0D0B", "#0F1411", "#1D261E", "#101611", "#26352A", "#425345", "#A1BF96" }
+        new[] { "#101010", "#181818", "#2a2a2a", "#f1efe9", "#8f8d86", "#ff5a36", "#180803", "#7fd18a", "#ff6b57" },
+        new[] { "#0b0f17", "#121826", "#222c40", "#e8eef9", "#8896b0", "#6ea8ff", "#06122a", "#7fd6a8", "#ff7a6b" },
+        new[] { "#0f110b", "#171a10", "#2a2f1d", "#e5e8d3", "#8e9578", "#b5d334", "#141a02", "#b5d334", "#ff7a5f" },
+        new[] { "#f4f4f0", "#ffffff", "#dcdcd4", "#151515", "#706f68", "#151515", "#f4f4f0", "#2f7d4f", "#b3261e" }
     };
+    private static readonly Regex LogHeader = new Regex(
+        @"^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2}  \S+  \[(?<code>\d+)\]|T\d{2}:\d{2}:\d{2})\r?$",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant);
     private static readonly Dictionary<string, string> Links = new Dictionary<string, string>
     {
         { "NexusLink", "https://www.nexusmods.com/alienisolation/mods/181" },
@@ -168,12 +175,15 @@ internal sealed class Launcher
     private readonly string logPath;
     private readonly Window window;
     private readonly DispatcherTimer pathDelay = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+    private readonly DispatcherTimer toastTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
     private readonly StringBuilder errors = new StringBuilder();
+    private FontFamily headingFont, bodyFont;
     private GameStatus game = new GameStatus();
     private Page page;
     private int language, theme, stateRevision;
     private bool busy, checking, updatingPath, componentsInitialized, showErrors;
-    private bool checkingForUpdate;
+    private bool checkingForUpdate, verifyingFiles;
+    private int activeIssues;
     private int updatePercent = -1;
     private string statusKey = "Finding";
     private readonly string version;
@@ -182,6 +192,10 @@ internal sealed class Launcher
     private bool? verified;
     private string verifiedFolder;
     private int verifiedComponents;
+    private Page confirmationParent;
+    private IInputElement returnFocus, confirmationFocus;
+    private string pendingAction;
+    private TaskCompletionSource<bool> confirmation;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern uint GetPrivateProfileString(string section, string key, string fallback,
@@ -200,8 +214,9 @@ internal sealed class Launcher
             CultureInfo.CurrentUICulture.TwoLetterISOLanguageName);
         if (!int.TryParse(ReadSetting("language"), out language) || language < 0 || language >= Languages.Length)
             language = Math.Max(0, localized);
-        theme = Array.IndexOf(ThemeNames, ReadSetting("theme"));
-        if (theme < 0) theme = 3;
+        var savedTheme = ReadSetting("theme");
+        theme = Array.IndexOf(ThemeNames, savedTheme);
+        if (theme < 0) theme = savedTheme == "Ice" ? 1 : savedTheme == "Terminal" ? 2 : 0;
         logPath = FindLog();
         var versionPath = Path.Combine(Worker.Root, "data", "setup-version.txt");
         version = File.Exists(versionPath) ? File.ReadAllText(versionPath).Trim() : "";
@@ -247,24 +262,27 @@ internal sealed class Launcher
     {
         var pack = new Uri("pack://application:,,,/AlienModSetup;component/");
         window.Icon = BitmapFrame.Create(new Uri(pack, "assets/launcher.ico"));
-        Element<ImageBrush>("HeroPhoto").ImageSource = new BitmapImage(new Uri(pack, "assets/launcher-hero.jpg"));
-        var minimize = Button("MinimizeWindow");
-        var maximize = Button("MaximizeWindow");
-        var close = Button("CloseWindow");
-        minimize.Click += (sender, args) => SystemCommands.MinimizeWindow(window);
-        maximize.Click += (sender, args) =>
+        headingFont = new FontFamily(pack, "./assets/#Unbounded, Bahnschrift");
+        bodyFont = new FontFamily(pack, "./assets/#Inter Tight, Segoe UI");
+        window.Resources["HeadingFont"] = headingFont;
+        window.Resources["BodyFont"] = bodyFont;
+        var pattern = new PosterPattern(headingFont, VisualTreeHelper.GetDpi(window).PixelsPerDip);
+        pattern.SetResourceReference(PosterPattern.StrokeProperty, "rule");
+        Element<Grid>("BackgroundPattern").Children.Add(pattern);
+        var title = new PosterLabel(new[] { "PLAYABLE", "ALIEN" }, headingFont, 86, -0.05, 0.96, 1);
+        title.SetResourceReference(PosterLabel.BrushProperty, "ink");
+        Element<Grid>("PosterTitle").Children.Add(title);
+        AutomationProperties.SetName(Element<Grid>("PosterTitle"), "PLAYABLE ALIEN");
+
+        Button("MinimizeWindow").Click += (sender, args) => SystemCommands.MinimizeWindow(window);
+        Button("MaximizeWindow").Click += (sender, args) =>
         {
             if (window.WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(window);
             else SystemCommands.MaximizeWindow(window);
         };
-        close.Click += (sender, args) => SystemCommands.CloseWindow(window);
-        window.StateChanged += (sender, args) =>
-        {
-            bool maximized = window.WindowState == WindowState.Maximized;
-            Element<Border>("WindowFrame").Margin = new Thickness(maximized ? 0 : 9);
-            maximize.Tag = Geometry.Parse(maximized ? "M 1,4 H 12 V 15 H 1 Z M 4,4 V 1 H 15 V 12 H 12" : "M 1,1 H 15 V 15 H 1 Z");
-            AutomationProperties.SetName(maximize, Text(maximized ? "RestoreWindow" : "MaximizeWindow"));
-        };
+        Button("CloseWindow").Click += (sender, args) => SystemCommands.CloseWindow(window);
+        window.StateChanged += (sender, args) => WindowCaptionLabels();
+
         var selector = Element<ComboBox>("Language");
         selector.ItemsSource = Languages;
         selector.SelectedIndex = language;
@@ -276,18 +294,21 @@ internal sealed class Launcher
             catch (Exception error) { AddError(error.ToString()); }
             Relabel();
         };
-        Button("NavHome").Click += (sender, args) => Show(Page.Home);
-        Button("NavSetup").Click += (sender, args) => Show(Page.Setup);
-        Button("NavLogs").Click += (sender, args) => Show(Page.Logs);
-        Button("NavLinks").Click += (sender, args) => Show(Page.Links);
+
         Button("HomePlay").Click += async (sender, args) =>
         {
-            if (!game.Installed) Show(Page.Setup);
-            else await Perform("--play");
+            if (!game.Valid) Show(Page.Setup, Button("HomePlay"), PathBox);
+            else await Perform(game.Installed || CurrentIssueCount() > 0 ? "--play" : "--install");
         };
-        Button("HomeSettings").Click += (sender, args) => Show(Page.Setup);
-        Button("HomeAbout").Click += (sender, args) => Show(Page.Links);
-        Button("HomeExit").Click += (sender, args) => window.Close();
+        Button("HomeSettings").Click += (sender, args) => Show(Page.Setup, Button("HomeSettings"));
+        Button("HomeLogs").Click += (sender, args) => { showErrors = false; Show(Page.Logs, Button("HomeLogs")); };
+        Button("HomeAbout").Click += (sender, args) => Show(Page.Links, Button("HomeAbout"));
+        Button("ShowIssues").Click += (sender, args) => { showErrors = true; Show(Page.Logs, Button("ShowIssues")); };
+        Button("CloseDialog").Click += (sender, args) => CloseDialog();
+        Button("CancelConfirm").Click += (sender, args) => FinishConfirmation(false);
+        Button("AcceptConfirm").Click += (sender, args) => FinishConfirmation(true);
+        window.PreviewKeyDown += OnDialogKeyDown;
+
         var skipIntro = Element<CheckBox>("SkipIntro");
         skipIntro.IsChecked = ReadSetting("skip_intro") == "1";
         RoutedEventHandler saveIntro = (sender, args) =>
@@ -297,38 +318,61 @@ internal sealed class Launcher
         };
         skipIntro.Checked += saveIntro;
         skipIntro.Unchecked += saveIntro;
+
         foreach (var link in Links)
         {
             var button = Button(link.Key);
             button.ToolTip = link.Value;
             button.Click += (sender, args) => Open(link.Value);
         }
-        Element<ComboBox>("Theme").SelectionChanged += (sender, args) =>
+        for (int i = 0; i < ThemeNames.Length; ++i)
         {
-            int selected = Element<ComboBox>("Theme").SelectedIndex;
-            if (selected < 0 || selected == theme) return;
-            theme = selected;
-            ApplyTheme();
-            try { SaveSetting("theme", ThemeNames[theme]); }
-            catch (Exception error) { AddError(error.ToString()); }
-        };
-        Button("Primary").Click += async (sender, args) => await Perform("--install");
-        Button("Find").Click += async (sender, args) => await Discover();
+            int selected = i;
+            var button = Button("Theme" + i);
+            var halves = new Grid();
+            halves.ColumnDefinitions.Add(new ColumnDefinition());
+            halves.ColumnDefinitions.Add(new ColumnDefinition());
+            halves.Children.Add(new Border { Background = PaletteBrush(Palettes[i][0]) });
+            var accent = new Border { Background = PaletteBrush(Palettes[i][5]) };
+            Grid.SetColumn(accent, 1);
+            halves.Children.Add(accent);
+            var marker = new Border
+            {
+                BorderThickness = new Thickness(2),
+                Child = halves,
+                Margin = new Thickness(0)
+            };
+            button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.VerticalContentAlignment = VerticalAlignment.Stretch;
+            button.Content = marker;
+            button.Click += (sender, args) =>
+            {
+                if (theme == selected) return;
+                theme = selected;
+                ApplyTheme();
+                try { SaveSetting("theme", ThemeNames[theme]); }
+                catch (Exception error) { AddError(error.ToString()); }
+            };
+        }
+
         Button("Browse").Click += (sender, args) =>
         {
             try { Browse(); }
             catch (Exception error) { AddError(error.ToString()); }
         };
-        Button("Verify").Click += async (sender, args) => await Perform("--verify");
+        Button("Verify").Click += async (sender, args) =>
+        {
+            Show(Page.Home);
+            await Perform("--verify");
+        };
+        Button("Repair").Click += async (sender, args) => await Perform("--install");
         Button("Restore").Click += async (sender, args) => await Perform("--uninstall");
-        Button("Play").Click += async (sender, args) => await Perform("--play");
         Button("CheckUpdates").Click += async (sender, args) => await CheckForUpdate(true);
         Button("OpenLogs").Click += (sender, args) => Open(Worker.Root);
-        Button("OpenInstallerLog").Click += (sender, args) => Open(logPath);
         Button("ToggleErrors").Click += (sender, args) => { showErrors = !showErrors; RefreshDetails(); };
         Button("Copy").Click += (sender, args) =>
         {
-            try { Clipboard.SetText(BuildReport(true)); SetStatus("Copied"); }
+            try { Clipboard.SetText(BuildReport(true)); ShowToast("PosterCopied"); }
             catch (Exception error) { AddError(error.ToString()); }
         };
         foreach (var key in new[] { "Tree", "Levels" })
@@ -337,8 +381,12 @@ internal sealed class Launcher
             option.Checked += (sender, args) => { UpdateControls(); RefreshDetails(); };
             option.Unchecked += (sender, args) => { UpdateControls(); RefreshDetails(); };
         }
+        PathBox.GotKeyboardFocus += (sender, args) => RefreshPathPreview();
+        PathBox.LostKeyboardFocus += (sender, args) => RefreshPathPreview();
+        Element<Grid>("PathField").SizeChanged += (sender, args) => RefreshPathPreview();
         PathBox.TextChanged += (sender, args) =>
         {
+            RefreshPathPreview();
             if (updatingPath) return;
             ++stateRevision;
             checking = true;
@@ -347,6 +395,11 @@ internal sealed class Launcher
             UpdateControls();
         };
         pathDelay.Tick += async (sender, args) => { pathDelay.Stop(); await Inspect(PathBox.Text, true, false); };
+        toastTimer.Tick += (sender, args) =>
+        {
+            toastTimer.Stop();
+            Element<Border>("Toast").Visibility = Visibility.Collapsed;
+        };
         window.Loaded += async (sender, args) =>
         {
             var saved = ReadSetting("game");
@@ -361,100 +414,178 @@ internal sealed class Launcher
         };
         window.SourceInitialized += (sender, args) => ApplyCaption();
         window.Closing += (sender, args) => { if (busy) args.Cancel = true; };
-        window.Closed += (sender, args) => pathDelay.Stop();
+        window.Closed += (sender, args) => { pathDelay.Stop(); toastTimer.Stop(); };
         ApplyTheme();
         Relabel();
         Show(Page.Home);
     }
 
+    private void WindowCaptionLabels()
+    {
+        AutomationProperties.SetName(Button("MinimizeWindow"), Text("MinimizeWindow"));
+        bool maximized = window.WindowState == WindowState.Maximized;
+        Button("MaximizeWindow").Content = maximized ? "❐" : "□";
+        AutomationProperties.SetName(Button("MaximizeWindow"), Text(maximized ? "RestoreWindow" : "MaximizeWindow"));
+        AutomationProperties.SetName(Button("CloseWindow"), Text("CloseWindow"));
+    }
+
     private void Relabel()
     {
         window.Title = Program.Name;
-        AutomationProperties.SetName(Button("MinimizeWindow"), Text("MinimizeWindow"));
-        AutomationProperties.SetName(Button("MaximizeWindow"), Text(window.WindowState == WindowState.Maximized ? "RestoreWindow" : "MaximizeWindow"));
-        AutomationProperties.SetName(Button("CloseWindow"), Text("CloseWindow"));
-        Element<Label>("LanguageLabel").Content = Text("Language");
-        Element<Label>("ThemeLabel").Content = Text("Theme");
-        var themes = Element<ComboBox>("Theme");
-        themes.ItemsSource = ThemeNames.Select(Text).ToArray();
-        themes.SelectedIndex = theme;
-        Element<Label>("GameLabel").Content = Text("Game");
-        var versionLabel = Element<TextBlock>("Version");
-        versionLabel.Text = (version.Length == 0 ? Text("Local") : "v" + version) + "  /  " + launcherVersion;
-        versionLabel.ToolTip = Text("ModVersion") + " / " + Text("InstallerVersion");
-        Button("CheckUpdates").Content = Text("CheckUpdates");
-        AutomationProperties.SetName(Button("CheckUpdates"), Text("CheckUpdates"));
-        Element<TextBlock>("SetupTitle").Text = Text("HomeSettings");
-        Element<TextBlock>("LogsTitle").Text = Text("Logs");
-        Element<TextBlock>("LinksTitle").Text = Text("HomeAbout");
-        Element<TextBlock>("AppearanceTitle").Text = Text("Appearance");
-        Element<TextBlock>("CreditsTitle").Text = Text("Typography");
-        Element<TextBlock>("ComponentTitle").Text = Text("Components");
-        foreach (var key in new[] { "Tree", "Levels", "Shortcut" })
-            Element<TextBlock>(key + "Title").Text = Text(key);
+        WindowCaptionLabels();
         var labels = new Dictionary<string, string>
         {
-            { "TreeDesc", "TreeAbout" }, { "LevelsDesc", "LevelsAbout" }, { "ShortcutDesc", "ShortcutAbout" },
-            { "MaintenanceTitle", "Maintenance" }, { "MaintenanceIntro", "MaintenanceAbout" },
-            { "LogsIntro", "DiagnosticsAbout" }, { "DiagGameLabel", "GameDetection" }, { "DiagPathLabel", "Game" },
-            { "DiagTreeLabel", "ModState" }, { "DiagFilesLabel", "PackageFiles" },
-            { "DiagHealthLabel", "FileHealth" }, { "ReportTitle", "DiagnosticsReport" }
+            { "GameLabel", "Game" }, { "LanguageLabel", "Language" }, { "ThemeLabel", "Theme" },
+            { "TreeTitle", "PosterTree" }, { "LevelsTitle", "Levels" }, { "ShortcutTitle", "PosterShortcut" },
+            { "SkipIntroLabel", "PosterSkipIntro" }, { "LevelNote", "PosterNoLevels" }
         };
         foreach (var label in labels) Element<TextBlock>(label.Key).Text = Text(label.Value);
-        Button("NavHome").Content = Text("Home");
-        Button("NavSetup").Content = Text("HomeSettings");
-        Button("NavLogs").Content = Text("Diagnostics");
-        Button("NavLinks").Content = Text("HomeAbout");
-        Button("HomeSettings").Content = Text("HomeSettings").ToUpperInvariant();
-        Button("HomeAbout").Content = Text("HomeAbout").ToUpperInvariant();
-        Button("HomeExit").Content = Text("HomeExit").ToUpperInvariant();
-        Element<TextBlock>("SkipIntroLabel").Text = Text("SkipIntro");
-        Element<TextBlock>("SkipIntroHint").Text = Text("SkipIntroHint");
-        Button("ReleasesLink").Content = Text("Releases");
-        foreach (var item in new[] { "Nexus", "Repo", "Release", "Discord", "Video", "Font" })
-            Button((item == "Release" ? "Releases" : item) + "Link").Tag = Text(item + "About");
-        Button("Find").Content = Text("Detect");
-        Button("OpenLogs").Content = Text("Open");
-        Button("OpenInstallerLog").Content = Text("InstallerLog");
-        foreach (var key in new[] { "Browse", "Verify", "Restore", "Play" })
-            Button(key).Content = Text(key);
-        Button("Copy").Content = Text("CopyReport");
+        var buttons = new Dictionary<string, string>
+        {
+            { "HomeSettings", "HomeSettings" }, { "HomeLogs", "PosterJournal" }, { "HomeAbout", "HomeAbout" },
+            { "CheckUpdates", "CheckUpdates" }, { "ShowIssues", "PosterShow" }, { "CloseDialog", "PosterClose" },
+            { "Browse", "PosterBrowse" }, { "Verify", "Verify" }, { "Repair", "PosterRepair" }, { "Restore", "Restore" },
+            { "Copy", "PosterCopy" }, { "OpenLogs", "Open" }, { "ReleasesLink", "PosterReleases" },
+            { "FontLink", "PosterCredit" }, { "CancelConfirm", "PosterCancel" }
+        };
+        foreach (var button in buttons) Button(button.Key).Content = Text(button.Value);
+        for (int i = 0; i < ThemeNames.Length; ++i)
+        {
+            var swatch = Button("Theme" + i);
+            swatch.ToolTip = Text(ThemeNames[i]);
+            AutomationProperties.SetName(swatch, Text(ThemeNames[i]));
+        }
+        AutomationProperties.SetName(PathBox, Text("Game"));
+        AutomationProperties.SetName(Element<ComboBox>("Language"), Text("Language"));
+        AutomationProperties.SetName(Element<RichTextBox>("Details"), Text("PosterJournal"));
+        foreach (var pair in new[] { new[] { "Tree", "PosterTree" }, new[] { "Levels", "Levels" },
+                   new[] { "Shortcut", "PosterShortcut" }, new[] { "SkipIntro", "PosterSkipIntro" } })
+            AutomationProperties.SetName(Element<CheckBox>(pair[0]), Text(pair[1]));
+        var versionLabel = Element<TextBlock>("Version");
+        versionLabel.Text = "v" + (version.Length == 0 ? launcherVersion : version);
+        versionLabel.ToolTip = Text("InstallerVersion") + " " + launcherVersion;
+        SetDialogTitle();
         RefreshDetails();
-        SetStatus(statusKey);
         UpdateControls();
     }
 
-    private void Show(Page target)
+    private void SetDialogTitle()
     {
-        bool changed = page != target;
-        page = target;
-        var home = target == Page.Home;
-        Element<Border>("WorkspaceNav").Visibility = home ? Visibility.Collapsed : Visibility.Visible;
-        Element<Border>("WorkspaceScrim").Visibility = home ? Visibility.Collapsed : Visibility.Visible;
-        Element<ScrollViewer>("PageScroll").Visibility = home ? Visibility.Collapsed : Visibility.Visible;
-        SetStatus(statusKey);
-        foreach (var item in new[] { "Home", "Setup", "Logs", "Links" })
+        var title = Element<TextBlock>("ModalTitle");
+        if (page == Page.Confirm)
         {
-            bool selected = item == target.ToString();
-            Element<FrameworkElement>(item + "Page").Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
-            Button("Nav" + item).Tag = selected ? "Selected" : null;
+            bool restore = pendingAction == "--uninstall";
+            title.Text = Text(restore ? "PosterRestoreTitle" : "PosterContinue");
+            Element<TextBlock>("ConfirmText").Text = Text(restore ? "PosterRestoreText" : "Different");
+            Button("AcceptConfirm").Content = Text(restore ? "PosterReturn" : "PosterContinue");
         }
-        if (changed && window.IsLoaded && SystemParameters.ClientAreaAnimation)
-            Element<FrameworkElement>(target + "Page").BeginAnimation(UIElement.OpacityProperty,
-                new DoubleAnimation(0.82, 1, TimeSpan.FromMilliseconds(140)) { FillBehavior = FillBehavior.Stop });
-        Element<ScrollViewer>("PageScroll").ScrollToTop();
+        else
+        {
+            title.Text = page == Page.Setup ? Text("HomeSettings") :
+                page == Page.Logs ? Text("PosterJournal") : page == Page.Links ? Text("HomeAbout") : "";
+        }
+        AutomationProperties.SetName(Element<Grid>("Overlay"), title.Text);
+    }
+
+    private void Show(Page target, IInputElement opener = null, IInputElement preferred = null)
+    {
+        var previous = page;
+        if (previous == Page.Home && target != Page.Home)
+            returnFocus = opener ?? Keyboard.FocusedElement;
+        page = target;
+        bool modal = target != Page.Home;
+        var poster = Element<Grid>("PosterSurface");
+        var overlay = Element<Grid>("Overlay");
+        overlay.Visibility = modal ? Visibility.Visible : Visibility.Collapsed;
+        poster.IsEnabled = !modal;
+        foreach (var item in new[] { Page.Setup, Page.Logs, Page.Links, Page.Confirm })
+            Element<FrameworkElement>(item + "Page").Visibility = item == target ? Visibility.Visible : Visibility.Collapsed;
+        Element<Border>("ModalFrame").Width = target == Page.Confirm ? 440 : 600;
+        Element<ScrollViewer>("ModalScroll").ScrollToTop();
+        SetDialogTitle();
+        if (target == Page.Logs) RefreshDetails();
         UpdateControls();
-        if (page == Page.Logs) RefreshDetails();
+        if (!modal && previous == Page.Home) return;
+        var focus = modal ? preferred ?? (target == Page.Confirm ? Button("CancelConfirm") : Button("CloseDialog")) : returnFocus;
+        if (!modal) returnFocus = null;
+        FocusDialogElement(focus, target);
+    }
+
+    private void FocusDialogElement(IInputElement element, Page expected)
+    {
+        window.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (page != expected) return;
+            var control = element as UIElement;
+            if (control == null || !control.IsVisible || !control.IsEnabled)
+                control = Button(expected == Page.Home ? "HomeSettings" : "CloseDialog");
+            Keyboard.Focus(control);
+            var field = control as FrameworkElement;
+            if (field != null && page != Page.Home) field.BringIntoView();
+        }));
+    }
+
+    private void OnDialogKeyDown(object sender, KeyEventArgs args)
+    {
+        if (page == Page.Home || args.Key != Key.Escape) return;
+        Element<ComboBox>("Language").IsDropDownOpen = false;
+        args.Handled = true;
+        CloseDialog();
+    }
+
+    private void CloseDialog()
+    {
+        if (page == Page.Confirm) FinishConfirmation(false);
+        else Show(Page.Home);
+    }
+
+    private Task<bool> ConfirmAsync(string action)
+    {
+        if (confirmation != null) return Task.FromResult(false);
+        confirmation = new TaskCompletionSource<bool>();
+        var task = confirmation.Task;
+        pendingAction = action;
+        confirmationParent = page;
+        confirmationFocus = Keyboard.FocusedElement;
+        Show(Page.Confirm);
+        return task;
+    }
+
+    private void FinishConfirmation(bool accepted)
+    {
+        if (confirmation == null) return;
+        var pending = confirmation;
+        confirmation = null;
+        Show(confirmationParent, null, confirmationFocus);
+        confirmationFocus = null;
+        pending.TrySetResult(accepted);
+    }
+
+    private static SolidColorBrush PaletteBrush(string color)
+    {
+        return PaletteBrush((Color)ColorConverter.ConvertFromString(color));
+    }
+
+    private static SolidColorBrush PaletteBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
     }
 
     private void ApplyTheme()
     {
         var colors = Palettes[theme];
         for (int i = 0; i < PaletteKeys.Length; ++i)
+            window.Resources[PaletteKeys[i]] = PaletteBrush(colors[i]);
+        var accent = ((SolidColorBrush)window.Resources["acc"]).Color;
+        Func<byte, byte> brighten = channel => (byte)Math.Min(255, Math.Round(channel * 1.08));
+        window.Resources["accHover"] = PaletteBrush(Color.FromRgb(brighten(accent.R), brighten(accent.G), brighten(accent.B)));
+        foreach (var link in Links.Keys) Button(link).Tag = theme == 3 ? "Light" : null;
+        for (int i = 0; i < ThemeNames.Length; ++i)
         {
-            var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(colors[i]));
-            brush.Freeze();
-            window.Resources[PaletteKeys[i]] = brush;
+            var marker = (Border)Button("Theme" + i).Content;
+            marker.SetResourceReference(Border.BorderBrushProperty, i == theme ? "ink" : "rule");
         }
         ApplyCaption();
     }
@@ -463,12 +594,42 @@ internal sealed class Launcher
     {
         var handle = new WindowInteropHelper(window).Handle;
         if (handle == IntPtr.Zero) return;
-        int dark = 1;
+        int dark = theme == 3 ? 0 : 1;
         if (DwmSetWindowAttribute(handle, 20, ref dark, sizeof(int)) != 0)
             DwmSetWindowAttribute(handle, 19, ref dark, sizeof(int));
-        var rail = ((SolidColorBrush)window.Resources["Rail"]).Color;
-        int color = rail.R | (rail.G << 8) | (rail.B << 16);
-        DwmSetWindowAttribute(handle, 35, ref color, sizeof(int));
+        int square = 1;
+        DwmSetWindowAttribute(handle, 33, ref square, sizeof(int));
+    }
+
+    private void RefreshPathPreview()
+    {
+        string path = PathBox.Text;
+        Element<Grid>("PathField").ToolTip = path;
+        PathBox.ToolTip = path;
+        Element<Border>("PathPreview").Visibility = PathBox.IsKeyboardFocused ? Visibility.Collapsed : Visibility.Visible;
+        var tail = Element<TextBlock>("PathTail");
+        double room = Element<Grid>("PathField").ActualWidth;
+        if (room <= 0 || path.Length == 0) { tail.Text = path; return; }
+        double dpi = VisualTreeHelper.GetDpi(window).PixelsPerDip;
+        Func<string, bool> fits = value => PosterTypography.Text(value, bodyFont, FontWeights.Normal, tail.FontSize, dpi).Width <= room;
+        if (fits(path)) { tail.Text = path; return; }
+        var elements = StringInfo.ParseCombiningCharacters(path);
+        int start = 0, end = elements.Length;
+        while (start < end)
+        {
+            int mid = (start + end) / 2;
+            if (fits("…" + path.Substring(elements[mid]))) end = mid;
+            else start = mid + 1;
+        }
+        tail.Text = start < elements.Length ? "…" + path.Substring(elements[start]) : "…";
+    }
+
+    private void ShowToast(string key)
+    {
+        Element<TextBlock>("ToastText").Text = Text(key);
+        Element<Border>("Toast").Visibility = Visibility.Visible;
+        toastTimer.Stop();
+        toastTimer.Start();
     }
 
     private void UpdateControls()
@@ -478,30 +639,94 @@ internal sealed class Launcher
         bool ready = !busy && !checking && game.Valid;
         bool components = Components() != 0;
         bool runtimeAvailable = !game.PackageKnown || (game.Library && game.Injector);
-        Button("Primary").Visibility = page == Page.Setup ? Visibility.Visible : Visibility.Collapsed;
-        Element<TextBlock>("Version").Visibility = page == Page.Setup ? Visibility.Collapsed : Visibility.Visible;
-        Button("Primary").Content = Text(game.Installed || game.Backup ? "Update" : "Install");
-        Button("Primary").IsEnabled = ready && components && runtimeAvailable;
-        Button("HomePlay").Content = Text(game.Installed ? "HomeStart" : "Install").ToUpperInvariant();
-        Button("HomePlay").IsEnabled = !busy && (!game.Installed || (ready && runtimeAvailable));
+        Button("Repair").IsEnabled = ready && components && runtimeAvailable;
         Button("Verify").IsEnabled = ready && components;
         Button("Restore").IsEnabled = ready && game.Restore;
-        Button("Play").IsEnabled = ready;
-        Button("Find").IsEnabled = !busy;
         Button("Browse").IsEnabled = !busy;
         Element<ComboBox>("Language").IsEnabled = !busy;
         PathBox.IsEnabled = !busy;
         Element<CheckBox>("Tree").IsEnabled = !busy && game.Observed && (!game.PackageKnown || game.TreeSource);
         Element<CheckBox>("Shortcut").IsEnabled = !busy && game.Observed && (!game.PackageKnown || game.Injector);
         Element<CheckBox>("Levels").IsEnabled = !busy && game.Levels;
-        Element<CheckBox>("Tree").Tag = game.PackageKnown && !game.TreeSource ? "Unavailable" : null;
-        Element<CheckBox>("Shortcut").Tag = game.PackageKnown && !game.Injector ? "Unavailable" : null;
-        Element<CheckBox>("Levels").Tag = game.Observed && !game.Levels ? "Unavailable" : null;
-        Element<ProgressBar>("Progress").Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
-        if (!busy) Element<TextBlock>("ProgressText").Visibility = Visibility.Collapsed;
+        Element<TextBlock>("LevelNote").Visibility = game.Observed && !game.Levels ? Visibility.Visible : Visibility.Collapsed;
         UpdateGameViews();
+        UpdatePoster();
     }
 
+    private int CurrentIssueCount()
+    {
+        int issues = activeIssues;
+        if (game.Valid && game.PackageKnown && !game.HasRequiredFiles) issues = Math.Max(1, issues);
+        if (FileState() == "FilesBad") issues = Math.Max(1, issues);
+        if (game.Valid && game.Different) issues = Math.Max(1, issues);
+        return issues;
+    }
+
+    private void UpdatePoster()
+    {
+        var progress = Element<ProgressBar>("Progress");
+        var label = Element<TextBlock>("Status");
+        var square = Element<Rectangle>("StatusMark");
+        var play = Button("HomePlay");
+        var show = Button("ShowIssues");
+        bool work = busy && statusKey != "Done" && statusKey != "Restored" && statusKey != "Verified" && statusKey != "Failed";
+        int issues = CurrentIssueCount();
+        string state, tone, action;
+        progress.Visibility = verifyingFiles ? Visibility.Visible : Visibility.Collapsed;
+        show.Visibility = Visibility.Collapsed;
+        if (verifyingFiles)
+        {
+            state = string.Format(CultureInfo.CurrentCulture, Text("PosterChecking"), (int)progress.Value);
+            tone = "acc";
+            action = "PosterPlay";
+        }
+        else if (work || checking)
+        {
+            state = Text(checking && !busy ? "Finding" : statusKey);
+            tone = "acc";
+            action = "PosterPlay";
+        }
+        else if (!game.Valid)
+        {
+            state = Text("NotFound");
+            tone = "red";
+            action = "PosterChoose";
+        }
+        else if (issues > 0)
+        {
+            state = string.Format(CultureInfo.CurrentCulture, Text("PosterIssues"), issues);
+            tone = "red";
+            action = "PosterPlay";
+            show.Visibility = Visibility.Visible;
+        }
+        else if (!game.Installed)
+        {
+            state = Text("PosterNotInstalled");
+            tone = "dim";
+            action = "PosterInstall";
+        }
+        else
+        {
+            state = Text("PosterReady");
+            tone = "ok";
+            action = "PosterPlay";
+        }
+        label.Text = state;
+        label.ToolTip = state;
+        square.SetResourceReference(Shape.FillProperty, tone);
+        string caption = Text(action);
+        if ((string)play.Tag != caption)
+        {
+            play.Tag = caption;
+            var tracked = new PosterLabel(new[] { caption }, headingFont, 28, -0.03, 1.0,
+                VisualTreeHelper.GetDpi(window).PixelsPerDip);
+            tracked.SetBinding(PosterLabel.BrushProperty, new Binding("Foreground") { Source = play });
+            play.Content = new Viewbox { Child = tracked, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly };
+            AutomationProperties.SetName(play, caption);
+        }
+        bool installable = Components() != 0 && (!game.PackageKnown || (game.Library && game.Injector));
+        play.IsEnabled = !busy && !checking && (game.Installed || !game.Valid || issues > 0 || installable);
+    }
     private int Components()
     {
         return ((!game.PackageKnown || game.TreeSource) && Element<CheckBox>("Tree").IsChecked == true ? 1 : 0) |
@@ -537,50 +762,18 @@ internal sealed class Launcher
         return !game.PackageKnown ? "Unknown" : game.HasRequiredFiles ? "Present" : "MissingRequired";
     }
 
-    private void SetIndicator(string element, string key)
-    {
-        string tone;
-        switch (key)
-        {
-            case "Found": case "ValidPath": case "TreeInstalled": case "Present":
-            case "FilesOk": case "ReadyToSelect": tone = "Good"; break;
-            case "NotFound": case "InvalidPath": case "FilesBad": case "MissingRequired":
-            case "TreeMissing": case "MissingLevels": case "Absent": tone = "Warning"; break;
-            default: tone = "Muted"; break;
-        }
-        var field = Element<TextBlock>(element);
-        field.Text = Text(key);
-        field.SetResourceReference(TextBlock.ForegroundProperty, tone);
-    }
-
     private void UpdateGameViews()
     {
-        SetIndicator("SetupGameState", GameState());
-        SetIndicator("DiagGame", GameState());
-        SetIndicator("DiagPath", PathState());
-        SetIndicator("DiagTree", InstallationState());
-        SetIndicator("DiagFiles", PackageState());
-        SetIndicator("DiagHealth", FileState());
-        var hint = Element<TextBlock>("GamePathHint");
-        hint.Visibility = game.Observed && !checking && (!game.Valid || game.Different)
-            ? Visibility.Visible : Visibility.Collapsed;
-        hint.Text = Text(game.Different ? "Different" : "MissingGame");
-        SetIndicator("TreeAvailability", !game.PackageKnown ? "Unknown" :
-            game.TreeSource ? "ReadyToSelect" : "TreeMissing");
-        SetIndicator("LevelNote", !game.Observed ? "Unknown" :
-            game.Levels ? "ReadyToSelect" : "MissingLevels");
-        SetIndicator("ShortcutAvailability", !game.PackageKnown ? "Unknown" :
-            game.Injector ? "ReadyToSelect" : "Absent");
+        var field = Element<TextBlock>("SetupGameState");
+        string key = GameState();
+        field.Text = Text(key);
+        field.SetResourceReference(TextBlock.ForegroundProperty, key == "Found" ? "ok" : key == "NotFound" ? "red" : "dim");
     }
 
     private void SetStatus(string key)
     {
         statusKey = key;
-        var label = Element<TextBlock>("Status");
-        label.Text = Text(page == Page.Home && key == "Installed" ? "ReadyToPlay" : key);
-        if (key == "Failed") label.Foreground = Brushes.LightSalmon;
-        else label.SetResourceReference(TextBlock.ForegroundProperty,
-            key == "Installed" ? "Accent" : key == "MissingGame" || key == "Different" || key == "MissingRequired" ? "Warning" : "Muted");
+        UpdatePoster();
     }
 
     private async Task<bool> Inspect(string path, bool reportLocation, bool normalize)
@@ -592,6 +785,8 @@ internal sealed class Launcher
         {
             var found = new GameStatus(await Worker.Request("--status", path));
             if (revision != stateRevision) return false;
+            if (!string.Equals(found.Folder, game.Folder, StringComparison.OrdinalIgnoreCase))
+                activeIssues = 0;
             if (!string.Equals(found.Folder, game.Folder, StringComparison.OrdinalIgnoreCase) ||
                 found.Installed != game.Installed || found.Levels != game.Levels ||
                 found.Valid != game.Valid || found.HasRequiredFiles != game.HasRequiredFiles)
@@ -688,7 +883,12 @@ internal sealed class Launcher
                 RefreshUpdateProgress();
             });
             string package = await Task.Run(() => Updater.Prepare(version, downloadProgress.Report));
-            if (package == null) { SetStatus(manual ? "NoUpdates" : previousStatus); return false; }
+            if (package == null)
+            {
+                SetStatus(manual ? "NoUpdates" : previousStatus);
+                if (manual) ShowToast("NoUpdates");
+                return false;
+            }
             Updater.Launch(package, game.Valid && game.Installed);
             busy = false;
             window.Close();
@@ -721,15 +921,12 @@ internal sealed class Launcher
             await ApplyDownloadedUpdate();
             if (File.Exists(Updater.PendingGameUpdate)) return;
         }
-        if (action == "--uninstall" || (action == "--install" && game.Different))
-        {
-            string message = Text(action == "--uninstall" ? "Restore" : "Different") + "\n\n" + Text("ConfirmContinue");
-            if (MessageBox.Show(window, message, window.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning,
-                MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        }
+        if ((action == "--uninstall" || (action == "--install" && game.Different)) && !await ConfirmAsync(action))
+            return;
         busy = true;
         bool writing = action == "--install" || action == "--uninstall";
         bool verifying = action == "--verify";
+        verifyingFiles = verifying;
         bool updating = action == "--install" && (game.Installed || game.Backup);
         string fallback = action == "--uninstall" ? "Restoring" : action == "--install" ?
             (updating ? "Updating" : "Writing") : verifying ? "Checking" : "Launching";
@@ -772,6 +969,7 @@ internal sealed class Launcher
                     reply.Text.Length > 0);
             else if (valid && action != "--play")
             {
+                activeIssues = 0;
                 int required = game.Levels ? 3 : 1;
                 if (action == "--install" && (selection & required) == required && File.Exists(Updater.PendingGameUpdate))
                 {
@@ -779,6 +977,7 @@ internal sealed class Launcher
                     File.Delete(Updater.PendingGameUpdate);
                 }
                 SetStatus(action == "--uninstall" ? "Restored" : action == "--verify" ? "Verified" : "Done");
+                if (writing) ShowToast(statusKey);
             }
         }
         catch (Exception error) { AddError(error.ToString()); }
@@ -792,8 +991,10 @@ internal sealed class Launcher
                 catch (UnauthorizedAccessException) { }
             }
             busy = false;
+            verifyingFiles = false;
             UpdateControls();
             RefreshDetails();
+            if (verifying) ShowToast("PosterVerified");
         }
     }
 
@@ -810,12 +1011,9 @@ internal sealed class Launcher
             int position;
             if (fields.Length != 2 || !int.TryParse(fields[1], out position) || !strings.ContainsKey(fields[0]))
                 return;
-            SetStatus(fields[0] == "Writing" && updating ? "Updating" : fields[0]);
             progress.IsIndeterminate = position == 0;
             progress.Value = position;
-            var percent = Element<TextBlock>("ProgressText");
-            percent.Text = (position / 100.0).ToString("P0", CultureInfo.CurrentCulture);
-            percent.Visibility = position > 0 ? Visibility.Visible : Visibility.Collapsed;
+            SetStatus(fields[0] == "Writing" && updating ? "Updating" : fields[0]);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -823,9 +1021,56 @@ internal sealed class Launcher
 
     private void RefreshDetails()
     {
+        if (page != Page.Logs) return;
+        var records = new List<KeyValuePair<string, bool>>();
+        string log = "";
+        try
+        {
+            using (var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var reader = new StreamReader(stream, Encoding.UTF8, true))
+                log = reader.ReadToEnd();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+
+        var headers = LogHeader.Matches(log);
+        if (headers.Count > 0 && headers[0].Index > 0)
+            records.Add(new KeyValuePair<string, bool>(log.Substring(0, headers[0].Index), false));
+        if (headers.Count == 0 && log.Length > 0)
+            records.Add(new KeyValuePair<string, bool>(log, false));
+        for (int i = 0; i < headers.Count; ++i)
+        {
+            var header = headers[i];
+            int end = i + 1 == headers.Count ? log.Length : headers[i + 1].Index;
+            string code = header.Groups["code"].Value;
+            records.Add(new KeyValuePair<string, bool>(log.Substring(header.Index, end - header.Index),
+                code != "0"));
+        }
+        if (game.Valid && game.Different)
+            records.Add(new KeyValuePair<string, bool>(Text("Different"), true));
+        if (game.PackageKnown && !game.HasRequiredFiles)
+            records.Add(new KeyValuePair<string, bool>(Text("MissingRequired"), true));
+        if (errors.Length != 0 && !log.Contains(errors.ToString().Trim()))
+            records.Add(new KeyValuePair<string, bool>(errors.ToString(), true));
+        bool hasErrors = records.Any(record => record.Value);
+        if (!hasErrors) showErrors = false;
         Button("ToggleErrors").Content = Text(showErrors ? "HideErrors" : "ShowErrors");
-        Button("ToggleErrors").IsEnabled = errors.Length > 0;
-        Element<TextBox>("Details").Text = showErrors ? errors.ToString() : BuildReport(false);
+        Button("ToggleErrors").IsEnabled = hasErrors;
+        var document = new FlowDocument { PagePadding = new Thickness(0) };
+        var paragraph = new Paragraph { Margin = new Thickness(0) };
+        if (!showErrors)
+            paragraph.Inlines.Add(new Run(BuildReport(false) + (records.Count > 0 ? "\n" : "")));
+        foreach (var record in records)
+        {
+            if (showErrors && !record.Value) continue;
+            var line = new Run(record.Key.TrimEnd() + "\n\n");
+            if (record.Value) line.SetResourceReference(TextElement.ForegroundProperty, "red");
+            paragraph.Inlines.Add(line);
+        }
+        document.Blocks.Add(paragraph);
+        var details = Element<RichTextBox>("Details");
+        details.Document = document;
+        details.ScrollToHome();
     }
 
     private string BuildReport(bool includeErrors)
@@ -860,6 +1105,7 @@ internal sealed class Launcher
 
     private void AddError(string details, bool logged = false)
     {
+        activeIssues = Math.Max(1, Regex.Split(details.Trim(), @"(?:\r?\n){2}").Count(part => part.Length != 0));
         if (errors.Length != 0) errors.Append("\n\n────────────────────────\n\n");
         errors.Append(details);
         if (!logged)
@@ -868,10 +1114,8 @@ internal sealed class Launcher
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
-        showErrors = true;
         SetStatus("Failed");
         RefreshDetails();
-        Show(Page.Logs);
     }
 
     private void Open(string path)

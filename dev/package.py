@@ -32,6 +32,8 @@ FILES = [
     r"libs\imgui\LICENSE.txt",
     r"libs\minhook\LICENSE.txt",
     r"setup\launcher\assets\OFL.txt",
+    r"setup\launcher\assets\Unbounded-OFL.txt",
+    r"setup\launcher\assets\InterTight-OFL.txt",
     r"setup\launcher\assets\CREDITS.md",
     "alienmod_api.h",
     "API.md",
