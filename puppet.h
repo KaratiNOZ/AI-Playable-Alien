@@ -3,6 +3,7 @@
 // экране — его поза (поза слоя 7 подменяется сразу после того, как игра обновила мир модели, FUN_00692210).
 #pragma once
 #include "common.h"
+#include "mp_search_hint.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -33,7 +34,7 @@ struct PupRow {
 bool PupEncodeLocal(int avatar, uint64_t me, uint16_t level, std::vector<uint8_t>& out);
 // чужое тело пришло (тело пакета без заголовка WHdr); level — хеш своего уровня
 bool PupOnState(const uint8_t* body, size_t n, uint64_t me, uint16_t level,
-                uint64_t sender, int senderAvatar);
+                uint64_t sender, int senderAvatar, int campaignSkin);
 void PupCaptureHostAlien(bool enabled);
 bool PupEncodeHostAlien(uint16_t level, std::vector<uint8_t>& out);
 bool PupOnHostAlien(const uint8_t* body, size_t n, uint16_t level);
@@ -55,13 +56,20 @@ uint16_t PupLevelHash(const std::string& shortLevel);
 // ---- меню / отладка ----
 std::vector<PupRow> PupSnapshot();
 // Slot-indexed positions and facing yaw from current-world packets, including players whose model has not spawned.
-void PupMapPositions(V3* positions, bool* present, float* yaws, size_t count);
+void PupMapPositions(V3* positions, bool* present, float* yaws, int* floors, size_t count);
+MpSearchHint PupAlienSearchHint();
+void PupRevealAlienSearchHint();
 void PupSetHumanBody(int mode);
 void PupPreferSamuels(bool enabled);
 int PupHumanBody();
 void PupGhost(bool on);  // «зеркало»: своё тело -> кукла в 2.5 м впереди (проверка без второго игрока)
 bool PupGhostOn();
+struct Invocation;
+bool PupLocalAppearanceHidesAmanda(addr actor);
+addr PupLocalAppearanceShadowBody();
+bool PupLocalAppearancePalette(Invocation& inv);
 #ifdef ALIENMOD_DEV_TOOLS
+void PupSetLocalAppearancePreview(int model);
 void PupRequestLocalPeer(int count, bool samplePose, bool mirrorLook = false, bool mixedAppearances = false,
                          bool ripleyPose = false, bool nativeDrive = false, bool wireDrive = false);
 void PupCheckNativePeerMovement(int speed);
@@ -72,6 +80,8 @@ void PupCalibrateLocalPeers(bool enabled);
 void PupMarkEyeCalibration(const std::string& direction);
 void PupSetEyeCalibrationPitch(float degrees);
 void PupToggleLocalPeerCrouch();
+void PupCycleFacePreview(int step);
+std::string PupFacePreviewToast();
 bool PupLocalPeerTestActive();
 #endif
 

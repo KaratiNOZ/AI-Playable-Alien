@@ -445,8 +445,7 @@ static addr RbOf(addr e) {
   }
   return 0;
 }
-#ifdef ALIENMOD_DEV_TOOLS
-bool HoldAmandaHorizontal(addr actor, float x, float z) {
+bool HoldActorHorizontal(addr actor, float x, float z) {
   bool held = false;
   return Safe([&] {
     const addr rb = RbOf(actor);
@@ -468,7 +467,6 @@ bool HoldAmandaHorizontal(addr actor, float x, float z) {
     held = true;
   }) && held;
 }
-#endif
 bool TpMove(addr e, float x, float y, float z) {
   addr rb = 0;
   Safe([&] { rb = RbOf(e); });

@@ -7,6 +7,7 @@
 #include "state.h"
 #include "replay.h"
 #include "motion_math.h"
+#include "mp.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -137,7 +138,15 @@ bool CamCutsceneActive() {
   });
   return r;
 }
+static std::atomic<addr> s_alienCameraSubmitted{0};
+static std::atomic<bool> s_ventTraversalShot{false};
+bool CamAlienFrameReady() {
+  return npc && !hugger && (camMode == 1 || camMode == 2) && s_alienCameraSubmitted.load() == npc;
+}
 void CamRestore(const char* why) {
+  s_alienCameraSubmitted = 0;
+  s_ventTraversalShot = false;
+  g_alienVentView = false;
   g_ductVisibility = false;
   DuctLightRestore();
   if (player && !CamEntityOk(player)) {  // уровень разбирается: камеры не трогаем, игра поставит свои
@@ -182,6 +191,7 @@ void CamDo() {
   int w = camWant;
   if (hugger && w == 1) w = 2;  // у лицехвата вида из головы нет — только за спиной
   camWant = 0;
+  s_alienCameraSubmitted = 0;
   camMode = (w == 3) ? 0 : w;
   if (camMode != 1 && camMode != 2) g_ductVisibility = false;
   addr G = CamG(), cur = rp(G + 0x1d8), follow = rp(G + 0x1dc), code = rp(G + 0x1e0);
@@ -311,11 +321,50 @@ static void ApplyAlienHead(addr ch, bool hide) {  // поток игры
 static void AlienHeadTick() {  // поток игры, вместе с частями Аманды
   if (npc != s_headOf) s_headOrig.clear(), s_headOf = npc, s_headHidden = false;
   if (!npc || !CamEntityOk(npc)) return;
-  const bool want = camMode == 1 && fpHideHead && !hugger && !photo.on;
+  const bool want = camMode == 1 && fpHideHead && !hugger && !photo.on && !s_ventTraversalShot;
   if (want == s_headHidden && !want) return;
   Safe([&] { ApplyAlienHead(npc, want); });  // пока спрятана — каждый раз: игра могла вернуть флаг
   if (want != s_headHidden) Log("alien head: %s", want ? "hidden (head view)" : "back");
   s_headHidden = want;
+}
+static addr s_previewShadowBody = 0;
+static std::unordered_map<std::string, uint8_t> s_previewShadowBits;
+static void SetAppearanceShadowBody(addr target) {
+  // The native submodel parameter worker sets these bits from cast_shadows and cast_shadows_in_torch.
+  constexpr uint8_t castShadows = 0x02 | 0x08;
+  const auto apply = [castShadows](addr body, bool hide) {
+    Safe([&] {
+      ForSubmodels(body, [&](addr sub) {
+        const addr flags = Fn<SubFlagsFn>(va::SubFlags)(sub);
+        if (!flags) return;
+        const uint8_t old = rd<uint8_t>(flags + 7);
+        const char* name = SubName(sub);
+        if (hide) {
+          s_previewShadowBits.try_emplace(name, old & castShadows);
+          if (old & castShadows) wr<uint8_t>(flags + 7, old & ~castShadows);
+        } else {
+          const auto saved = s_previewShadowBits.find(name);
+          if (saved != s_previewShadowBits.end())
+            wr<uint8_t>(flags + 7, (old & ~castShadows) | saved->second);
+        }
+      });
+    });
+  };
+  if (target != s_previewShadowBody) {
+    if (s_previewShadowBody) {
+      const auto actors = ActiveChars();
+      if (std::find(actors.begin(), actors.end(), s_previewShadowBody) != actors.end())
+        apply(s_previewShadowBody, false);
+    }
+    s_previewShadowBody = target;
+    s_previewShadowBits.clear();
+  }
+  if (target && CamEntityOk(target)) {
+    const bool first = s_previewShadowBits.empty();
+    apply(target, true);
+    if (first && !s_previewShadowBits.empty())
+      Log("mp self body: actor=%08X shadow flags cleared on %u parts", unsigned(target), unsigned(s_previewShadowBits.size()));
+  }
 }
 void FpArmsForget(addr ch) {  // Аманду (или Чужого) разрушают: их части больше не наши
   if (ch && ch == s_partsOf) s_partOrig.clear(), s_partsOf = 0, s_partsMode = 0;
@@ -327,10 +376,12 @@ static void FpArmsTick() {  // поток игры, не чаще раза в к
   s_partsAt = t;
   if (player != s_partsOf) s_partOrig.clear(), s_partsOf = player, s_partsMode = 0;
   AlienHeadTick();
+  SetAppearanceShadowBody(PupLocalAppearanceShadowBody());
   if (!player || !CamEntityOk(player)) return;
   const bool want = camMode != 0 || photo.on || PupOwnsPlayer();
   int mode = !want ? 0 : (photo.on && (photoPost.showAmanda || ReplayPlaying())) || PupOwnsPlayer() ? 1 : 2;  // кукла другого игрока — видна, без FP-рук
   if (s_devParts >= 0) mode = s_devParts;
+  if (PupLocalAppearanceHidesAmanda(player)) mode = 2;
   if (mode == 0 && s_partOrig.empty()) {
     s_partsMode = 0;
     return;
@@ -481,15 +532,17 @@ static void KillCamPose() {  // поток игры
   s_kcHave = true;
 
 }
-static void KillCamWrite(addr cam, int from, int to) {
-  if (!s_kcHave) return;
-  const float sy = std::sin(s_kcYaw / 2), cy = std::cos(s_kcYaw / 2), sp = std::sin(-s_kcPitch / 2), cp = std::cos(-s_kcPitch / 2);
+static void WriteCameraPose(addr cam, int from, int to, const V3& position, float yaw, float pitch) {
+  const float sy = std::sin(yaw / 2), cy = std::cos(yaw / 2), sp = std::sin(-pitch / 2), cp = std::cos(-pitch / 2);
   const float qx = cy * sp, qy = sy * cp, qz = -sy * sp, qw = cy * cp;  // курс (Y), потом тангаж (X) — как в фоторежиме
   for (int k = from; k <= to; k++) {
     const addr s = cam + k * 0x28;
     wf(s + 0x04, qx), wf(s + 0x08, qy), wf(s + 0x0c, qz), wf(s + 0x10, qw);
-    wv3(s + 0x14, s_kcPos.x, s_kcPos.y, s_kcPos.z);
+    wv3(s + 0x14, position.x, position.y, position.z);
   }
+}
+static void KillCamWrite(addr cam, int from, int to) {
+  if (s_kcHave) WriteCameraPose(cam, from, to, s_kcPos, s_kcYaw, s_kcPitch);
 }
 // ---------------- свободный вид из головы ----------------
 // Камера «из кости» (BoneAttached Head1) сама ставит кадр у головы Чужого и поворачивает его вместе с головой — «прибита».
@@ -497,7 +550,7 @@ static void KillCamWrite(addr cam, int from, int to) {
 // та, что посчитала кость (блок 1 перед расчётом скорости камеры), но сглаженная: голова качается при шаге. Пишем кадр там
 // же, где кадр атаки лицехвата: перед скоростью камеры (FUN_00429ad0) и перед рендером (FUN_00432300).
 bool FpFreeActive() { return camMode == 1 && fpFree.load() && !photo.on && !hugger && npc; }
-static bool FpNearActive() { return camMode == 1 && fpHideHead && !photo.on && !hugger && npc; }  // вид из головы Чужого
+static bool FpNearActive() { return camMode == 1 && fpHideHead && !photo.on && !hugger && npc && !s_ventTraversalShot; }
 float ViewYaw() {
   if (FpFreeActive() && fpHave) return fpYaw;
   if (camMode == 2 && !photo.on) {
@@ -694,6 +747,7 @@ static int s_palIdx[32], s_palN = 0, s_headInto = -1;
 static addr s_palArr = 0;
 static void OnPaletteEnter(Invocation& inv) {
   if (ReplayPalette(inv)) return;
+  if (PupLocalAppearancePalette(inv)) return;
   if (!fpNeckScale || !FpNearActive()) return;
   const addr ch = npc;
   const addr pose = rp(ch + 0x3f0 + va::AnimFinalPoseOff);
@@ -763,10 +817,18 @@ static void NearClipTick(addr G) {
 // позиции камеры — а камера внутри его головы. За спиной (камера следования) комната — его (+0x1b0). Из головы звук был
 // глухой (тестер): ставим ту же комнату, что за спиной, и пишем в лог, отличалась ли найденная зона.
 static void DuctUpdate();
+static bool SubmitVentTraversalCamera(addr manager);
 static void OnKcSubmitLeave(Invocation& inv) {
   if (inv.ecx == CamG()) {
+    g_alienVentView = npc && !hugger && (camMode == 1 || camMode == 2) &&
+                     (vent.stay || alienBackstage) && !s_ventTraversalShot;
+    const addr follow = rp(inv.ecx + 0x1dc), code = rp(inv.ecx + 0x1e0);
+    const addr expected = camMode == 2 ? follow : camMode == 1 ? code : 0;
+    const bool blending = rd<uint8_t>(inv.ecx + 0x221) && rp(inv.ecx + 0x1f0);
+    s_alienCameraSubmitted = npc && !hugger && !photo.on && expected &&
+                            rp(inv.ecx + 0x1d8) == expected && !blending ? npc : 0;
     const bool checkDuct = (camMode == 1 || camMode == 2) && npc && !hugger &&
-        !photo.on && !s_killCamOn && !vent.stay && !alienBackstage;
+        !photo.on && !s_killCamOn && !vent.stay && !alienBackstage && !s_ventTraversalShot;
     if (checkDuct) Safe([] { DuctUpdate(); });
     g_ductVisibility = checkDuct && ductOn;
     DuctLightTick();
@@ -780,7 +842,7 @@ static void OnKcSubmitLeave(Invocation& inv) {
   const uint32_t room = camMode == 1 ? rd<uint32_t>(npc + 0x1b0) : 0;
   const bool headNeedsPositionZone = camMode == 1 &&
       (NowMs() < ductZoneUntil || room <= 1 || room == 0xFFFFFFFFu);
-  if (camMode == 2 || headNeedsPositionZone) {
+  if (camMode == 2 || headNeedsPositionZone || s_ventTraversalShot) {
     // The follow camera can cross a duct portal before its actor. During the
     // native traversal the actor's room also temporarily becomes 0/1. Forcing
     // that room makes the level vanish while dynamic characters stay visible.
@@ -803,7 +865,15 @@ static void OnKcSubmitLeave(Invocation& inv) {
 }
 static void OnKcSubmitEnter(Invocation& inv) {
   FpFreeTrack();
-  Safe([&] { if (inv.ecx == CamG()) NearClipTick(inv.ecx); });
+  bool ventShot = false;
+  Safe([&] {
+    if (inv.ecx != CamG()) return;
+    ventShot = SubmitVentTraversalCamera(inv.ecx);
+    if (s_ventTraversalShot.exchange(ventShot) != ventShot)
+      Log("mp vent camera: %s", ventShot ? "climb shot started" : "climb shot finished");
+    NearClipTick(inv.ecx);
+  });
+  if (ventShot) return;
   if (npc && NowMs() < devHeadUntil.load()) Safe([] { ScaleSubtree(npc, devHeadBone.load(), devHeadMode.load()); });
   if (FpFreeActive() && !s_killCamOn) {
     Safe([&] {
@@ -912,7 +982,7 @@ void CamOffsetKeys() {
   static bool mmbWas = false;
   const bool mmb = Down(VK_MBUTTON), click = mmb && !mmbWas;
   mmbWas = mmb;
-  if (camMode == 0 || photo.on || !g_hotkeysOn) return;
+  if (camMode == 0 || photo.on || !g_hotkeysOn || s_ventTraversalShot) return;
   V3 point{};
   if (camMode == 2 && !hugger && VentAmbushCameraAnchor(point)) {
     const float steps = w / 120.f;
@@ -998,9 +1068,12 @@ static void OnFollowCalculateLeave(Invocation&) {}  // retain a stack frame for 
 
 void CameraShutdown(bool mayCallGame) {
   g_ductVisibility = false;  // отцепление мода; mayCallGame — поток игры стоит (пауза), функции игры звать можно
+  g_alienVentView = false;
+  s_ventTraversalShot = false;
   if (mayCallGame) Safe([] { DuctLightRestore(); });
   if (mayCallGame && player && s_partsOf == player && !s_partOrig.empty()) Safe([] { ApplyParts(0); });  // части Аманде
   if (mayCallGame && npc && s_headOf == npc && !s_headOrig.empty()) Safe([] { ApplyAlienHead(npc, false); });  // голова Чужому
+  if (mayCallGame) SetAppearanceShadowBody(0);
   if (s_nearCam) Safe([] { wf(s_nearCam + 0x4c, s_nearOrig); }), s_nearCam = 0;  // ближняя плоскость камеры — как была
   if (camMode != 0 || camWant) {
     camWant = 0;
@@ -1228,6 +1301,71 @@ static void Collide(addr b) {
 // а мы каждый кадр переносим эту орбиту на Чужого. Сам Чужой за кулисами двигается по-настоящему (Havok-тело, vent.cpp),
 // так что камера ездит вместе с ним. Вышел — камера снова следит за Чужим напрямую.
 static bool Backstage() { return vent.stay || alienBackstage; }
+static void VentRoomShot(const V3& anchor, float floorY, float yaw, float lookY, V3& position, V3& look) {
+  const float dx = std::sin(yaw), dz = std::cos(yaw);
+  const float eyeY = floorY + 1.6f;
+  const float x = -dx * s_ambushCameraDistance + dz * s_ambushCameraSide;
+  const float y = s_ambushCameraHeight - 1.6f;
+  const float z = -dz * s_ambushCameraDistance - dx * s_ambushCameraSide;
+  float fraction = 1.f;
+  if (hkWorld && HkRayHit(anchor.x, eyeY, anchor.z, anchor.x + x, eyeY + y, anchor.z + z)) {
+    const float hit = std::hypot(s_rPos[0] - anchor.x, s_rPos[1] - eyeY, s_rPos[2] - anchor.z);
+    fraction = std::clamp((hit - .1f) / std::hypot(x, y, z), 0.f, 1.f);
+  }
+  position = {anchor.x + x * fraction, eyeY + y * fraction, anchor.z + z * fraction};
+  look = {anchor.x + dx * .2f, lookY, anchor.z + dz * .2f};
+}
+
+static bool SubmitVentTraversalCamera(addr manager) {
+  if (!npc || hugger || photo.on || s_killCamOn || (camMode != 1 && camMode != 2)) return false;
+  const bool animating = VentTraversalAnimationActive();
+  if ((!animating && !s_ventTraversalShot) || !MpAlienGameplay()) return false;
+  const addr current = rp(manager + 0x1d8);
+  const addr expected = rp(manager + (camMode == 2 ? 0x1dc : 0x1e0));
+  if (!current || current != expected) return false;
+  const addr blend = rd<uint8_t>(manager + 0x221) ? rp(manager + 0x1f0) : 0;
+  static V3 lockedOpening{};
+  static addr actor = 0;
+  static float floorY = 0.f, yaw = 0.f;
+  static bool exiting = false;
+  static ms_t lastClimbAt = 0;
+  const ms_t now = NowMs();
+  if (!s_ventTraversalShot || actor != npc) {
+    if (!animating) return false;
+    V3 opening{};
+    if (!VentTraversalCameraAnchor(opening)) return false;
+    actor = npc;
+    lockedOpening = opening;
+    exiting = vent.comeAt || ExitBusy();
+    yaw = rf(npc + 0x174);
+    V3 origin{}, direction{};
+    if (Backstage() && bsViewValid) yaw = bsViewYaw;
+    else if (ViewDir(origin, direction)) yaw = std::atan2(direction.x, direction.z);
+    float hitY = 0.f;
+    floorY = opening.y - 3.2f;
+    // The vent manager stores the opening at ceiling height; use the room below it.
+    if (RayDown(opening.x, opening.y - .3f, opening.z, 7.f, hitY) && opening.y - hitY >= 1.8f)
+      floorY = hitY;
+  }
+  if (animating) lastClimbAt = now;
+  else {
+    // The behaviour-tree watcher can still say backstage just after the feet
+    // touch down. Hold the exit shot while that state catches up.
+    if (!exiting || !Backstage() || now - lastClimbAt > 500) return false;
+    const V3 at = rv3(npc + 0x70);
+    if (std::fabs(at.y - floorY) > 1.4f || std::hypot(at.x - lockedOpening.x, at.z - lockedOpening.z) > 2.5f)
+      return false;
+  }
+  V3 position{}, look{};
+  const float lookY = std::clamp(lockedOpening.y - .4f, floorY + 2.2f, floorY + 3.4f);
+  VentRoomShot(lockedOpening, floorY, yaw, lookY, position, look);
+  const float dx = look.x - position.x, dy = look.y - position.y, dz = look.z - position.z;
+  const float viewYaw = std::atan2(dx, dz), pitch = std::atan2(dy, std::hypot(dx, dz));
+  WriteCameraPose(current, 0, 2, position, viewYaw, pitch);
+  if (blend) WriteCameraPose(blend, 0, 2, position, viewYaw, pitch);
+  return true;
+}
+
 static void BackstageCamera(addr b) {
   V3 a = rv3(npc + 0x70), base = rv3(b + 0x1c0), c = rv3(b + 0x1c);
   float ox = c.x - base.x, oy = c.y - base.y, oz = c.z - base.z;  // орбита, которую игра посчитала вокруг Аманды
@@ -1246,20 +1384,9 @@ static void BackstageCamera(addr b) {
     float hitY = 0.f;
     if (RayDown(ventPoint.x, ventPoint.y + .25f, ventPoint.z, 1.f, hitY)) floorY = hitY;
     const float yaw = bsViewValid ? bsViewYaw : rf(npc + 0x174);
-    const float dx = std::sin(yaw), dz = std::cos(yaw);
-    const float eyeY = floorY + 1.6f;
-    const float x = -dx * s_ambushCameraDistance + dz * s_ambushCameraSide;
-    const float y = s_ambushCameraHeight - 1.6f;
-    const float z = -dz * s_ambushCameraDistance - dx * s_ambushCameraSide;
-    float fraction = 1.f;
-    if (HkRayHit(ventPoint.x, eyeY, ventPoint.z, ventPoint.x + x, eyeY + y, ventPoint.z + z)) {
-      const float hit = std::hypot(s_rPos[0] - ventPoint.x, s_rPos[1] - eyeY, s_rPos[2] - ventPoint.z);
-      fraction = std::clamp((hit - .1f) / std::hypot(x, y, z), 0.f, 1.f);
-    }
-    px = ventPoint.x + x * fraction;
-    py = eyeY + y * fraction;
-    pz = ventPoint.z + z * fraction;
-    look = {ventPoint.x + dx * .2f, ventPoint.y + 3.f, ventPoint.z + dz * .2f};
+    V3 position{};
+    VentRoomShot(ventPoint, floorY, yaw, ventPoint.y + 3.f, position, look);
+    px = position.x, py = position.y, pz = position.z;
   }
   wv3(b + 0x1c0, a.x, a.y, a.z);
   wv3(b + 0x1c, px, py, pz);
@@ -1391,7 +1518,7 @@ static void PickWorld() {  // поток игры, раз в секунду (и 
   } else {  // несколько: где под Амандой пол
     V3 p{};
     const addr ref = player ? player : CamTarget();
-    const bool hasP = ref && Safe([&] { p = rv3(ref + 0x70); });
+    const bool hasP = AmandaHome(p) || (ref && Safe([&] { p = rv3(ref + 0x70); }));
     addr hit = 0;
     bool curHits = false;
     for (int i = 0; i < n && hasP; i++)

@@ -10,6 +10,10 @@ wire = source[source.index('enum : uint8_t {', source.index('// ----------------
 look = source[source.index('Q PitchRotation'):source.index('// ---------------- скелет персонажа')]
 pose_frame = source[source.index('struct Frame {'):source.index('enum BodyKind')]
 eye_look = source[source.index('struct EyeLookLimits'):source.index('constexpr std::array<int, 16> kCurlJoints')]
+alien_attention = source[source.index('bool AvatarCloseFear('):source.index('void ScanAvatarThreat(')]
+remote_motion = source[source.index('struct RemoteHumanMotion'):source.index('struct NativePeerMovement')]
+director_hint = (root / 'mp_search_hint.h').read_text(encoding='utf-8').split('enum class MpSearchPhase', 1)[1]
+director_hint = 'enum class MpSearchPhase' + director_hint
 receive_start = source.index('// ---------------- приём ----------------')
 decoder = source[source.index('#ifdef ALIENMOD_DEV_TOOLS', receive_start):source.index('// ---------------- подмена позы')]
 npc_start = source.index('bool PupOnNpcBatch')
@@ -23,11 +27,13 @@ stubs = r'''
 #include <cstring>
 #include <limits>
 #include <vector>
+#include "mp.h"
 #include "mp_world.h"
+#include "mp_world_sync.h"
 #include "mp_mission_checkpoint.h"
 #include "pose_math.h"
 using namespace PoseMath;
-constexpr int kMaxB = 256, AV_HUMAN = 0, AV_SPECTATOR = 4, AV_COUNT = 5, kFr = 6, kNamed = 68;
+constexpr int kMaxB = 256, kFr = 6, kNamed = 68;
 constexpr int kHeadBone = 8, kHeadChildBone = 9, kFirstLegBone = 10, kLastLegBone = 17;
 constexpr uint64_t kGhostId = 1;
 constexpr float kGhostAhead = 1;
@@ -37,10 +43,11 @@ Q DecQ(uint8_t, const int16_t*) { return {0, 0, 0, 1}; }
 struct Excl {};
 uint64_t NowMs() { return 500; }
 using ms_t = uint64_t;
+struct V3 { float x, y, z; };
 ''' + pose_frame + r'''
 struct Slot {
   int avatar, head, count, off, pk, fps;
-  uint64_t lastRecv, offRelaxAt, fpsAt;
+  uint64_t lastRecv, offRelaxAt, fpsAt, damageAt;
   bool offOk;
   Frame fr[kFr];
 };
@@ -48,6 +55,142 @@ Slot s_slot[1]{};
 int SlotOf(uint64_t, bool) { return 0; }
 '''
 tests = r'''
+void CheckWorldCatchUp() {
+  using namespace MpWorldSync;
+  Journal host, client;
+  const Fact door{12, 34, 0, DoorLocked}, unlock{12, 34, 0, DoorUnlocked};
+  const Fact anotherDoor{12, 35, 0, DoorLocked};
+  const Fact fall{kPlankEntity, 100, 0, PlankFall};
+  assert(Valid(door) && Valid(fall) && !Valid({12, 34, 1, PlankFall}));
+  assert(host.Record(door) && !host.Record(door) && host.Record(anotherDoor) && host.Record(fall));
+  const Fact before = host.Find(door)->fact;
+  assert(host.Record(unlock) && host.entries.size() == 3 && host.Find(door)->fact.kind == DoorUnlocked);
+  const Fact snapshot = host.Find(door)->fact;
+  assert(client.Receive(snapshot) && !client.Receive(before) && !client.Receive(snapshot));
+  assert(!client.Receive(door) && !client.Find(door)->applied);
+  client.Find(door)->applied = true;
+  assert(!client.Receive({12, 34, snapshot.revision + 1, DoorUnlocked}));
+  assert(client.Receive({12, 34, snapshot.revision + 2, DoorLocked}));
+  assert(client.Find(door)->fact.kind == DoorLocked && !client.Find(door)->applied);
+  const Fact doorOpen{12, 34, 0, DoorOpen}, doorClosed{12, 34, 0, DoorClosed};
+  assert(host.Find(door)->wasLocked && host.Record(doorOpen) && host.Record(doorClosed));
+  assert(host.Find(door)->fact.kind == DoorUnlocked && host.Find(doorOpen)->fact.kind == DoorClosed);
+  assert(client.Receive(host.Find(doorOpen)->fact));
+  assert(client.Find(door)->fact.kind == DoorLocked && client.Find(doorOpen)->fact.kind == DoorClosed);
+  assert(client.Receive(host.Find(fall)->fact));
+  client = {};
+  assert(client.Receive(host.Find(fall)->fact) && client.entries.size() == 1);
+  assert(kBatch * sizeof(Fact) + sizeof(MpWorldLink) + kMpEnvelopeBytes <= kMpUnreliableLimit);
+  puts("PASS: world snapshot catch-up, lock transitions, duplicates and reload");
+}
+
+void CheckAvatarPassage() {
+  using namespace MpWorldSync;
+  assert(ClearAvatarPassage(true, false, false, 5.f, 2.f));
+  assert(!ClearAvatarPassage(false, false, false, 0.9f, 0.2f));
+  assert(ClearAvatarPassage(false, true, false, 0.9f, 0.2f));
+  assert(ClearAvatarPassage(false, false, true, 1.4f, 0.2f));
+  assert(!ClearAvatarPassage(false, true, true, 0.9f, 1.5f));
+  assert(!ClearAvatarPassage(false, true, true, 1.7f, 0.2f));
+  assert(AvatarDropping(12.f, 11.6f, 90));
+  assert(!AvatarDropping(12.f, 11.9f, 90));
+  assert(!AvatarDropping(12.f, 6.f, 180));
+  puts("PASS: scripted drops and narrow passages keep avatar bodies clear until separation");
+}
+
+void CheckDirectorHint() {
+  MpSearchHintClock clock;
+  const V3 human{12.f, 3.f, -1.f}, moved{57.f, 13.f, -42.f};
+  clock.Tick(1, nullptr, false, true);
+  clock.Tick(1001, &human, true, true);
+  clock.Tick(61000, &human, false, true);
+  assert(clock.hint.phase == MpSearchPhase::Empty);
+  clock.Tick(61001, &human, false, false);
+  assert(clock.hint.phase == MpSearchPhase::Empty);
+  clock.Tick(62001, &human, false, true);
+  assert(clock.hint.phase == MpSearchPhase::Offered && clock.hint.offeredAt == 62001);
+  clock.Reveal(62101, human, 2);
+  assert(clock.hint.phase == MpSearchPhase::Revealed && clock.hint.radius == 14.f);
+  assert(clock.hint.center.x == 15.f && clock.hint.center.y == 3.f && clock.hint.center.z == -5.f);
+  clock.Tick(70001, &moved, false, true);
+  clock.Reveal(70001, moved, 3);
+  assert(clock.hint.center.x == 15.f && clock.hint.center.z == -5.f && clock.hint.floor == 2);
+  clock.Tick(97100, &moved, false, true);
+  assert(clock.hint.phase == MpSearchPhase::Revealed);
+  clock.Tick(97101, &moved, false, true);
+  assert(clock.hint.phase == MpSearchPhase::Empty);
+  clock.Tick(157101, nullptr, false, true);
+  assert(clock.hint.phase == MpSearchPhase::Empty);
+  puts("PASS: director hint offer, reveal, fixed area and expiry");
+}
+
+void CheckAvatarReactions() {
+  assert(AvatarCloseFear(true, 3.f));
+  assert(!AvatarCloseFear(false, 1.f) && !AvatarCloseFear(true, 3.1f));
+  assert(AvatarThreatInView(1.46f, 0.87f) && AvatarThreatInView(2.09f, 0.60f));
+  assert(!AvatarThreatInView(3.1f, 0.60f) && !AvatarThreatInView(1.f, -0.5f));
+  assert(AvatarNearbyMovement(5.9f, 0.1f));
+  assert(!AvatarNearbyMovement(6.1f, 0.1f));
+  assert(!AvatarNearbyMovement(3.f, 0.01f) && !AvatarNearbyMovement(3.f, 2.f));
+  AvatarHealthEdge health;
+  assert(!health.Observe(1000) && health.Observe(850) && !health.Observe(850));
+  assert(!health.Observe(950) && !health.Observe(-1) && !health.Observe(820));
+
+  s_slot[0] = {};
+  WState state{};
+  state.who = 10;
+  state.level = 13;
+  state.avatar = AV_HUMAN;
+  state.ent = 3;
+  state.inst = 5;
+  std::memcpy(state.ident, "AMANDA", sizeof "AMANDA");
+  auto receive = [&] {
+    return OnState(reinterpret_cast<const uint8_t*>(&state), sizeof state, 19, 13, false, 10, AV_HUMAN);
+  };
+  assert(receive());
+  state.ts = 1;
+  state.ident[11] = 1;
+  assert(receive() && !s_slot[0].damageAt);
+  state.ts = 2;
+  state.ident[11] = 2;
+  assert(receive() && s_slot[0].damageAt == NowMs());
+  assert(strcmp(s_slot[0].fr[s_slot[0].head].ident, "AMANDA") == 0);
+  state.ts = 1;
+  state.ident[11] = 1;
+  assert(receive() && s_slot[0].fr[s_slot[0].head].damageSequence == 2);
+  state.ts = 3;
+  state.inst = 6;
+  assert(receive() && !s_slot[0].damageAt);
+  puts("PASS: close visible fear, nearby movement cue and damage notification on one body");
+}
+
+void CheckRemoteHumanStop() {
+  RemoteHumanMotion motion;
+  const V3 position{4.f, 1.f, -2.f};
+  motion.Observe(1000, true, 1.4f, 1.4f, position);
+  assert(motion.moving);
+  motion.Observe(1020, true, 0.14f, 1.0f, position);
+  assert(motion.moving);
+  motion.Observe(1040, true, 0.02f, 0.85f, position);
+  assert(!motion.moving);
+  assert(motion.HoldDuringBlend(1040) && motion.stopPosition.x == 4.f && motion.stopPosition.z == -2.f);
+  motion.Observe(1060, true, 0.14f, 0.52f, position);
+  assert(!motion.moving);
+  assert(motion.HoldDuringBlend(1259) && !motion.HoldDuringBlend(1260));
+  assert(!motion.NeedsIdleCorrection(1439, 0.55f));
+  assert(!motion.NeedsIdleCorrection(1440, 0.22f));
+  assert(motion.NeedsIdleCorrection(1440, 0.55f));
+  motion.idleCorrected = true;
+  assert(!motion.NeedsIdleCorrection(2200, 0.45f));
+  motion.Observe(2210, true, 0.4f, 0.04f, position);
+  assert(!motion.moving);
+  motion.Observe(2220, true, 0.4f, 0.4f, position);
+  assert(motion.moving && !motion.idleCorrected);
+  assert(!motion.HoldDuringBlend(2220));
+  motion.Observe(2240, false, 1.5f, 1.5f, position);
+  assert(!motion.moving);
+  puts("PASS: stationary peer stops walking and can correct residual drift only once");
+}
 void CheckMissionCheckpointTransfer() {
   using namespace MpCheckpoint;
   std::vector<uint8_t> save(kSize, 0x5a);
@@ -209,6 +352,10 @@ void CheckNpcBatch() {
 }
 
 int main() {
+  CheckWorldCatchUp();
+  CheckAvatarPassage();
+  CheckDirectorHint();
+  CheckRemoteHumanStop();
   CheckMissionCheckpointTransfer();
   CheckWorldLifecycle();
   CheckHumanPitch();
@@ -221,9 +368,9 @@ int main() {
   state.avatar = 2;
   state.pos[1] = 1.5f;
   std::vector<uint8_t> bytes(sizeof state);
-  auto check = [&](uint64_t owner, int avatar) {
+  auto check = [&](uint64_t owner, int avatar, int skin = -1) {
     memcpy(bytes.data(), &state, sizeof state);
-    return OnState(bytes.data(), bytes.size(), 19, 13, false, owner, avatar);
+    return OnState(bytes.data(), bytes.size(), 19, 13, false, owner, avatar, skin);
   };
   assert(check(10, 2));
   assert(s_slot[0].fr[s_slot[0].head].pos[1] == 1.5f);
@@ -257,10 +404,33 @@ int main() {
   state.avatar = AV_HUMAN;
   assert(check(10, AV_HUMAN));
   assert(s_slot[0].fr[s_slot[0].head].crouched);
+  assert(s_slot[0].fr[s_slot[0].head].mapFloor == -1);
+  state.ts++;
+  std::strcpy(state.ident, "TAYLOR");
+  state.ident[kMapFloorByte] = char(kMapFloorTag | 2);
+  assert(check(10, AV_HUMAN));
+  assert(s_slot[0].fr[s_slot[0].head].mapFloor == 2);
+  assert(std::strcmp(s_slot[0].fr[s_slot[0].head].ident, "TAYLOR") == 0);
+  state.ident[kMapFloorByte] = 0;
+  state.ts++;
+  std::strcpy(state.ident, "AMANDA");
+  assert(check(10, AV_HUMAN, MP_SKIN_SAMUELS));
+  assert(s_slot[0].fr[s_slot[0].head].campaignSkin == MP_SKIN_SAMUELS);
+  assert(std::strcmp(s_slot[0].fr[s_slot[0].head].ident, "SAMUELS") == 0);
+  state.ts++;
+  state.flags = F_SAMUELS;
+  assert(check(10, AV_HUMAN));
+  assert(s_slot[0].fr[s_slot[0].head].campaignSkin == MP_SKIN_SAMUELS);
+  state.ts++;
+  assert(check(10, AV_HUMAN, MP_SKIN_TAYLOR));
+  assert(s_slot[0].fr[s_slot[0].head].campaignSkin == MP_SKIN_TAYLOR);
+  state.flags = 0;
   state.crouched = 2;
   assert(!check(10, AV_HUMAN));
   state.crouched = 0;
   puts("PASS: crouch posture decodes only on valid human frames");
+  puts("PASS: human floor metadata preserves the name and accepts older frames");
+  puts("PASS: selected campaign skins survive Amanda pose packets and legacy senders");
 
   state.ts = 65;
   state.gazeActive = 1;
@@ -314,6 +484,7 @@ int main() {
   assert(!check(10, 2));
   puts("PASS: NPC identity is reserved to the host NPC stream");
   CheckNpcBatch();
+  CheckAvatarReactions();
 }
 '''
 
@@ -321,6 +492,6 @@ compiler = Path(os.environ.get('CXX', r'C:\msys64\mingw32\bin\g++.exe'))
 env = dict(os.environ, PATH=str(compiler.parent) + os.pathsep + os.environ.get('PATH', ''))
 with tempfile.TemporaryDirectory(prefix='alien-mp-state-test-') as tmp:
     cpp, exe = Path(tmp) / 'test.cpp', Path(tmp) / 'test.exe'
-    cpp.write_text(stubs + wire + look + eye_look + decoder + npc_batch + tests, encoding='utf-8')
+    cpp.write_text(stubs + wire + look + eye_look + alien_attention + remote_motion + decoder + npc_batch + director_hint + tests, encoding='utf-8')
     subprocess.run([str(compiler), '-std=c++17', '-O2', '-static', '-I', str(root), str(cpp), '-o', str(exe)], env=env, check=True)
     subprocess.run([str(exe)], check=True)

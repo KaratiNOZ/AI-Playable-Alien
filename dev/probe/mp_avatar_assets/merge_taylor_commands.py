@@ -20,7 +20,7 @@ def headers(data):
             for offset in read_words(data, *read_words(data, 5, 2))}
 
 
-def merge(original, authored):
+def merge(original, authored, display_ids=None):
     data = bytearray(original)
     original_headers, authored_headers = headers(original), headers(authored)
     root_id, _, _, param_offset, param_count = read_words(original, 0, 5)
@@ -28,7 +28,7 @@ def merge(original, authored):
     authored_root = read_words(authored, authored_headers[root_id], 29)
     original_placements = read_rows(original, original_root, 17, 2)
     authored_placements = read_rows(authored, authored_root, 17, 2)
-    body_id = next(
+    body_id = None if display_ids is not None else next(
         target for _, target in authored_placements if target in authored_headers and
         any(entity == AVATAR for entity, _ in read_rows(authored, read_words(authored, authored_headers[target], 29), 17, 2))
     )
@@ -90,11 +90,13 @@ def merge(original, authored):
             header[index] = 0
         return words(header)
 
-    if DISPLAY in original_headers:
-        raise ValueError("The original already contains the Taylor display")
-    original_headers[DISPLAY] = copy_composite(DISPLAY)
-    renew_placement = body_id not in original_headers
-    original_headers[body_id] = copy_composite(body_id)
+    for display_id in (DISPLAY,) if display_ids is None else display_ids:
+        if display_id in original_headers:
+            raise ValueError(f"The original already contains display {display_id:#x}")
+        original_headers[display_id] = copy_composite(display_id)
+    renew_placement = body_id is not None and body_id not in original_headers
+    if body_id is not None:
+        original_headers[body_id] = copy_composite(body_id)
     if renew_placement:
         added = [(entity, kind) for entity, kind in authored_placements if kind == body_id]
         if len(added) != 1 or added[0][0] in {entity for entity, _ in original_placements}:
@@ -103,7 +105,7 @@ def merge(original, authored):
         original_root[18] += 1
         original_root[28] += 1
         original_headers[root_id] = words(original_root)
-    elif not any(target == body_id for _, target in original_placements):
+    elif body_id is not None and not any(target == body_id for _, target in original_placements):
         raise ValueError("Existing avatar has no root placement")
     index = words(parameters)
     comp_index = words(original_headers[key] for key in sorted(original_headers))

@@ -21,7 +21,7 @@ namespace AlienMod
 
 	// окна мода в ImGui (зовутся внутри кадра ImGui, между NewFrame и Render)
 	void DrawPanel(bool* open);  // «Alien Playable — управление»
-	void DrawHud();              // маленький статус поверх игры (вместо старого окна-оверлея)
+	bool DrawHud();              // true — экран роли полностью перекрывает игру и остальные оверлеи
 	void RequestLobbyIdInput();
 	void CancelLobbyIdInput();
 	bool LobbyIdInputActive();
@@ -59,5 +59,5 @@ namespace AlienMod
 	// шрифты самой игры (DATA/UI.PAK -> FONTS_RU.GFX): TTF в памяти для ImGui (gamefont.cpp); false — не вышло
 	bool GameFontTTF(const char* name, bool bold, std::vector<unsigned char>& out);
 	// основной шрифт и шрифт заголовков (Jixellation, может быть nullptr) — после того как их добавили в атлас
-	void SetFonts(ImFont* body, ImFont* title);
+	void SetFonts(ImFont* body, ImFont* title, ImFont* objective);
 }

@@ -130,8 +130,12 @@ bool MpGameMenuOn();   // gamemenu.cpp: вставлять ли пункт в м
 // в игре по сети играю не человеком и персонажа уже получил — переключиться на Аманду нельзя (B, «вернуть Аманде»)
 bool MpAvatarLocked();
 bool MpAlienGameplay();  // active network match, local player controls the Alien
+size_t MpSearchHumanPeers(uint64_t* ids, size_t capacity);
+bool MpAlienHandoffPending();
 bool MpMatchActive();
 bool MpSessionInProgress();
+int MpLocalCampaignSkin();
+bool MpAtCampaignPlank();
 bool MpSpectating();
 bool MpCanChangeCameraView();
 bool MpDisabled();             // встроенный MP выключен: takeover внешним модом или [mp] enabled=0

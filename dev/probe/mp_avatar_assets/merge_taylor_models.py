@@ -12,6 +12,7 @@ TAYLOR_MODEL = b"..\\CHARACTERS\\TAYLOR_GP\\model0.cs2"
 METADATA_SIZE = 96
 PAK_RECORD_SIZE = 48
 RENDERABLE = struct.Struct("<IIBIIBiB")
+VERTEX_ATTRIBUTE_SIZE = 24
 
 
 def model_bin(data):
@@ -44,19 +45,49 @@ def remap_model(index, indices):
     return indices[index]
 
 
-def merge_model_bin(original, donor):
+def vertex_layouts(data):
+    start = 0
+    for offset in range(0, len(data), VERTEX_ATTRIBUTE_SIZE):
+        if struct.unpack_from("<I", data, offset)[0] == 0xFF:
+            end = offset + VERTEX_ATTRIBUTE_SIZE
+            yield data[start:end]
+            start = end
+    if start != len(data):
+        raise ValueError("Unterminated vertex layout")
+
+
+def engine_layout_key(layout):
+    # Steam's registry normalizes usage 15 to 9 and considers two matching
+    # terminal stream markers equal regardless of their remaining fields.
+    key = bytearray(layout[:-VERTEX_ATTRIBUTE_SIZE])
+    for offset in range(8, len(key), VERTEX_ATTRIBUTE_SIZE):
+        if struct.unpack_from("<I", key, offset)[0] == 15:
+            struct.pack_into("<I", key, offset, 9)
+    return bytes(key)
+
+
+def merge_model_bin(original, donor, model_names=(TAYLOR_MODEL,)):
     old_formats, old_format_count, old_strings, old_records, old_bones = model_bin(original)
     formats, format_count, strings, records, bones = model_bin(donor)
-    taylor_indices = []
+    model_indices = []
+    found = set()
     for index, record in enumerate(records):
         name = struct.unpack_from("<I", record)[0]
-        if strings[name:strings.index(0, name)] == TAYLOR_MODEL:
-            taylor_indices.append(index)
-    if not taylor_indices:
-        raise ValueError("Taylor geometry was not staged")
-    indices = {index: len(old_records) + i for i, index in enumerate(taylor_indices)}
+        model_name = strings[name:strings.index(0, name)]
+        if model_name in model_names:
+            model_indices.append(index)
+            found.add(model_name)
+    if found != set(model_names):
+        raise ValueError(f"Geometry was not staged: {set(model_names) - found!r}")
+    indices = {index: len(old_records) + i for i, index in enumerate(model_indices)}
+    original_layouts = list(vertex_layouts(old_formats))
+    donor_layouts = list(vertex_layouts(formats))
+    layout_indices = {engine_layout_key(layout): index for index, layout in enumerate(original_layouts)}
+    if len(layout_indices) != old_format_count or len(donor_layouts) != format_count:
+        raise ValueError("Native vertex layouts do not match their indices")
+    added_layouts = []
     imported = []
-    for index in taylor_indices:
+    for index in model_indices:
         record = bytearray(records[index])
         for offset in (0, 8):
             struct.pack_into("<I", record, offset, struct.unpack_from("<I", record, offset)[0] + len(old_strings))
@@ -65,13 +96,19 @@ def merge_model_bin(original, donor):
         struct.pack_into("<I", record, 76, struct.unpack_from("<I", record, 76)[0] + len(old_bones))
         for offset in (80, 82, 84):
             value = struct.unpack_from("<H", record, offset)[0]
-            if value != 0xFFFF:
-                if value >= format_count:
-                    raise ValueError("Invalid vertex format index")
-                struct.pack_into("<H", record, offset, value + old_format_count)
+            if value >= format_count:
+                raise ValueError("Invalid vertex format index")
+            layout = donor_layouts[value]
+            key = engine_layout_key(layout)
+            if key not in layout_indices:
+                layout_indices[key] = len(layout_indices)
+                added_layouts.append(layout)
+            struct.pack_into("<H", record, offset, layout_indices[key])
         imported.append(record)
-    header = struct.pack("<4sIII", b"XMDB", len(old_records) + len(imported), 0x00130060, old_format_count + format_count)
-    output = b"".join((header, old_formats, formats, struct.pack("<I", len(old_strings) + len(strings)), old_strings, strings,
+    if len(layout_indices) >= 0x100:
+        raise ValueError("The vertex layout table exceeds the Steam renderer's limit")
+    header = struct.pack("<4sIII", b"XMDB", len(old_records) + len(imported), 0x00130060, len(layout_indices))
+    output = b"".join((header, old_formats, b"".join(added_layouts), struct.pack("<I", len(old_strings) + len(strings)), old_strings, strings,
                        b"".join(old_records), b"".join(imported), struct.pack("<I", len(old_bones) + len(bones)), old_bones, bones))
     return output, indices
 

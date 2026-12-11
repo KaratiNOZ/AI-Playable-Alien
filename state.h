@@ -62,6 +62,7 @@ inline std::atomic<int> camWheel{ 0 };  // колесо мыши, пока ка�
 void CamCfgApply();                     // пересчитать и записать в камеру (под общим замком)
 inline bool ductOn;
 inline std::atomic<bool> g_ductVisibility{ false };  // render-thread shadow lift, only in horizontal duct follow view
+inline std::atomic<bool> g_alienVentView{ false };  // the submitted Alien camera is in the overhead vents
 inline int camCollide = 1;  // столкновения камеры за спиной: 0 выкл, 1 мягкие (физика, 3 луча), 2 строгие (как раньше + навмеш)
 inline addr hkWorld;
 
@@ -265,6 +266,7 @@ inline bool amandaHidden;          // сейчас спрятана (дом за
 inline bool amandaStay;            // пригнулась (вентиляция, укрытие) — не прячем и не водим: телепорт уронил бы её сквозь пол
 inline std::atomic<ms_t> cutsceneRefusedAt{ 0 };  // не дали взять Чужого/НПС: камера игры занята катсценой (HUD)
 bool CamCutsceneActive();
+bool CamAlienFrameReady();
 inline std::atomic<bool> g_wrongGame{ false };  // AI.exe не той сборки — мод не включился (mod_main.cpp)          // camera.cpp: текущая камера — не камера Аманды и не камеры мода (катсцена)
 inline char devPartName[48];
 inline std::atomic<addr> devPartsOf{ 0 };       // отладка: подмодели этого персонажа — в лог                    // отладка: имя подмодели для amodel 3/4
@@ -403,6 +405,8 @@ void CamOffsetKeys();
 bool VentBusy();
 bool VentAmbushActive();
 bool VentAmbushCameraAnchor(V3& point);
+bool VentTraversalAnimationActive();
+bool VentTraversalCameraAnchor(V3& opening);
 bool VentAmbushReady();
 void VentPrepareUnload();
 bool VentAmbushPending();
@@ -412,9 +416,7 @@ bool NavClear(const V3& from, const V3& to);                      // по нав
 bool RayHit(const V3& from, const V3& to, V3& hit);                // Havok-луч: первая точка попадания (поток игры)
 // ---------- actors.cpp ----------
 bool TpMove(addr e, float x, float y, float z);
-#ifdef ALIENMOD_DEV_TOOLS
-bool HoldAmandaHorizontal(addr actor, float x, float z);
-#endif
+bool HoldActorHorizontal(addr actor, float x, float z);
 std::vector<addr> ActiveChars();
 std::string CharName(addr e);
 // ---------- spawn.cpp ----------

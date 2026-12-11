@@ -7,6 +7,7 @@
 #include "game.h"
 #include "interceptor.h"
 #include "state.h"
+#include "mp.h"
 #include "photo_light.h"
 #include "booster_ui.h"
 #include "MinHook.h"
@@ -364,7 +365,7 @@ static std::string SystemFont() {  // для недостающих символ
   }
   return {};
 }
-static std::vector<unsigned char> s_fontBody, s_fontTitle;  // TTF из UI.PAK игры (gamefont.cpp) — живут всё время
+static std::vector<unsigned char> s_fontBody, s_fontTitle, s_fontObjective;  // TTF из UI.PAK игры — живут всё время
 // Из шрифта игры берём только ASCII, «» и кириллицу: остальные знаки в нём пустые или чужие (тестер: «—» не рисуется —
 // двойные пробелы, «·» рисуется как «û»/«й»). Их добирает системный шрифт (merge добавляет только недостающие)
 static const ImWchar kGameRanges[] = { 0x0020, 0x007E, 0x00AB, 0x00AB, 0x00BB, 0x00BB, 0x0400, 0x052F, 0 };
@@ -386,8 +387,12 @@ static void LoadFont(ImGuiIO& io) {
   const std::string sys = SystemFont();
   ImFont* body = nullptr;
   ImFont* title = nullptr;
+  ImFont* objective = nullptr;
   if (AlienMod::GameFontTTF("Isolation_Bold_RU", true, s_fontBody)) body = AddGameFont(io, s_fontBody, 18.f, ranges, sys);
   if (body && AlienMod::GameFontTTF("JixellationRU", false, s_fontTitle)) title = AddGameFont(io, s_fontTitle, 21.f, ranges, sys);
+  if (AlienMod::GameFontTTF("JixellationRU", true, s_fontObjective))
+    objective = AddGameFont(io, s_fontObjective, 24.f, ranges, sys);
+  if (objective) Log("ImGui: objective font loaded (Jixellation Bold)");
   if (body) {
     io.FontDefault = body;
     Log("ImGui: шрифты игры (Isolation%s)", title ? " + Jixellation" : "");
@@ -396,7 +401,7 @@ static void LoadFont(ImGuiIO& io) {
     if (!body) body = io.Fonts->AddFontDefault();
     Log("ImGui: шрифты игры не нашлись (DATA\\UI.PAK) — системный шрифт");
   }
-  AlienMod::SetFonts(body, title);
+  AlienMod::SetFonts(body, title, objective);
 }
 
 static bool InitImGui(IDXGISwapChain* sc) {
@@ -781,20 +786,25 @@ static void Frame(IDXGISwapChain* sc) {
     g_photoPlacement = g_photoPlacementLook = g_photoTransforming = false;
     g_photoPlacementInput = 0;
   }
-  AlienMod::DrawHud();
+  const bool roleOverlay = AlienMod::DrawHud();
   // открытие/закрытие меню — плавно: пока прогресс не догас, окно ещё рисуется (ввод при этом уже у игры)
   const float menuT = BUI::Anim(ImGui::GetID("##menuOpen"), s_show ? 1.f : 0.f, 13.f);
-  if (s_show || menuT > 0.004f) {
+  if (roleOverlay) {
+    s_show = false;
+    AlienMod::SetUiInput(false, false);
+  } else if (s_show || menuT > 0.004f) {
     if (!s_show || !AlienMod::DrawPhotoGizmoBar()) DrawMain(menuT);
     if (s_show) {
       AlienMod::DrawPhotoLightGizmo();
       AlienMod::DrawCursor();
     }
-  } else if (NowMs() - s_initAt < 30000) {
+  } else if (!MpAlienGameplay() && NowMs() - s_initAt < 30000) {
     DrawWatermark();
   }
-  AlienMod::DrawLobbyIdInput();
-  if (lobbyInput && !s_show) AlienMod::DrawCursor();
+  if (!roleOverlay) {
+    AlienMod::DrawLobbyIdInput();
+    if (lobbyInput && !s_show) AlienMod::DrawCursor();
+  }
   ImGui::Render();
   ID3D11Texture2D* bb = nullptr;
   bool drawn = false;

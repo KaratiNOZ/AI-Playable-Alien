@@ -6,11 +6,11 @@ import shutil
 
 from stage_stock_taylor import (
     AVATAR_IDS, CLEAN_TAYLOR_MODEL, NATIVE_SAMUELS_DISPLAY, NATIVE_TAYLOR_DISPLAY,
-    SAMUELS_AVATAR_IDS, add_taylor_glasses, headers, read_rows, read_words, sg, stage,
+    SAMUELS_AVATAR_IDS, add_taylor_glasses, headers, read_rows, read_words, retarget_taylor, sg, stage,
 )
 
 
-EXCLUDED = {"FRONTEND", "BSP_LV426_PT01", "BSP_LV426_PT02"}
+EXCLUDED = {"FRONTEND"}
 COMMANDS = Path("WORLD/COMMANDS.PAK")
 
 
@@ -63,7 +63,7 @@ def stage_maps(game_levels, package_levels, output):
                 }:
                     raise ValueError(f"{level}: incomplete {label} avatar slot")
             if label == "TAYLOR":
-                data = add_taylor_glasses(data, len(ids))
+                data = add_taylor_glasses(retarget_taylor(data, len(ids)), len(ids))
         target = output / level / COMMANDS
         target.parent.mkdir(parents=True)
         target.write_bytes(data)

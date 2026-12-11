@@ -50,21 +50,16 @@ float HumanoidStrideSpeed(HumanoidMotion motion);
 float HumanoidLoopDuration(HumanoidMotion motion);
 // Left lower/upper lid, then right lower/upper lid, in bone-local space.
 using BlinkPose = std::array<ReplayPose::Bone, 4>;
-enum class FaceExpression { Curious, Friendly, Startled, Concerned, Attentive, Count };
+enum class FaceExpression { Curious, Friendly, Startled, Concerned, Attentive, Impact, Count };
 struct FaceJoint { int source; const char* name; };
-inline constexpr std::array<FaceJoint, 33> FaceJoints{{
-  {43, "BottomTeethBase"}, {45, "Jaw"}, {46, "JawShift"}, {47, "JawRotate"},
-  {48, "JawTip"}, {49, "Tongue_1"},
-  {50, "LeftLowerLip3"}, {51, "LeftMouthCorner"}, {52, "LeftOuterLowerLip2"},
-  {53, "LeftOuterLowerLip4"}, {54, "LeftOuterMouthCorner"}, {55, "LeftOuterUpperLip2"},
-  {56, "LeftOuterUpperLip4"}, {57, "LeftUpperBrow2"}, {58, "LeftUpperBrow5"}, {59, "LeftUpperLip3"},
-  {60, "LowerChin"}, {61, "MidLowerLip"}, {62, "MidUpperLip"},
-  {63, "RightLowerLip3"}, {64, "RightMouthCorner"}, {65, "RightOuterLowerLip2"},
-  {66, "RightOuterLowerLip4"}, {67, "RightOuterMouthCorner"}, {68, "RightOuterUpperLip2"},
-  {69, "RightOuterUpperLip4"}, {70, "RightUpperBrow2"}, {71, "RightUpperBrow5"}, {72, "RightUpperLip3"},
+inline constexpr std::array<FaceJoint, 8> FaceJoints{{
+  {57, "LeftUpperBrow2"}, {58, "LeftUpperBrow5"}, {70, "RightUpperBrow2"}, {71, "RightUpperBrow5"},
   {74, "LeftBottomLidNew"}, {77, "LeftTopLidNew"}, {78, "RightBottomLidNew"}, {81, "RightTopLidNew"},
 }};
 using ExpressionPose = std::array<ReplayPose::Bone, FaceJoints.size()>;
+#ifdef ALIENMOD_DEV_TOOLS
+enum class FacePreview { Automatic, Neutral, Normal, Happy, Sad, Angry, Scared, Suspect, WideEyed, Injured, Impact, Count };
+#endif
 constexpr int OppositeBrowTrack(int source) {
   int opposite = -1;
   switch (source) {
@@ -81,6 +76,10 @@ struct FaceClips {
   BlinkPose blink{};
   std::array<ExpressionPose, size_t(FaceExpression::Count)> expressions{};
   std::array<bool, size_t(FaceExpression::Count)> expressionReady{};
+#ifdef ALIENMOD_DEV_TOOLS
+  std::array<ExpressionPose, size_t(FacePreview::Count)> preview{};
+  std::array<bool, size_t(FacePreview::Count)> previewReady{};
+#endif
 };
 bool LoadHumanoidFace(bool samuels, FaceClips& clips);
 constexpr int HandIdleJointsPerSide = 16;

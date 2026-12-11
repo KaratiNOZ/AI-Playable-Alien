@@ -59,6 +59,9 @@ def merge(original, staged, output):
     (_, meta), (_, remap), (_, code) = [read_pak(staged / file) for file in FILES]
     if len(meta) <= len(base_meta) or len(base_remap) != len(base_meta) or len(remap) != len(meta):
         raise ValueError("Unexpected shader metadata and remap counts")
+    if any(original_record[20:32] != staged_record[20:32]
+           for (original_record, _), (staged_record, _) in zip(base_meta, meta)):
+        raise ValueError("Original shader slot identifiers differ")
     stage_outputs = list(stages(base_code))
     stage_inputs = list(stages(code))
     bytecode_indices = [{data: i for i, (_, data) in enumerate(entries)} for entries in stage_outputs]

@@ -2,6 +2,7 @@
 // Источник: alien.js (вентиляция) + hot.js §10 (задержка ветки), ventCancel, bs2 (навигация за кулисами v2).
 #include "game.h"
 #include "interceptor.h"
+#include "mp.h"
 #include "state.h"
 #include <algorithm>
 #include <atomic>
@@ -53,6 +54,26 @@ static void SetAmbush(bool on) {
 void VentPrepareUnload() { s_ambushUnloading = true; SetAmbush(false); }
 bool VentAmbushPending() { return s_ambushManager != 0 || s_ambushSweepActor != 0; }
 
+struct TraversalOpening {
+  addr actor = 0;
+  V3 position{};
+};
+static TraversalOpening s_entryOpening, s_exitOpening;
+
+static void RememberTraversalOpening(TraversalOpening& shot, addr entry) {
+  if (!entry || !npc) return;
+  V3 at{};
+  bool found = false;
+  if (Safe([&] {
+        const addr position = rp(entry + 0x28);
+        if (position) {
+          at = rv3(position);
+          found = true;
+        }
+      }) && found && std::isfinite(at.x) && std::isfinite(at.y) && std::isfinite(at.z))
+    shot = {npc, at};
+}
+
 // менеджер вентиляций: +8 массив (шаг 0x30, +0x28 -> позиция), +0xC число
 static void NearestVent(addr mgr, addr ref, int& best, float& bd) {
   best = -1;
@@ -81,7 +102,10 @@ static void OnVentPickLeave(Invocation& inv) {
   int reason = int(inv.arg[0]), best;
   float bd;
   NearestVent(mgr, npc, best, bd);
-  if (best < 0) return;
+  if (best < 0) {
+    RememberTraversalOpening(s_entryOpening, orig);
+    return;
+  }
   addr entry = rp(mgr + 8) + addr(best) * 0x30;
   if (orig && orig != entry) {  // игра выбрала свою — оставляем, если она почти так же близко (её выбор учитывает путь)
     float od = 1e9f;
@@ -89,10 +113,14 @@ static void OnVentPickLeave(Invocation& inv) {
       const V3 v = rv3(rp(orig + 0x28)), a = rv3(npc + 0x70);
       od = std::hypot(v.x - a.x, v.z - a.z) + std::fabs(v.y - a.y) * 0.7f;
     });
-    if (od <= bd + 3.f) return;
+    if (od <= bd + 3.f) {
+      RememberTraversalOpening(s_entryOpening, orig);
+      return;
+    }
   }
   if (reason >= 0 && reason < 2) Safe([&] { wr<int32_t>(mgr + 0x40 + reason * 4, best); });
   inv.replaceRet(entry);
+  RememberTraversalOpening(s_entryOpening, entry);
   if (best != vent.pickLast || now - vent.pickAt > 5000) {
     vent.pickLast = best;
     vent.pickAt = now;
@@ -148,6 +176,34 @@ static bool VentMgr(addr& mgr, addr& arr, uint32_t& cnt) {
   cnt = 0;
   return npc && Safe([&] { mgr = rp(rp(npc + 0x34f0) + 0x24), arr = rp(mgr + 8), cnt = rd<uint32_t>(mgr + 0xc); }) && mgr &&
          arr && cnt <= 4096;
+}
+
+bool VentTraversalAnimationActive() {
+  if (!npc) return false;
+  bool traversing = false;
+  return Safe([&] {
+        const addr action = rp(npc + 0x36c);
+        // AT_ENTER_EXIT_VENT. Walking or moving backstage to the hatch uses other actions.
+        traversing = action && rd<uint8_t>(action + 0x1a) == 36;
+      }) && traversing;
+}
+
+bool VentTraversalCameraAnchor(V3& opening) {
+  const bool leaving = vent.comeAt || s_exitMode != EXIT_NONE;
+  if (!leaving && !vent.goUntil && !vent.stay && !alienBackstage && !ForcedRetreatActive()) return false;
+  const TraversalOpening& shot = leaving ? s_exitOpening : s_entryOpening;
+  if (shot.actor == npc) {
+    opening = shot.position;
+    return true;
+  }
+  addr manager, entries;
+  uint32_t count;
+  if (!VentMgr(manager, entries, count)) return false;
+  int nearest = -1;
+  float distance = 0.f;
+  return Safe([&] { NearestVent(manager, npc, nearest, distance); }) &&
+         nearest >= 0 && VentPos(entries, uint32_t(nearest), opening) &&
+         std::isfinite(opening.x) && std::isfinite(opening.y) && std::isfinite(opening.z);
 }
 
 static void StartAmbush() {
@@ -363,6 +419,7 @@ static void OnVentPickExitLeave(Invocation& inv) {
   const int v = s_exitVent;
   if (v < 0) {
     if (inv.retval() == 0) s_gameRefused = true;  // игра не нашла — ExitTick выберет сам
+    else RememberTraversalOpening(s_exitOpening, inv.retval());
     return;
   }
   const addr mgr = inv.ecx;
@@ -372,6 +429,7 @@ static void OnVentPickExitLeave(Invocation& inv) {
   const int reason = int(inv.arg[0]);
   if (reason >= 0 && reason < 2) wr<int32_t>(mgr + 0x48 + reason * 4, v);  // слот менеджера — как при уходе
   inv.replaceRet(entry);
+  RememberTraversalOpening(s_exitOpening, entry);
   const ms_t now = NowMs();
   if (v != vent.pickLast || now - vent.pickAt > 5000) {
     vent.pickLast = v;
@@ -393,6 +451,7 @@ static void ComeStart(int mode, bool retry) {
   vent.stay = false;
   s_exitAt = t;
   s_gameRefused = false;
+  s_exitOpening = {};
   if (!retry) {
     s_exitMode = mode;
     s_exitTried.clear();
@@ -425,6 +484,7 @@ void ActVentGo() {
   ms_t t = NowMs();
   autoOutPending = false;
   ExitEnd();
+  s_entryOpening = {};
   vent.keyAt = t;
   vent.goUntil = t + 10000;
   vent.comeUntil = 0;
@@ -481,6 +541,7 @@ void ExitReset() {  // смена уровня / новый Чужой
   g_forcedRetreat = false;
   g_forceRetreatRequested = false;
   ExitEnd();
+  s_entryOpening = s_exitOpening = {};
   s_exitTried.clear();
   vent.comeAt = vent.comeEnd = 0;
 }
@@ -499,9 +560,10 @@ void ActVentSmart() {
 
 static void VentTick() {
   ms_t t = NowMs();
+  const bool mapOpen = GameMenuMapActive() && MpAlienGameplay();
   static bool ambushWasDown = false;
   const bool ambushDown = AlienKeyK(K_AMBUSH);
-  const bool ambushPressed = ambushDown && !ambushWasDown;
+  const bool ambushPressed = !mapOpen && ambushDown && !ambushWasDown;
   ambushWasDown = ambushDown;
   const bool canAmbush = !s_ambushUnloading && npc && camMode && !hugger && aiMode == 0 && vent.stay && alienBackstage &&
       !VentBusy() && !ExitBusy() && !ForcedRetreatActive();
@@ -511,11 +573,11 @@ static void VentTick() {
   // отменяет выход и не запускает его заново (раньше удержание E гоняло «выход — отмена» по кругу)
   static bool s_e = false, s_q = false;
   const bool e = AlienKeyK(K_VENT), q = AlienKeyK(K_VENT_AMANDA);
-  const bool k1 = e && !s_e, k2 = q && !s_q;
+  const bool k1 = !mapOpen && e && !s_e, k2 = !mapOpen && q && !s_q;
   s_e = e, s_q = q;
   if (!ForcedRetreatActive() && VentBusy() && t - vent.keyAt >= 400) {
     // отмена: уход в вентиляцию — любой клавишей движения или E/Q; выход — только E/Q, чтобы WASD его не сбивали
-    const bool mv = vent.goUntil > t && MoveKeys();
+    const bool mv = !mapOpen && vent.goUntil > t && MoveKeys();
     if (mv || k1 || k2) CancelVent(mv ? "move" : "key");
   } else if (!ForcedRetreatActive() && !VentBusy() && t - vent.keyAt > 300) {
     if (k1) ActVentSmart();
@@ -555,7 +617,10 @@ static float BsViewYaw() {  // куда смотрит камера: за спи
   if (player) Safe([&] { y = rf(player + 0x174); });
   return y;
 }
-static bool BackstageControl() { return npc && vent.stay && aiMode == 0 && !VentBusy() && !VentAmbushActive() && !VentAmbushPending() && !ForcedRetreatActive() && !photo.on && !hugger; }
+static bool BackstageControl() {
+  return npc && vent.stay && aiMode == 0 && !VentBusy() && !VentAmbushActive() && !VentAmbushPending() &&
+         !ForcedRetreatActive() && !photo.on && !hugger && !(GameMenuMapActive() && MpAlienGameplay());
+}
 
 static ms_t s_bsLast = 0, s_bsLogAt = 0;
 static int s_bsViaBody = -1;

@@ -6,6 +6,7 @@
 #include "interceptor.h"
 #include "resolve.h"
 #include "state.h"
+#include "mp.h"
 
 static constexpr unsigned kPausePrimaryHeld = 1;
 static constexpr unsigned kPausePrimaryPressed = 2;
@@ -23,11 +24,16 @@ static void OnPauseMenuMouse(Invocation& inv) {
 
 // Esc, клавиша меню (Delete, её можно сменить) и Insert, F12 (скриншот Steam) и Print Screen до игры доходят всегда
 static bool PassKey(uint32_t vk) {
-  return vk == VK_ESCAPE || vk == uint32_t(g_keys[K_MENU].load()) || vk == VK_INSERT || vk == VK_F12 || vk == VK_SNAPSHOT;
+  return vk == VK_ESCAPE || vk == uint32_t(g_keys[K_MENU].load()) || vk == VK_INSERT || vk == VK_F12 || vk == VK_SNAPSHOT ||
+         (vk == VK_TAB && MpAlienGameplay());
 }
 
 // камера у Чужого или фоторежим — ввод не для Аманды (после Esc — снова для неё, см. EscTick в control.cpp)
-static bool Blocking() { return !g_mpPauseMenuOpen && ((camMode != 0 && !g_amandaInput && !g_pausePass) || g_photoOn); }
+static bool Blocking() {
+  return !g_mpPauseMenuOpen && !(GameMenuMapActive() && MpAlienGameplay()) &&
+         ((camMode != 0 && !g_amandaInput && !g_pausePass) ||
+                              MpAlienHandoffPending() || g_photoOn);
+}
 bool GameInputBlocked() { return Blocking(); }
 static bool PauseMenuKey(uint32_t vk) {
   return vk != VK_ESCAPE && (PassKey(vk) || vk == VK_RETURN || vk == VK_BACK || (vk >= VK_LEFT && vk <= VK_DOWN));
@@ -100,6 +106,11 @@ static void OnGetRawInputDataLeave(Invocation& inv) {  // (hRawInput, uiCommand,
     }
     wr<uint32_t>(body + 4, 0);  // usButtonFlags/usButtonData
     wr<uint32_t>(body + 8, 0);  // ulRawButtons
+    if (!g_uiMenuShown && MpAlienHandoffPending()) {
+      wr<int32_t>(body + 12, 0);
+      wr<int32_t>(body + 16, 0);
+      return;
+    }
     if (g_photoOn && !g_uiMenuShown && !(rd<uint16_t>(body) & MOUSE_MOVE_ABSOLUTE)) {  // фоторежим: движение мыши — нашей камере
       photoMouseDX += rd<int32_t>(body + 12);
       photoMouseDY += rd<int32_t>(body + 16);

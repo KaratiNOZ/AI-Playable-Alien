@@ -192,7 +192,7 @@ struct Snap {
   int cam = 0, ai = 0, fmode = 3;
   bool strafe = true, follow = false, autoOut = true;
   const char* strafePause = nullptr;  // строковый литерал из control.cpp
-  bool ventGo = false, ventCome = false, ventStay = false, duct = false, locked = false, f1menu = false;
+  bool ventGo = false, ventCome = false, ventStay = false, ventHidden = false, duct = false, locked = false, f1menu = false;
   bool ventAmbush = false, ventAmbushReady = false;
   bool ventFail = false;
   bool moving = false, attacking = false;  // для обучения
@@ -276,6 +276,7 @@ static void SnapTick() {  // под общим замком (планировщ�
   s.ventGo = vent.goUntil > now;
   s.ventCome = vent.comeUntil > now;
   s.ventStay = vent.stay || (alienBackstage && vent.comeUntil <= now);
+  s.ventHidden = vent.stay || alienBackstage;
   s.ventAmbush = VentAmbushActive();
   s.ventAmbushReady = VentAmbushReady();
   s.duct = ductOn;
@@ -300,6 +301,9 @@ static void SnapTick() {  // под общим замком (планировщ�
   s.photoGear = photoGear.load();
   s.photoFollow = photoFollow.load();
   s.photoToast = PhotoToast();
+#ifdef ALIENMOD_DEV_TOOLS
+  if (s.photoToast.empty()) s.photoToast = PupFacePreviewToast();
+#endif
   s.photoPos = photo.pos;
   s.photoYawLive = photo.yaw;
   s.photoPitchLive = photo.pitch;
@@ -376,7 +380,7 @@ static void SnapTick() {  // под общим замком (планировщ�
   if (s.ventStay) s.backstage = Utf8(OverlayGet(1));
   if (s.f1menu) s.f1text = Utf8(OverlayGet(2));
   // карта вентиляции — пока Чужой за кулисами
-  if (npc && (s.ventStay || s.ventCome || s.ventGo)) {
+  if (npc && (s.ventHidden || s.ventCome || s.ventGo)) {
     Radar& r = s.radar;
     r.on = Safe([&] {
       r.alien = rv3(npc + 0x70);
@@ -747,11 +751,9 @@ static std::string SpawnName(const SpawnInfo& sp, size_t i) {
 }
 
 // ---- карта вентиляции: сверху — куда смотрит камера, радиус 25 м ----
-static void DrawRadar(const Radar& r) {
-  const float size = 220.f, R = size * 0.5f, meters = 25.f, k = R / meters;
-  ImVec2 o = ImGui::GetCursorScreenPos();
-  ImGui::Dummy(ImVec2(size, size));
-  ImDrawList* dl = ImGui::GetWindowDrawList();
+static void DrawRadar(const Radar& r, ImDrawList* dl, ImVec2 o, float size, bool ventsOnly,
+                      const MpSearchHint& hint = {}) {
+  const float R = size * 0.5f, meters = 25.f, k = R / meters;
   const ImVec2 c(o.x + R, o.y + R);
   const float fx = std::sin(r.view), fz = std::cos(r.view), rx = std::cos(r.view), rz = -std::sin(r.view);
   auto map = [&](const V3& p, bool clamp, bool* inside) {
@@ -765,8 +767,35 @@ static void DrawRadar(const Radar& r) {
   dl->AddCircleFilled(c, R, IM_COL32(10, 14, 12, 170), 48);
   dl->AddCircle(c, R, IM_COL32(120, 200, 140, 160), 48, 1.5f);
   dl->AddCircle(c, R * 0.4f, IM_COL32(120, 200, 140, 60), 32);  // 10 м
+  if (hint.phase == MpSearchPhase::Revealed) {
+    constexpr ImU32 color = IM_COL32(245, 196, 93, 230);
+    constexpr int segments = 64;
+    constexpr float tau = 6.28318530718f;
+    bool inside = false;
+    const ImVec2 area = map(hint.center, false, &inside);
+    const float radius = hint.radius * k;
+    const auto point = [&](int step) {
+      const float angle = tau * step / segments;
+      return ImVec2(area.x + radius * std::cos(angle), area.y + radius * std::sin(angle));
+    };
+    const auto onRadar = [&](ImVec2 p) { return std::hypot(p.x - c.x, p.y - c.y) <= R - 2.f; };
+    ImVec2 previous = point(0);
+    for (int step = 1; step <= segments; ++step) {
+      const ImVec2 next = point(step);
+      if (onRadar(previous) && onRadar(next)) dl->AddLine(previous, next, color, 2.f);
+      previous = next;
+    }
+    if (!inside) {
+      const ImVec2 edge = map(hint.center, true, nullptr);
+      const float dx = edge.x - c.x, dy = edge.y - c.y, len = std::hypot(dx, dy);
+      const ImVec2 forward(dx / len, dy / len);
+      const ImVec2 base(edge.x - 12.f * forward.x, edge.y - 12.f * forward.y);
+      dl->AddTriangleFilled(edge, ImVec2(base.x + 6.f * forward.y, base.y - 6.f * forward.x),
+                            ImVec2(base.x - 6.f * forward.y, base.y + 6.f * forward.x), color);
+    }
+  }
   // след — где Чужой уже прополз
-  for (size_t i = 1; i < r.trail.size(); i++) {
+  for (size_t i = 1; !ventsOnly && i < r.trail.size(); i++) {
     bool a, b;
     ImVec2 p0 = map(r.trail[i - 1], false, &a), p1 = map(r.trail[i], false, &b);
     if (a && b) dl->AddLine(p0, p1, IM_COL32(255, 150, 40, 200), 2.f);
@@ -774,17 +803,24 @@ static void DrawRadar(const Radar& r) {
   // вентиляции: яркие — на его высоте, тусклые — на других этажах, зелёная — через неё он выйдет по E
   for (size_t i = 0; i < r.vents.size(); i++) {
     bool in;
-    ImVec2 p = map(r.vents[i], false, &in);
-    if (!in) continue;
+    const bool exit = int(i) == r.exitVent;
+    ImVec2 p = map(r.vents[i], ventsOnly && exit, &in);
+    if (!in && !(ventsOnly && exit)) continue;
     const bool sameFloor = std::fabs(r.vents[i].y - r.alien.y) < 3.f;
     dl->AddCircleFilled(p, 4.f, sameFloor ? IM_COL32(200, 220, 255, 230) : IM_COL32(120, 130, 150, 120));
-    if (int(i) == r.exitVent) dl->AddCircle(p, 8.f, IM_COL32(80, 255, 110, 255), 16, 2.f);
+    if (exit) dl->AddCircle(p, 8.f, IM_COL32(80, 255, 110, 255), 16, 2.f);
   }
   // Аманда (на краю, если далеко)
-  dl->AddCircleFilled(map(r.amanda, true, nullptr), 5.f, IM_COL32(80, 170, 255, 255));
+  if (!ventsOnly) dl->AddCircleFilled(map(r.amanda, true, nullptr), 5.f, IM_COL32(80, 170, 255, 255));
   // Чужой в центре, нос — вперёд по камере
   dl->AddTriangleFilled(ImVec2(c.x, c.y - 9), ImVec2(c.x - 6, c.y + 6), ImVec2(c.x + 6, c.y + 6), IM_COL32(255, 80, 80, 255));
-  dl->AddText(ImVec2(o.x + 4, o.y + 2), IM_COL32(200, 230, 210, 220), TR("25 м", "25 m"));
+  if (!ventsOnly) dl->AddText(ImVec2(o.x + 4, o.y + 2), IM_COL32(200, 230, 210, 220), TR("25 м", "25 m"));
+}
+static void DrawRadar(const Radar& r) {
+  constexpr float size = 220.f;
+  const ImVec2 origin = ImGui::GetCursorScreenPos();
+  ImGui::Dummy(ImVec2(size, size));
+  DrawRadar(r, ImGui::GetWindowDrawList(), origin, size, false);
 }
 static void RadarLegend() {
   ImGui::TextColored(ImVec4(1.f, 0.6f, 0.15f, 1.f), "%s", TR("— след", "— trail"));
@@ -801,7 +837,12 @@ namespace AlienMod {
 // ============================ шрифты игры ============================
 // основной — Isolation (как в меню игры), заголовки — Jixellation (терминалы Seegson); оба из UI.PAK (gamefont.cpp)
 static ImFont* s_titleFont = nullptr;
-void SetFonts(ImFont* body, ImFont* title) { s_titleFont = title, BUI::SetFonts(body, title); }
+static ImFont* s_objectiveFont = nullptr;
+void SetFonts(ImFont* body, ImFont* title, ImFont* objective) {
+  s_titleFont = title;
+  s_objectiveFont = objective;
+  BUI::SetFonts(body, title);
+}
 static void TitleText(const ImVec4& col, const char* t) {
   if (s_titleFont) ImGui::PushFont(s_titleFont);
   ImGui::TextColored(col, "%s", t);
@@ -1249,13 +1290,49 @@ void DrawLobbyIdInput() {
   ImGui::EndPopup();
 }
 
-void DrawHud() {
+bool DrawHud() {
   CaptureTick();
   HudKeys();
+  const bool alienHandoff = !g_mpPauseMenuOpen && MpAlienHandoffPending();
+  static bool covered = false;
+  if (alienHandoff != covered) {
+    covered = alienHandoff;
+    Log("mp alien handoff: gameplay cover %s", covered ? "on" : "off");
+  }
+  if (alienHandoff) {
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const char* text = TR("Ожидание Чужого…", "Waiting for the Alien…");
+    ImFont* font = s_objectiveFont ? s_objectiveFont : ImGui::GetFont();
+    const float px = font->FontSize;
+    const ImVec2 label = font->CalcTextSizeA(px, size.x, 0.f, text);
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(0, 0, 0, 255));
+    draw->AddText(font, px, ImVec2((size.x - label.x) * .5f, (size.y - label.y) * .5f), IM_COL32(220, 220, 220, 255), text);
+    return true;
+  }
   Snap s = GetSnap();
   CamSaveTick(s);
+  const bool networkAlien = MpAlienGameplay();
+  const bool showVentMap = networkAlien && !g_mpPauseMenuOpen && !GameMenuMapActive() && g_alienVentView.load();
+  static bool ventMapShown = false;
+  if (showVentMap != ventMapShown) {
+    ventMapShown = showVentMap;
+    Log("mp alien HUD: vent map %s", showVentMap ? "on" : "off");
+  }
+  if (showVentMap) {
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const float diameter = std::min(size.x, size.y) * 0.58f;
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(ImVec2(0, 0), size, IM_COL32(0, 0, 0, 255));
+    if (s.radar.on)
+      DrawRadar(s.radar, draw, ImVec2((size.x - diameter) * .5f, (size.y - diameter) * .5f), diameter, true,
+                PupAlienSearchHint());
+    return true;
+  }
+  if (networkAlien) return false;
+  const bool network = MpSessionInProgress();
   DrawPhotoFrame(s);  // каше / сетка / отметка фокуса — и при скрытом HUD мода
-  if (GameStalled()) return;  // меню паузы / загрузка: ничего поверх (тестер: статус и карта закрывали меню паузы)
+  if (GameStalled()) return false;
   if (ReplayRecording() && !g_uiMenuShown) {
     ImDrawList* draw = ImGui::GetForegroundDrawList();
     const char* label = TR("Запись повтора", "Recording replay");
@@ -1265,7 +1342,7 @@ void DrawHud() {
     draw->AddCircleFilled(ImVec2(x + 12.f, 29.f), 4.f, IM_COL32(240, 108, 95, 255));
     draw->AddText(ImVec2(x + 23.f, 21.f), IM_COL32(239, 241, 243, 255), label);
   }
-  if (s.photoOn && !s.photoToast.empty()) {  // фоторежим: короткая подпись после Tab / PgUp / PgDn / T (1.5 с)
+  if (!s.photoToast.empty()) {
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const ImVec2 ts = ImGui::CalcTextSize(s.photoToast.c_str());
@@ -1273,9 +1350,9 @@ void DrawHud() {
     dl->AddRectFilled(p0, p1, IM_COL32(10, 12, 14, 170), 4.f);
     dl->AddText(ImVec2(p0.x + 10, p0.y + 4), IM_COL32(255, 214, 150, 235), s.photoToast.c_str());
   }
-  if (s_cfg.hud) DrawTutorial(s);
+  if (s_cfg.hud && !network) DrawTutorial(s);
   const HudCfg& c = s_cfg;
-  if (s.photoOn) return;  // в кадре фоторежима — ничего лишнего
+  if (s.photoOn) return false;  // в кадре фоторежима — ничего лишнего
   if (c.interactions && s.inspectionHint && !g_uiMenuShown) {
     // Стиль нативного промпта (FFDec: PICKUPOVERLAY.GFX, SetIsActive/mcSpinnerProgressMeter):
     // тёмная плашка #1f1f1f без скругления, текст 0xFFFFFF (неактивный — 0x888888), клавиша-глиф
@@ -1362,14 +1439,16 @@ void DrawHud() {
     dl->AddRectFilled(p0, p1, IM_COL32(31, 31, 31, 210));
     dl->AddText(ImVec2(p0.x + 12, p0.y + 5), IM_COL32(255, 214, 150, 235), text.c_str());
   }
-  if (!c.hud) return;
+  if (!c.hud) return false;
   DrawAlienHud(s);        // за Чужого — свой HUD внизу по центру
   const SpawnInfo& sp = s.spawn;
-  const bool showStatus = s.level && c.status, showDetails = s.level && s.hasNpc && c.details, showHints = c.hints;
-  const bool showRadar = c.radar && s.radar.on, showSpawn = c.spawn && s.level && (sp.recent || !sp.msg.empty());
+  const bool showStatus = !network && s.level && c.status, showDetails = !network && s.level && s.hasNpc && c.details;
+  const bool showHints = !network && c.hints;
+  const bool showRadar = !network && c.radar && s.radar.on, showSpawn = c.spawn && s.level && (sp.recent || !sp.msg.empty());
   const bool showF1 = c.spawn && !s.f1text.empty();
-  const bool showTarget = c.target && s.hasNpc && s.cam != 0 && !s.ventStay && !s.target.empty();
-  if (!showStatus && !showDetails && !showHints && !showRadar && !showSpawn && !showF1 && !showTarget && !s.ventFail) return;
+  const bool showTarget = !network && c.target && s.hasNpc && s.cam != 0 && !s.ventStay && !s.target.empty();
+  const bool showVentFailure = !network && s.ventFail;
+  if (!showStatus && !showDetails && !showHints && !showRadar && !showSpawn && !showF1 && !showTarget && !showVentFailure) return false;
   // угол экрана — из настроек
   const ImVec2 ds = ImGui::GetIO().DisplaySize;
   const bool right = c.corner & 1, top = c.corner >= 2;
@@ -1407,7 +1486,7 @@ void DrawHud() {
       Block();
       DrawContextHints(s);
     }
-    if (s.ventFail) {
+    if (showVentFailure) {
       Block();
       ImGui::TextColored(kWarnCol, "%s", TR("Не вылез: три ближайшие вентиляции не выпустили Чужого.",
                                             "Did not come out: the three nearest vents did not let the Alien out."));
@@ -1443,6 +1522,7 @@ void DrawHud() {
     DrawCrt();
   }
   ImGui::End();
+  return false;
 }
 
 // ---- меню (booster_ui: оформление друга, палитра терминала Seegson) ----
@@ -2064,8 +2144,10 @@ static void PageVents(const Snap& s) {
   const BUI::Palette& pal = BUI::P();
   const bool busy = s.ventGo || s.ventCome;
   (void)lvl, (void)alien, (void)pal, (void)busy;
-  const std::string now = s.duct ? std::string(VentName(s)) + TR("  (в шахте)", "  (in a duct)") : std::string(VentName(s));
-  BUI::Row(TR("Сейчас", "Now"), now.c_str());
+  if (!MpSessionInProgress()) {
+    const std::string now = s.duct ? std::string(VentName(s)) + TR("  (в шахте)", "  (in a duct)") : std::string(VentName(s));
+    BUI::Row(TR("Сейчас", "Now"), now.c_str());
+  }
   const char* smart = busy ? Lbl(TR("Отменить", "Cancel"), K_VENT, "v1")
                            : s.ventStay ? Lbl(TR("Выйти здесь", "Come out here"), K_VENT, "v1") : Lbl(TR("Уйти в вентиляцию", "Go into a vent"), K_VENT, "v1");
   const float w2 = RowW(2);
@@ -2091,7 +2173,7 @@ static void PageVents(const Snap& s) {
   bool autoOut = s.autoOut;
   if (BUI::Toggle(TR("Сразу выводить Чужого после загрузки уровня###ao", "Bring the Alien out right after a level loads###ao"), &autoOut))
     Push(C_AUTOOUT, autoOut ? 1 : 0);
-  if (!s.backstage.empty()) BUI::TextDim("%s", s.backstage.c_str());
+  if (!MpSessionInProgress() && !s.backstage.empty()) BUI::TextDim("%s", s.backstage.c_str());
 }
 
 static void PageAi(const Snap& s) {
@@ -2513,7 +2595,7 @@ static void MpBodies(const MpSnap& m) {
     BUI::TextCol(r.body.empty() ? pal.warning : pal.text, "%s", b);
     char d[160];
     snprintf(d, sizeof d, TR("%s%s%.1f м, %d пак/с, %s%s", "%s%s%.1f m, %d pk/s, %s%s"), r.attacking ? TR("бьёт! ", "attacking! ") : "",
-             r.hidden ? TR("в вентиляции, ", "in the vents, ") : "",
+             r.hidden && (r.avatar != AV_ALIEN || !MpSessionInProgress()) ? TR("в вентиляции, ", "in the vents, ") : "",
              double(r.dist < 0 ? 0.f : r.dist), r.fps, r.pose ? TR("поза передаётся", "pose synced") : TR("без позы", "no pose"),
              r.ageMs > 1000 ? TR(", молчит", ", silent") : "");
     BUI::Hint("%s", d);

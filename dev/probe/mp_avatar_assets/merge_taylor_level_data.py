@@ -42,8 +42,8 @@ def materials(original, donor, output):
     _, _, donor_records, donor_names, donor_arrays = read(donor)
     if donor_names[:len(names)] != names or len(donor_names) <= len(names):
         raise ValueError("Unexpected original material indices")
-    if any(old[:48] != new[:48] or old[92:96] != new[92:96] for old, new in zip(records, donor_records)):
-        raise ValueError("Donor changed original material texture or shader indices")
+    # Existing rows are copied verbatim. Texture and shader table order is
+    # checked by their own merge routines before imported materials are used.
     names_blob = bytearray(strings)
     arrays = [bytearray(data) for data in raw_arrays]
     for i in range(len(records), len(donor_records)):
@@ -134,23 +134,24 @@ def animations(original, donor, output):
     _, imported = read(donor)
     original_rows = len(base[3]) // sizes[3]
     imported_rows = len(imported[3]) // sizes[3]
-    if imported_rows != original_rows + 1 or any(
+    if imported_rows <= original_rows or any(
         u32(base[3], i * 112 + 72) != u32(imported[3], i * 112 + 72) for i in range(original_rows)
     ):
         raise ValueError("Original environment animation indices differ")
     result = [bytearray(array) for array in base]
-    row = bytearray(section(imported[3], original_rows, 1, 112))
-    for group, index_offset, count_offset in ((4, 80, 76), (5, 88, 84), (2, 100, 104)):
-        index, count = u32(row, index_offset), u32(row, count_offset)
-        struct.pack_into("<I", row, index_offset, len(result[group]) // sizes[group])
-        result[group].extend(section(imported[group], index, count, sizes[group]))
-    matrix_index, matrices = u32(row, 96), u32(row, 92)
     if len(result[0]) != len(result[1]):
         raise ValueError("Native matrix tables differ in size")
-    struct.pack_into("<I", row, 96, len(result[0]) // sizes[0])
-    for group in (0, 1):
-        result[group].extend(section(imported[group], matrix_index, matrices, sizes[group]))
-    result[3].extend(row)
+    for i in range(original_rows, imported_rows):
+        row = bytearray(section(imported[3], i, 1, 112))
+        for group, index_offset, count_offset in ((4, 80, 76), (5, 88, 84), (2, 100, 104)):
+            index, count = u32(row, index_offset), u32(row, count_offset)
+            struct.pack_into("<I", row, index_offset, len(result[group]) // sizes[group])
+            result[group].extend(section(imported[group], index, count, sizes[group]))
+        matrix_index, matrices = u32(row, 96), u32(row, 92)
+        struct.pack_into("<I", row, 96, len(result[0]) // sizes[0])
+        for group in (0, 1):
+            result[group].extend(section(imported[group], matrix_index, matrices, sizes[group]))
+        result[3].extend(row)
     header = bytearray(header)
     payload = bytearray()
     for index in (3, 0, 1, 4, 5, 2):
@@ -159,7 +160,7 @@ def animations(original, donor, output):
         payload.extend(array)
     struct.pack_into("<I", header, 4, 64 + len(payload))
     (output / ANIMATION).write_bytes(header + payload)
-    print(f"Preserved {original_rows} original environment animations and added one")
+    print(f"Preserved {original_rows} original environment animations and added {imported_rows - original_rows}")
 
 
 if __name__ == "__main__":

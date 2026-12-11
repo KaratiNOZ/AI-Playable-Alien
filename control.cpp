@@ -322,6 +322,7 @@ static void OnLocoGetLeave(Invocation& inv) {
 // ---------------- ввод ----------------
 Input ReadInput() {
   Input r{};
+  if (GameMenuMapActive() && MpAlienGameplay()) return r;
   const bool cam = camMode != 0;
   bool u = Down(cam ? 'W' : VK_UP), dn = Down(cam ? 'S' : VK_DOWN);
   bool l = Down(cam ? 'A' : VK_LEFT), rt = Down(cam ? 'D' : VK_RIGHT);
@@ -876,6 +877,19 @@ static void TestDriverTick() {
       int mission = 0;
       if (ls >> mission) MpRequestLocalMission(mission);
       else Log("test-cmd: mp-mission expects a mission number");
+    } else if (cmd == "mp-host-mission") {
+      int mission = 0;
+      std::string role;
+      if ((ls >> mission >> role) && mission >= 1 && mission <= kMpMissionCount &&
+          (role == "taylor" || role == "samuels" || role == "amanda" || role == "alien") && !MpSessionInProgress()) {
+        MpCmd(MPA_LOBBY_OPEN, 0, 0);
+        MpCmd(MPA_MODE, MPM_MISSION, 0);
+        MpCmd(MPA_MISSION, mission, 0);
+        if (role == "alien") MpCmd(MPA_AVATAR, AV_ALIEN, 0);
+        else MpCmd(MPA_CAMPAIGN_HUMAN, role == "taylor" ? MP_SKIN_TAYLOR :
+                   role == "samuels" ? MP_SKIN_SAMUELS : MP_SKIN_AMANDA, 0);
+        MpCmd(MPA_START, 0, 0);
+      }
     } else if (cmd == "mp-peer") {
       std::string value;
       ls >> value;
@@ -899,6 +913,16 @@ static void TestDriverTick() {
       else if (mode == "left" || mode == "right" || mode == "up" || mode == "down" || mode == "read")
         PupMarkEyeCalibration(mode);
       else Log("test-cmd: mp-calibrate expects on, off, pitch, left, right, up, down or read");
+    } else if (cmd == "mp-self-body") {
+      std::string mode;
+      ls >> mode;
+      if (mode == "off" || mode == "taylor" || mode == "samuels")
+        PupSetLocalAppearancePreview(mode == "off" ? 0 : mode == "taylor" ? 1 : 2);
+      else Log("test-cmd: mp-self-body expects off, taylor or samuels");
+    } else if (cmd == "mp-face") {
+      std::string mode;
+      ls >> mode;
+      if (mode == "next" || mode == "prev") PupCycleFacePreview(mode == "next" ? 1 : -1);
     } else if (cmd == "mp-native-check") {
       std::string mode;
       ls >> mode;

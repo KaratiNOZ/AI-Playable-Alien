@@ -239,6 +239,9 @@ std::atomic<bool> s_pauseBackRequested{ false };
 std::atomic<bool> s_mapBackRequested{ false };
 std::atomic<ms_t> s_mapSeenAt{ 0 };
 std::atomic<addr> s_mapScreen{ 0 };
+std::atomic<int> s_alienMapFloor{ -1 };
+std::atomic<int> s_floorGuess{ -1 };
+std::atomic<addr> s_floorGuessMap{ 0 };
 std::atomic<bool> s_menuUnloading{ false }, s_menuAttached{ false };
 struct Busy {
   bool ok;
@@ -364,9 +367,232 @@ void UpdateMapMarker(addr movie, const GValue& pan, size_t slot, bool visible, d
   Rel(marker);
 }
 
+void UpdateSearchArea(addr movie, const GValue& pan, bool visible, double x, double y, double w, double h) {
+  const GValue name = Str("gagenMpSearchArea");
+  GValue marker{};
+  InvokeResult(pan, "getChildByName", marker, name);
+  if (!IsObj(marker) && visible) {
+    Rel(marker);
+    if (const addr asRoot = AsRoot(movie)) {
+      VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &marker, "mcObjectiveMarkerSet", nullptr, 0);
+      if (IsObj(marker)) {
+        const GValue frame = Str("large");
+        Call(marker, "gotoAndStop", &frame, 1);
+        GValue label{};
+        if (Get(marker, "txt_objective_text", label)) Set(label, "visible", Bool(false));
+        Rel(label);
+        Set(marker, "mouseChildren", Bool(false));
+      } else {
+        VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &marker, "flash.display.Shape", nullptr, 0);
+        GValue graphics{};
+        if (Get(marker, "graphics", graphics)) {
+          const GValue edge[]{Number(1.5), Int(0xf5c45d), Number(.9)};
+          const GValue fill[]{Int(0xf5c45d), Number(.12)};
+          const GValue circle[]{Int(0), Int(0), Int(50)};
+          Call(graphics, "lineStyle", edge, 3);
+          Call(graphics, "beginFill", fill, 2);
+          Call(graphics, "drawCircle", circle, 3);
+          Call(graphics, "endFill");
+        }
+        Rel(graphics);
+      }
+      if (IsObj(marker)) {
+        Set(marker, "name", name);
+        Set(marker, "mouseEnabled", Bool(false));
+        const GValue args[]{marker, Int(1)};
+        Call(pan, "addChildAt", args, 2);
+      }
+    }
+  }
+  if (visible && IsObj(marker)) {
+    Set(marker, "x", Number(x));
+    Set(marker, "y", Number(y));
+    Set(marker, "width", Number(w));
+    Set(marker, "height", Number(h));
+  }
+  Set(marker, "visible", Bool(visible));
+  Rel(marker);
+}
+
+void DirectorHintNoticeTick(ms_t now) {
+  static ms_t lastNotice = 0, hideAt = 0;
+  static addr noticeMovie = 0;
+  if (!MpAlienGameplay()) {
+    hideAt = 0;
+    return;
+  }
+  if (g_mpPauseMenuOpen || GameMenuMapActive() || g_alienVentView.load()) return;
+  const MpSearchHint hint = PupAlienSearchHint();
+  const bool show = hint.phase == MpSearchPhase::Offered && hint.offeredAt != lastNotice;
+  if (!show && (!hideAt || now < hideAt)) return;
+  const addr screen = Overlay("pickupOverlay");
+  const addr movie = screen ? rp(screen + 8) : 0;
+  if (!movie || !rd<uint8_t>(screen + 0x28)) return;
+  MovieLock lock(movie);
+  if (!lock.ok) return;
+  const GValue root = ScreenRoot(screen);
+  if (!IsObj(root)) return;
+  if (hideAt && (now >= hideAt || show)) {
+    if (movie == noticeMovie) Call(root, "HideMessage");
+    hideAt = 0;
+  }
+  if (!show) return;
+  const GValue args[]{
+      Str(L("ПОДСКАЗКА!", "HINT!")),
+      Str(L("ЗАЙДИ В ВЕНТИЛЯЦИЮ ЧТОБЫ УЗНАТЬ", "ENTER A VENT TO LEARN MORE")),
+      Str(""), Str("")};
+  if (Call(root, "ShowMessage", args, 4)) {
+    lastNotice = hint.offeredAt;
+    hideAt = now + 4500;
+    noticeMovie = movie;
+    Log("mp director hint: native objective notice shown");
+  }
+}
+
+void OnMapDisabled(Invocation& inv) {
+  if (!MpAlienGameplay()) return;
+  Safe([&] {
+    const addr screen = inv.ecx;
+    if (!screen || !rd<uint8_t>(screen + 0x1ce7)) return;
+    const addr movie = rp(screen + 8), rootAddress = rp(screen + 0xc8);
+    if (!movie || !rootAddress) return;
+    MovieLock lock(movie);
+    if (!lock.ok) return;
+    const auto& root = *reinterpret_cast<const GValue*>(rootAddress);
+    const GValue disabled = Bool(false);
+    if (Call(root, "setMapDisabled", &disabled, 1)) wr<uint8_t>(screen + 0x1ce7, 0);
+  });
+}
+
+struct MapProjection {
+  V3 origin, vertical, horizontal;
+  float width, height;
+
+  bool Valid() const { return width > .001f && height > .001f; }
+
+  void Normalize(const V3& p, double& u, double& v) const {
+    const V3 d{p.x - origin.x, p.y - origin.y, p.z - origin.z};
+    u = Dot(d, horizontal) / width;
+    v = Dot(d, vertical) / height;
+  }
+
+  static double Dot(const V3& a, const V3& b) {
+    return double(a.x) * b.x + double(a.y) * b.y + double(a.z) * b.z;
+  }
+};
+
+MapProjection ReadMapProjection(addr mapSystem) {
+  const addr transform = mapSystem ? rp(mapSystem + 0xbbc) : 0;
+  if (!transform) return {};
+  return {rv3(transform + 0x18), rv3(transform + 0x24), rv3(transform + 0x30),
+          rf(transform + 0x3c), rf(transform + 0x40)};
+}
+
+int FindAlienMapFloor(addr mapSystem, addr transform, V3 p) {
+  const int count = rd<int>(transform + 0x48);
+  if (count < 2 || count > 6) return count == 1 ? 0 : -1;
+  if (g_alienVentView.load()) {
+    float best = 1e9f;
+    V3 exit = p;
+    for (const V3& vent : VentPositions()) {
+      const float score = std::hypot(vent.x - p.x, vent.z - p.z) + 0.7f * std::fabs(vent.y - p.y);
+      if (score < best) best = score, exit = vent;
+    }
+    p = exit;
+  }
+  const char* layers[6]{};
+  for (int i = 0; i < count; ++i) layers[i] = reinterpret_cast<const char*>(rp(transform + 4 * i));
+
+  // Native map icons have an authored map key and a world position. Scoring only
+  // the available layers avoids selecting a different level at overlapping coordinates.
+  int floor = -1;
+  float best = 1e9f;
+  for (int i = 0; i < 150; ++i) {
+    const addr icon = mapSystem + 0x1898 + i * 0x24;
+    const auto* key = reinterpret_cast<const char*>(rp(icon));
+    if (!key) continue;
+    for (int layer = 0; layer < count; ++layer) {
+      if (!layers[layer] || (layers[layer] != key && std::strcmp(layers[layer], key) != 0)) continue;
+      const V3 q = rv3(icon + 0x14);
+      const float score = std::hypot(q.x - p.x, q.z - p.z) + 3.f * std::fabs(q.y - p.y);
+      if (score < best) best = score, floor = layer;
+      break;
+    }
+  }
+  return floor;
+}
+
+void SampleAlienMapFloor(ms_t now) {
+  static ms_t sampledAt = 0;
+  if (now - sampledAt < 350 || GameMenuMapActive()) return;
+  sampledAt = now;
+  if (!npc || !MpAlienGameplay()) {
+    s_floorGuessMap = 0;
+    return;
+  }
+  const addr game = rp(VA(va::GameGlobals)), mapSystem = game ? rp(game + 0x44) : 0;
+  const addr transform = mapSystem ? rp(mapSystem + 0xbbc) : 0;
+  if (!transform) return;
+  const int floor = FindAlienMapFloor(mapSystem, transform, rv3(npc + 0x70));
+  if (floor >= 0) {
+    s_floorGuess = floor;
+    s_floorGuessMap = transform;
+  }
+}
+
+struct MapFloorOverride { addr field; int original; };
+
+void OnMapOpen(Invocation& inv) {
+  s_alienMapFloor = -1;
+  if (!npc || !MpAlienGameplay()) return;
+  Safe([&] {
+    const addr game = rp(VA(va::GameGlobals)), mapSystem = game ? rp(game + 0x44) : 0;
+    const addr transform = mapSystem ? rp(mapSystem + 0xbbc) : 0;
+    if (!transform || !npc) return;
+    const addr field = transform + 0x44;
+    const int original = rd<int>(field);
+    int floor = FindAlienMapFloor(mapSystem, transform, rv3(npc + 0x70));
+    // The hub can refresh its list of icons while switching to the map.
+    if (floor < 0 && s_floorGuessMap == transform) floor = s_floorGuess.load();
+    if (floor < 0 || floor >= rd<int>(transform + 0x48)) floor = original;
+    s_alienMapFloor = floor;
+    if (floor != original) {
+      const MapFloorOverride restore{field, original};
+      std::memcpy(inv.text, &restore, sizeof restore);
+      wr<int>(field, floor);
+    }
+  });
+}
+
+void OnMapOpened(Invocation& inv) {
+  MapFloorOverride restore{};
+  std::memcpy(&restore, inv.text, sizeof restore);
+  if (restore.field) Safe([&] { wr<int>(restore.field, restore.original); });
+}
+
+void OnMapPlayerPosition(Invocation& inv) {
+  if (!npc || !MpAlienGameplay()) return;
+  Safe([&] {
+    const addr game = rp(VA(va::GameGlobals)), actor = npc;
+    const MapProjection map = ReadMapProjection(game ? rp(game + 0x44) : 0);
+    if (!actor || !map.Valid()) return;
+    double u = 0, v = 0;
+    map.Normalize(rv3(actor + 0x70), u, v);
+    const float yaw = rf(actor + 0x174);
+    const V3 facing{std::sin(yaw), 0.f, std::cos(yaw)};
+    const float values[]{float(u), float(v),
+        float(std::atan2(MapProjection::Dot(facing, map.horizontal), MapProjection::Dot(facing, map.vertical)))};
+    if (std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]))
+      std::memcpy(inv.args, values, sizeof values);
+  });
+}
+
 void OnMapFrame(Invocation& inv) {
-  const bool active = MpSessionInProgress();
+  const bool alien = MpAlienGameplay();
+  const bool active = MpSessionInProgress() && !alien;
+  const bool wanted = active || alien;
   static bool markersDrawn = false;
+  static addr alienMapRoot = 0, alienMapAsset = 0;
   Safe([&] {
     const addr screen = inv.ecx;
     if (!screen || !rd<uint8_t>(screen + 0x28) || !rd<uint8_t>(screen + 0x1cc0)) {
@@ -377,15 +603,17 @@ void OnMapFrame(Invocation& inv) {
     const GValue root = rootAddress ? *reinterpret_cast<const GValue*>(rootAddress) : GValue{};
     if (!movie || !IsObj(root)) return;
     const ms_t now = NowMs();
+    const bool opening = s_mapScreen != screen || now - s_mapSeenAt.load() > 250;
     s_mapScreen = screen;
     s_mapSeenAt = now;
     static ms_t lastDraw = 0;
     const bool backRequested = s_mapBackRequested.load();
-    if (!backRequested && (!active ? !markersDrawn : now - lastDraw < 80)) return;
+    if (!backRequested && (!wanted ? !markersDrawn : !opening && now - lastDraw < 80)) return;
     V3 peers[kMpMaxClients]{};
     bool present[kMpMaxClients]{};
     float yaws[kMpMaxClients]{};
-    if (active) PupMapPositions(peers, present, yaws, kMpMaxClients);
+    int floors[kMpMaxClients]{};
+    if (active) PupMapPositions(peers, present, yaws, floors, kMpMaxClients);
     MovieLock lock(movie);
     if (!lock.ok) return;
     if (s_mapBackRequested.exchange(false)) {
@@ -393,46 +621,81 @@ void OnMapFrame(Invocation& inv) {
       Log("mp map: Escape dispatched=%d", int(closed));
       return;
     }
-    if (!active && !markersDrawn) return;
-    markersDrawn = active;
+    if (!wanted && !markersDrawn) return;
+    markersDrawn = wanted;
     lastDraw = now;
+    if (alien) PupRevealAlienSearchHint();
     GValue pan{}, asset{}, anchor{};
     if (Get(root, "mapParentyo", pan) && IsObj(pan)) {
       double ax = 0, ay = 0, mx = 0, my = 0;
-      const bool ready = InvokeResult(pan, "getChildAt", asset, Int(0)) &&
+      const bool hasAsset = InvokeResult(pan, "getChildAt", asset, Int(0)) && IsObj(asset);
+      if (alien) {
+        Call(root, "hide_player");
+        if (opening || alienMapRoot != root.v[0] || alienMapAsset != asset.v[0]) {
+          const GValue current = Bool(false);
+          Call(root, "SetIsCurrentArea", &current, 1);
+          alienMapAsset = asset.v[0];
+        }
+        alienMapRoot = root.v[0];
+        double frame = 0, last = 0;
+        if (hasAsset && GetNumber(asset, "currentFrame", frame) &&
+            GetNumber(asset, "totalFrames", last) && last > frame) {
+          const GValue full = Int(int(last));
+          Call(asset, "gotoAndStop", &full, 1);
+        }
+      } else {
+        if (alienMapRoot == root.v[0]) Call(root, "show_player");
+        alienMapRoot = alienMapAsset = 0;
+      }
+      const bool ready = hasAsset &&
           Get(asset, "startmarker_mc", anchor) && GetNumber(anchor, "x", ax) && GetNumber(anchor, "y", ay) &&
           GetNumber(asset, "x", mx) && GetNumber(asset, "y", my);
       // The native map's SetItemPos uses the map origin, two planar basis
       // vectors and the authored extents, then scales to the 960×540 movie.
-      const addr game = rp(VA(0x016f0c88));
+      const addr game = rp(VA(va::GameGlobals));
       const addr mapSystem = game ? rp(game + 0x44) : 0;
-      const addr transform = mapSystem ? rp(mapSystem + 0xbbc) : 0;
-      const float width = transform ? rf(transform + 0x3c) : 0.f;
-      const float height = transform ? rf(transform + 0x40) : 0.f;
+      const MapProjection map = ReadMapProjection(mapSystem);
+      const int selected = mapSystem ? rd<int>(mapSystem + 0x2db0) : -1;
       const addr local = ReadCurrentPlayer();
-      constexpr double kPiD = 3.14159265358979323846;
+      const auto project = [&](const V3& pos, double& x, double& y) {
+        if (!ready || !map.Valid()) return false;
+        double u = 0, v = 0;
+        map.Normalize(pos, u, v);
+        if (!std::isfinite(u) || !std::isfinite(v)) return false;
+        x = ax + mx + (1.0 - u) * 960.0;
+        y = ay + my + (1.0 - v) * 540.0;
+        // The 960×540 coordinates are offsets from the authored start marker.
+        // Both negative and greater-than-one values can land on the floor art.
+        return true;
+      };
+      const auto rotationFor = [&](float yaw) {
+        constexpr double pi = 3.14159265358979323846;
+        const V3 f{std::sin(yaw), 0.f, std::cos(yaw)};
+        const double dx = -MapProjection::Dot(f, map.horizontal) / map.width * 960.0;
+        const double dy = -MapProjection::Dot(f, map.vertical) / map.height * 540.0;
+        return std::atan2(dy, dx) * (180.0 / pi) + 90.0;
+      };
       for (size_t i = 0; i < kMpMaxClients; ++i) {
-        double x = 0, y = 0, rotation = 0;
-        bool show = active && ready && present[i] && width > 0.001f && height > 0.001f &&
+        double x = 0, y = 0;
+        const bool sameFloor = floors[i] >= 0 ? floors[i] == selected :
             local && std::fabs(peers[i].y - rf(local + 0x74)) < 2.5f;
-        if (show) {
-          const V3 origin = rv3(transform + 0x18);
-          const V3 vertical = rv3(transform + 0x24), horizontal = rv3(transform + 0x30);
-          const V3 d{ peers[i].x - origin.x, peers[i].y - origin.y, peers[i].z - origin.z };
-          const double u = 1.0 - (d.x * horizontal.x + d.y * horizontal.y + d.z * horizontal.z) / width;
-          const double v = 1.0 - (d.x * vertical.x + d.y * vertical.y + d.z * vertical.z) / height;
-          show = u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
-          x = ax + mx + u * 960.0;
-          y = ay + my + v * 540.0;
-          // Facing projected onto the same map basis; Flash rotation is clockwise
-          // degrees with y down. The symbol art points up at rotation 0 (+90 offset).
-          const V3 f{ std::sin(yaws[i]), 0.f, std::cos(yaws[i]) };
-          const double dxs = -(f.x * horizontal.x + f.y * horizontal.y + f.z * horizontal.z) / width * 960.0;
-          const double dys = -(f.x * vertical.x + f.y * vertical.y + f.z * vertical.z) / height * 540.0;
-          rotation = std::atan2(dys, dxs) * (180.0 / kPiD) + 90.0;
-        }
+        const bool show = active && present[i] && sameFloor && project(peers[i], x, y);
+        const double rotation = show ? rotationFor(yaws[i]) : 0.0;
         UpdateMapMarker(movie, pan, i, show, x, y, rotation);
       }
+      double x = 0, y = 0;
+      const addr actor = alien ? npc : 0;
+      const int alienFloor = s_alienMapFloor.load();
+      // Some layouts extend past the normalized rectangle. The native player
+      // projection accepts those coordinates and pans to them on opening.
+      const bool showAlien = actor && (alienFloor < 0 || selected == alienFloor) &&
+          project(rv3(actor + 0x70), x, y);
+      UpdateMapMarker(movie, pan, kMpMaxClients, showAlien, x, y, showAlien ? rotationFor(rf(actor + 0x174)) : 0.0);
+      const MpSearchHint hint = alien ? PupAlienSearchHint() : MpSearchHint{};
+      const bool sameFloor = mapSystem && (hint.floor < 0 || hint.floor == selected);
+      const bool showArea = hint.phase == MpSearchPhase::Revealed && sameFloor && project(hint.center, x, y);
+      UpdateSearchArea(movie, pan, showArea, x, y, showArea ? 1920.0 * hint.radius / map.width : 0.0,
+          showArea ? 1080.0 * hint.radius / map.height : 0.0);
     }
     Rel(anchor);
     Rel(asset);
@@ -831,8 +1094,8 @@ bool OpenPicker(MenuKind& k, Picker what) {  // внутри AS3 (нажатие
   const MpSnap m = MpSnapshot();
   auto addCampaignSkins = [&] {
     if (!MpCampaignMode(m.lobbyMode)) return;
-    const char* description = L("Другие игроки увидят этот аватар на картах, где он установлен.",
-                                "Other players see this avatar on maps where it is installed.");
+    const char* description = L("Этот облик виден в первом лице и другим игрокам на картах, где он установлен.",
+                                "This appearance is visible in first person and to other players on maps where it is installed.");
     AddCard(as, arr, "MP_TAYLOR", CampaignSkinLabel(MP_SKIN_TAYLOR), description, "", "mp_concept_taylor_v2.dds");
     AddCard(as, arr, "MP_SAMUELS", CampaignSkinLabel(MP_SKIN_SAMUELS), description, "", "mp_concept_samuels_v2.dds");
   };
@@ -1179,8 +1442,14 @@ void MenuTick() {  // поток интерфейса игры, SteamAPI_RunCall
     return;
   }
   const int st = GameState();
-  if (st == 4) MultiplayerPauseTick(g_mpPauseMenuOpen);
-  else s_pauseBackRequested = false;
+  if (st == 4) {
+    MultiplayerPauseTick(g_mpPauseMenuOpen);
+    Safe([&] { SampleAlienMapFloor(now); });
+    Safe([&] { DirectorHintNoticeTick(now); });
+  } else {
+    s_pauseBackRequested = false;
+    s_floorGuessMap = 0;
+  }
   if (rel)  // началась загрузка (не из потока интерфейса): свои объекты меню — отпустить сейчас, пока Movie жив
     for (MenuKind& k : s_menus) {
       if (!k.injected && !IsObj(k.menu)) continue;
@@ -1406,10 +1675,22 @@ void InstallGameMenu() {
   if (rc) Attach(rc, OnRunCallbacks, nullptr, false);  // без общего замка: только своё состояние и игра
   else Log("game menu: steam_api.dll / SteamAPI_RunCallbacks not found — no buttons in the game menu");
   Attach(VA(gva::ScreenClose), OnScreenClose, nullptr, false);       // экран закрывают — свои объекты отпустить сразу
-  constexpr addr mapFrame = 0x008275e0;
+  constexpr addr mapFrame = 0x008275e0, mapDisabled = 0x00826560, mapPlayerPosition = 0x00827400;
+  constexpr addr mapEnter = 0x00835430, mapOpen = 0x008358f0;
   uint32_t mapSignature = 0;
-  if (ResolveSteam() && SafeRead(VA(mapFrame), mapSignature) && mapSignature == 0x83EC8B55u)
+  if (ResolveSteam() && SafeRead(VA(mapFrame), mapSignature) && mapSignature == 0x83EC8B55u) {
     Attach(VA(mapFrame), nullptr, OnMapFrame, false);
+    addr setterName = 0;
+    if (SafeRead(VA(mapDisabled + 0x89), setterName) && setterName == VA(0x012fd0cc))
+      Attach(VA(mapDisabled), nullptr, OnMapDisabled, false);
+    if (SafeRead(VA(mapPlayerPosition + 0xb8), setterName) && setterName == VA(0x012fd230))
+      Attach(VA(mapPlayerPosition), OnMapPlayerPosition, nullptr, false);
+    uint32_t openSignature = 0;
+    if (SafeRead(VA(mapEnter), openSignature) && openSignature == 0x4868FF6Au)
+      Attach(VA(mapEnter), OnMapOpen, OnMapOpened, false);
+    if (SafeRead(VA(mapOpen), openSignature) && openSignature == 0x8BF18B56u)
+      Attach(VA(mapOpen), OnMapOpen, OnMapOpened, false);
+  }
   Attach(VA(gva::GameplayStart), OnGameplayStart, nullptr, false);   // выбор на экране персонажа: наши карточки — себе
   Attach(VA(gva::ScreenSetState), OnSetState, nullptr, false);       // «назад» с нашего экрана — в меню
   for (addr a : { gva::LoadSave, gva::GameReset, gva::QueueLevel, gva::MenuLoadLevel })

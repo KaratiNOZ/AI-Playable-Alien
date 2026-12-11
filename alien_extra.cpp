@@ -55,7 +55,10 @@ static void AmandaHideTick() {  // 16 мс, под общим замком
     amandaHidden = false, amandaStay = false;
     return;
   }
-  const bool want = !ApiNetworkMatchActive() && amandaHide != 0 && camMode != 0 && player && CamTarget() && !g_amandaInput;
+  const bool network = ApiNetworkMatchActive();
+  const bool networkAlien = network && MpAlienGameplay();
+  const bool want = (network ? networkAlien : amandaHide != 0) &&
+                    camMode != 0 && player && CamTarget() && !g_amandaInput;
   if (!want) {
     if (amandaHidden) {
       AmandaGoHome("playing as Amanda again");
@@ -81,10 +84,11 @@ static void AmandaHideTick() {  // 16 мс, под общим замком
     bool ok = Safe([&] { s_home = rv3(player + 0x70), s_homeYaw = rf(player + 0x174); });
     if (!ok || !std::isfinite(s_home.x)) return;
     amandaHidden = true;
-    Log("amanda: hidden %s the map (home %.1f %.1f %.1f)", amandaHide == 2 ? "above" : "under", s_home.x, s_home.y, s_home.z);
+    Log("amanda: hidden %s the map (home %.1f %.1f %.1f)%s", amandaHide == 2 ? "above" : "under",
+        s_home.x, s_home.y, s_home.z, networkAlien ? " for multiplayer Alien" : "");
   }
   V3 base = s_home;
-  if (amandaFollow) Safe([&] { base = rv3(CamTarget() + 0x70); });
+  if (amandaFollow && !networkAlien) Safe([&] { base = rv3(CamTarget() + 0x70); });
   TpMove(player, base.x, base.y + (amandaHide == 2 ? kHideDy : -kHideDy), base.z);
 }
 void ActSetAmandaHide(int mode) {
@@ -492,7 +496,8 @@ static void HudShow() {
   s_hudHidden = false;
 }
 static void OnOverlayUpdateLeave(Invocation&) {
-  const bool want = (hideGameHudAsAlien && camMode != 0 && !g_amandaInput) || (photo.on && photoPost.hideGameHud);
+  const bool want = (camMode != 0 && !g_amandaInput && (hideGameHudAsAlien || MpAlienGameplay())) ||
+                    (photo.on && photoPost.hideGameHud);
   const ms_t t = NowMs();
   if (want) {
     if (s_hudHidden && t - s_hudAt < 250) return;
@@ -518,7 +523,8 @@ static void OnOverlayUpdateLeave(Invocation&) {
 void AlienExtraReset(bool restoreAmanda) {
   if (amandaHidden && restoreAmanda) AmandaGoHome("alien reset");
   amandaHidden = false;
-  if (!restoreAmanda) s_settleUntil = 0;
+  amandaStay = false;
+  if (!restoreAmanda) s_settleUntil = 0, s_eyeH = -1.f;
   if (s_lookOn && restoreAmanda) LookRestore("alien reset");
   s_lookOn = false;
   s_lookNpc = 0;

@@ -44,7 +44,10 @@
 #include "mp_names.h"
 #include "puppet.h"
 #include "state.h"
+#include "mp_world_sync.h"
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -165,7 +168,7 @@ struct WRetreat { uint64_t target; uint16_t level; };
 #pragma pack(pop)
 enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W_FORGET = 7, W_LOBBY = 8,
        W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13, W_AI_ALIEN = 14,
-       W_MISSION_REQUEST = 15, W_MISSION_PART = 16, W_NPC = 17 };
+       W_MISSION_REQUEST = 15, W_MISSION_PART = 16, W_NPC = 17, W_WORLD_STATE = 18 };
 enum { ACT_ATTACK = 1 };  // W_ACT клиент -> хост: [что]; удар Чужого по кнопке — Чужой-кукла хоста бьёт (puppet.cpp)
 enum { KICK_KICKED = 0, KICK_BANNED = 1, KICK_CLOSED = 2, KICK_FULL = 3 };
 constexpr uint32_t kMagic = 0x504D4941;  // "AIMP"
@@ -267,6 +270,7 @@ std::string s_lobbyMap;                          // выживание: id ка�
 int s_lobbyChar = 1;                             // выживание: персонаж 1..9
 int s_lobbyMission = 6;                          // миссия кампании 1..19
 int s_startMission = 6;
+bool s_roundEnteredLevel = false;  // s_mx; survives loading between levels
 uint32_t s_myMissions = 0;                       // бит n — есть своё сохранение миссии n (MSSVnn.ais)
 ms_t s_missionsAt = 0;
 MpCheckpoint::Download s_checkpointDownload;
@@ -299,7 +303,7 @@ std::string s_myLevel;
 int s_myGameState = 0;
 ms_t s_myLevelAt = 0, s_levelSince = 0;          // когда стали на текущий уровень
 std::atomic<bool> s_avatarDone{ false };         // клиенту уже отдали управление выбранным персонажем на этом уровне
-ms_t s_avatarTryAt = 0, s_avatarSaidAt = 0;
+ms_t s_avatarTryAt = 0, s_alienAvatarRetryAt = 0, s_avatarSaidAt = 0;
 // общее
 int s_selfTest = 0;
 uint32_t s_selfNonce = 0;
@@ -320,6 +324,13 @@ std::unordered_map<K3, Rate, K3H> s_rate;        // частота каждог�
 std::unordered_set<K3, K3H> s_sentKeys;          // хост: что уже ушло клиентам
 uint32_t s_filtered = 0, s_noisyKeys = 0;
 std::deque<Replay> s_replayQ;                    // повторить в потоке игры
+MpWorldSync::Journal s_worldFacts;
+std::vector<MpWorldSync::Fact> s_localFacts, s_worldReports;
+std::deque<MpWorldSync::Entry> s_worldRequests;
+std::atomic<bool> s_worldWork{false};
+ms_t s_worldSendAt = 0, s_clientWorldReportAt = 0;
+thread_local bool s_applyingWorldFact = false;
+bool s_nativeDoorSync = false;
 std::unordered_set<K3, K3H> s_hostKeys;          // клиент: выходы, которые ведёт хост — свои такие глушим
 std::atomic<uint32_t> s_ecxOdd{ 0 };             // вызовов, где this != IfaceOf(сущность) (ожидаем 0)
 std::unordered_map<uint64_t, uint32_t> s_stat;   // (VA vtable << 32 | выход) -> сколько раз (журнал включён): кто шумит
@@ -410,6 +421,12 @@ void ResetWorldTrafficLocked() {
   PupCaptureNpcs(false);
   s_replayQ.clear();
   s_replayN = 0;
+  s_worldFacts = {};
+  s_localFacts.clear();
+  s_worldReports.clear();
+  s_worldRequests.clear();
+  s_worldWork = false;
+  s_worldSendAt = s_clientWorldReportAt = 0;
   s_sendQ.clear();
   s_forgetQ.clear();
   s_hostKeys.clear();
@@ -429,6 +446,34 @@ void InvalidateLocalWorldLocked() {
     s_clientLoad = NextWorldToken();
   }
   ResetWorldTrafficLocked();
+}
+
+void LeaveLobbyLocked(const char* reason) {
+  if (s_role == MP_HOST) {
+    for (const Member& member : s_members) s_kickQ.push_back({member.id, KICK_CLOSED});
+    s_members.clear();
+    s_memberCount = 0;
+  } else if (s_role == MP_CLIENT && s_state != MPS_IDLE) {
+    s_byeTo = s_peer;
+  }
+  s_lobbyOpen = false;
+  s_state = MPS_IDLE;
+  s_started = false;
+  s_roundEnteredLevel = false;
+  s_startReq = -1;
+  s_startAt = 0;
+  s_inviteTo = 0;
+  s_lobbyLevel.clear();
+  s_lobbyView.clear();
+  s_pingMs = -1;
+  s_clientBoundWorld = {};
+  s_readySent = {};
+  s_checkpointDownload.Reset();
+  s_checkpointReady.clear();
+  s_checkpointRetryAt = 0;
+  InvalidateLocalWorldLocked();
+  PupSetActive(false, s_avatar);
+  PupClear(reason);
 }
 
 uint64_t ParseId(const char* s) {  // MpParseId  // SteamID64, ссылка на профиль или код друга (ID аккаунта)
@@ -610,7 +655,8 @@ bool SteamFind() {  // сетевой поток
 }
 
 bool WorldTraffic(uint8_t type) {
-  return type == W_STATE || type == W_AI_ALIEN || type == W_NPC || type == W_TRIG || type == W_FORGET || type == W_ACT || type == W_RETREAT;
+  return type == W_STATE || type == W_AI_ALIEN || type == W_NPC || type == W_TRIG || type == W_FORGET ||
+      type == W_ACT || type == W_RETREAT || type == W_WORLD_STATE;
 }
 
 bool LocalWorldReadyLocked() {
@@ -845,6 +891,7 @@ std::string ShortLevel(const std::string& n) { return _strnicmp(n.c_str(), "Prod
 void FollowLocked(ms_t now) {
   if (s_role != MP_CLIENT || s_state != MPS_CONNECTED || !s_started || s_startGen == s_myGen) return;
   s_myGen = s_startGen;
+  s_roundEnteredLevel = false;
   s_startReq = s_lobbyMode, s_startDiff = s_lobbyDiff, s_startMap = s_lobbyMap, s_startChar = s_myChar, s_startAt = now;
   s_startMission = s_lobbyMission;
   s_checkpointDownload.Reset();
@@ -870,7 +917,15 @@ void MyLevelTick(ms_t now) {
   DiagnosticLevel(st, lvl.c_str(), inLevel);
   if (!inLevel) lvl.clear();
   Lk l;
+  if (!l.owned) return;
   s_myGameState = st;
+  if (s_started && (s_role == MP_HOST ? s_lobbyOpen.load() : s_role == MP_CLIENT && s_state == MPS_CONNECTED)) {
+    if (inLevel && s_startReq < 0) s_roundEnteredLevel = true;
+    if (st == 2 && s_roundEnteredLevel) {
+      LeaveLobbyLocked("returned to main menu");
+      Status("лобби завершено при выходе в главное меню", "left the lobby on return to the main menu");
+    }
+  }
   if (lvl != s_myLevel) {
     if (s_role == MP_CLIENT) s_clientBoundWorld = {};
     if (!s_myLevel.empty() || (s_role == MP_HOST && !lvl.empty())) InvalidateLocalWorldLocked();
@@ -962,6 +1017,222 @@ addr IfaceOf(addr ent) {  // читает память игры — под Safe 
   return 0;
 }
 
+constexpr addr kDoorInterface = 0x011e0138, kDoorLock = 0x004e8d10, kDoorUnlock = 0x004e8e10;
+constexpr addr kDoorOpen = 0x004e8b00, kDoorClose = 0x004e8c10;
+constexpr addr kDoorManager = 0x016f0de8;
+constexpr uint32_t kDoorLockedFlag = 0x200;
+
+bool AtAirportPlank(float radius) {
+  const addr local = player;
+  V3 p{};
+  return local && Safe([&] { p = rv3(local + 0x70); }) && std::fabs(p.y - 15.23f) < 2.f &&
+      std::hypot(p.x + 111.19f, p.z + 33.85f) < radius;
+}
+
+void ObserveWorldFact(const MpWorldSync::Fact& fact) {
+  using namespace MpWorldSync;
+  if (s_applyingWorldFact || !Valid(fact)) return;
+  Lk lock;
+  if (!lock.owned || s_myLevel.empty() || !s_started) return;
+  if (fact.kind == PlankFall && _stricmp(s_myLevel.c_str(), "HAB_Airport") != 0) return;
+  if (s_role == MP_HOST && s_lobbyOpen) {
+    if (fact.kind == PlankFall) {
+      s_worldRequests.erase(std::remove_if(s_worldRequests.begin(), s_worldRequests.end(), [&](const Entry& entry) {
+        return SameTarget(fact, entry.fact);
+      }), s_worldRequests.end());
+      s_worldWork = !s_worldRequests.empty();
+    }
+    if (s_worldFacts.Record(fact)) s_worldSendAt = 0;
+    return;
+  }
+  if (s_role != MP_CLIENT || s_state != MPS_CONNECTED) return;
+  auto same = [&](const Fact& other) { return SameTarget(fact, other); };
+  const auto seen = std::find_if(s_localFacts.begin(), s_localFacts.end(), same);
+  auto* remote = s_worldFacts.Find(fact);
+  const bool wasLocked = (seen != s_localFacts.end() && seen->kind == DoorLocked) ||
+      (remote && remote->fact.kind == DoorLocked);
+  if (seen != s_localFacts.end()) *seen = fact;
+  else if (s_localFacts.size() < kMaxFacts) s_localFacts.push_back(fact);
+  if (remote && remote->fact.kind == fact.kind) {
+    remote->applied = true;
+  } else if (remote && fact.kind == DoorLocked && remote->fact.kind == DoorUnlocked) {
+    remote->applied = false;
+    s_worldWork = true;
+  }
+  const bool report = (fact.kind == PlankFall && !remote) ||
+      (fact.kind == DoorUnlocked && wasLocked && (!remote || remote->fact.kind != DoorUnlocked));
+  if (report && s_avatar == AV_HUMAN && s_worldReports.size() < kBatch &&
+      std::none_of(s_worldReports.begin(), s_worldReports.end(), same)) s_worldReports.push_back(fact);
+}
+
+void ObserveDoor(Invocation& inv, MpWorldSync::Kind kind) {
+  if (s_mpDisabled || s_applyingWorldFact || !s_started || !inv.ecx) return;
+  Safe([&] {
+    if (rp(inv.ecx) != VA(kDoorInterface) || !(inv.retval() & 0xff)) return;
+    const addr door = inv.ecx - 0x18;
+    if (bool(rd<uint32_t>(door + 4) & kDoorLockedFlag) != (kind == MpWorldSync::DoorLocked)) return;
+    uint32_t key[2]{};
+    Fn<GetEntityHandleFn>(va::GetEntityHandle)(door, key);
+    ObserveWorldFact({key[0], key[1], 0, kind});
+  });
+}
+
+bool ObserveDoorMotion(addr entity, const WTrig& event) {
+  using namespace MpWorldSync;
+  if (!s_nativeDoorSync || s_applyingWorldFact || rp(entity + 0x18) != VA(kDoorInterface)) return false;
+  const Fact motion{event.ent, event.inst, 0, event.out == kDoorOpening ? DoorOpen : DoorClosed};
+  if (s_role == MP_CLIENT) {
+    ObserveWorldFact(motion);
+    return false;
+  }
+  Lk lock;
+  if (!lock.owned || s_role != MP_HOST || !s_lobbyOpen || s_myLevel.empty()) return false;
+  const auto* lockState = s_worldFacts.Find({motion.entity, motion.instance, 0, DoorLocked});
+  if (!lockState || !lockState->wasLocked) return false;
+  if (s_worldFacts.Record(motion)) s_worldSendAt = 0;
+  return true;
+}
+
+void SampleHostDoors(ms_t now) {
+  using namespace MpWorldSync;
+  constexpr size_t budget = 128, slots = 1024;
+  static size_t cursor = 0;
+  static ms_t next = 0;
+  if (!s_nativeDoorSync || s_role != MP_HOST || !s_lobbyOpen || !s_settled || now < next) return;
+  next = now + 125;
+  uint64_t world = 0;
+  {
+    Lk lock;
+    if (!lock.owned) return;
+    world = s_hostWorld;
+  }
+  addr doors = 0, manager = 0;
+  if (!SafeRead(VA(kDoorManager), doors) || !doors || !SafeRead(VA(va::EntityManagerPtr), manager) || !manager) return;
+
+  std::array<Fact, budget> sampled{};
+  size_t count = 0;
+  for (size_t i = 0; i < budget; ++i) {
+    const addr slot = doors + addr((cursor + i) % slots) * 0x9c;
+    addr handle = 0;
+    Safe([&] {
+      if (!(rd<uint8_t>(slot + 0xd2) & 4)) return;
+      const uint32_t key[]{rd<uint32_t>(slot + 0x94), rd<uint32_t>(slot + 0x98)};
+      if (!key[0] || !key[1]) return;
+      Fn<FindEntityFn>(va::FindEntity)(manager, &handle, key);
+      const addr entity = handle ? rp(handle + 0xc) : 0;
+      if (!entity || rp(entity + 0x18) != VA(kDoorInterface)) return;
+      const bool locked = (rd<uint32_t>(entity + 4) & kDoorLockedFlag) != 0;
+      sampled[count++] = {key[0], key[1], 0, locked ? DoorLocked : DoorUnlocked};
+    });
+    if (handle) Safe([&] { ReleaseRef(handle); });
+  }
+  cursor = (cursor + budget) % slots;
+  if (!count) return;
+  Lk lock;
+  if (!lock.owned || s_role != MP_HOST || !s_lobbyOpen || !s_settled || s_hostWorld != world) return;
+  for (size_t i = 0; i < count; ++i)
+    if (s_worldFacts.Record(sampled[i])) s_worldSendAt = 0;
+}
+
+bool ApplyWorldFact(const MpWorldSync::Fact& fact, addr ti) {
+  using namespace MpWorldSync;
+  const addr manager = rp(VA(va::EntityManagerPtr));
+  if (!manager) return false;
+  const uint32_t key[]{fact.entity, fact.instance};
+  addr handle = 0;
+  bool applied = false;
+  s_applyingWorldFact = true;
+  Safe([&] {
+    Fn<FindEntityFn>(va::FindEntity)(manager, &handle, key);
+    const addr entity = handle ? rp(handle + 0xc) : 0;
+    if (!entity) return;
+    addr ref = handle;
+    if (Door(fact.kind)) {
+      const addr iface = entity + 0x18;
+      if (!s_nativeDoorSync || rp(iface) != VA(kDoorInterface)) return;
+      const bool locked = (rd<uint32_t>(entity + 4) & kDoorLockedFlag) != 0;
+      if (DoorLock(fact.kind) && locked == (fact.kind == DoorLocked)) {
+        applied = true;
+        return;
+      }
+      if (fact.kind == DoorOpen && locked) return;
+      using DoorRequestFn = uint8_t(__thiscall*)(addr, addr*, addr*);
+      addr method = kDoorUnlock;
+      switch (fact.kind) {
+        case DoorLocked: method = kDoorLock; break;
+        case DoorOpen: method = kDoorOpen; break;
+        case DoorClosed: method = kDoorClose; break;
+        default: break;
+      }
+      applied = Fn<DoorRequestFn>(method)(iface, &ref, &ti) &&
+          (DoorMotion(fact.kind) || bool(rd<uint32_t>(entity + 4) & kDoorLockedFlag) == (fact.kind == DoorLocked));
+    } else if (const addr iface = IfaceOf(entity)) {
+      uint32_t output = kPlankEntered;
+      Fn<CallTriggersFn>(va::CallTriggers)(iface, addr(&ref), addr(&output), addr(&ti), 0.0);
+      applied = true;
+    }
+  });
+  s_applyingWorldFact = false;
+  if (handle) Safe([&] { ReleaseRef(handle); });
+  return applied;
+}
+
+void ApplyPendingWorldFact(addr ti, ms_t now) {
+  using namespace MpWorldSync;
+  static thread_local ms_t next = 0;
+  if (!s_worldWork || now < next) return;
+  next = now + 30;
+  const bool canFall = s_avatar == AV_HUMAN && AtAirportPlank(2.4f) && !CamCutsceneActive();
+  Fact fact{};
+  bool host = false;
+  uint64_t world = 0, loading = 0;
+  {
+    Lk lock;
+    if (!lock.owned || !s_settled) return;
+    host = s_role == MP_HOST;
+    world = s_hostWorld;
+    loading = s_clientLoad;
+    if (host) {
+      for (Entry& entry : s_worldRequests) {
+        if (now < entry.retryAt || (entry.fact.kind == PlankFall && !canFall)) continue;
+        fact = entry.fact;
+        entry.retryAt = now + 1200;
+        break;
+      }
+    } else {
+      for (Entry& entry : s_worldFacts.entries) {
+        if (entry.applied || now < entry.retryAt || (entry.fact.kind == PlankFall && !canFall)) continue;
+        if (DoorMotion(entry.fact.kind)) {
+          const auto* lockState = s_worldFacts.Find({entry.fact.entity, entry.fact.instance, 0, DoorLocked});
+          if (lockState && !lockState->applied) continue;
+        }
+        fact = entry.fact;
+        entry.retryAt = now + 1200;
+        break;
+      }
+      if (!fact.entity)
+        s_worldWork = std::any_of(s_worldFacts.entries.begin(), s_worldFacts.entries.end(),
+                                  [](const Entry& entry) { return !entry.applied; });
+    }
+  }
+  if (!fact.entity || !ApplyWorldFact(fact, ti)) return;
+  Lk lock;
+  if (!lock.owned || s_hostWorld != world || s_clientLoad != loading) return;
+  if (host) {
+    const auto it = std::find_if(s_worldRequests.begin(), s_worldRequests.end(), [&](const Entry& entry) {
+      return SameTarget(fact, entry.fact);
+    });
+    if (it != s_worldRequests.end()) s_worldRequests.erase(it);
+    if (s_worldFacts.Record(fact)) s_worldSendAt = 0;
+    s_worldWork = !s_worldRequests.empty();
+  } else {
+    if (auto* entry = s_worldFacts.Find(fact); entry && entry->fact.revision == fact.revision) entry->applied = true;
+    s_worldWork = std::any_of(s_worldFacts.entries.begin(), s_worldFacts.entries.end(),
+                              [](const Entry& entry) { return !entry.applied; });
+  }
+  if (fact.kind == PlankFall) MpLog("world catch-up: started the airport fall");
+}
+
 // ---------------- хуки (поток игры) ----------------
 void OnTrigEnter(Invocation& inv) {
   if (s_mpDisabled.load()) return;
@@ -973,16 +1244,26 @@ void OnTrigEnter(Invocation& inv) {
   const bool host = role == MP_HOST && s_lobbyOpen && s_started && s_memberCount > 0 && s_settled;
   const bool sup = role == MP_CLIENT && s_state == MPS_CONNECTED && s_started && s_suppress && s_settled;
   const bool tap = s_tap;
-  if (!host && !sup && !tap) return;
-  if (Interceptor::ActiveDepth(VA(va::CallTriggers)) > 0) return;  // каскад внутри другого выхода — повторится сам
+  const bool checkPlank = s_started && output == MpWorldSync::kPlankEntered;
+  const bool checkDoorMotion = s_nativeDoorSync && s_started &&
+      (output == MpWorldSync::kDoorOpening || output == MpWorldSync::kDoorClosing);
+  if (!host && !sup && !tap && !checkPlank && !checkDoorMotion) return;
+  const bool nested = Interceptor::ActiveDepth(VA(va::CallTriggers)) > 0;
+  if (nested && !checkDoorMotion && !checkPlank) return;
   const addr hh = rp(inv.arg[0]);
   const addr ent = hh ? rp(hh + 0xc) : 0;
   if (!ent) return;
   uint32_t eh[2] = {};
   Fn<GetEntityHandleFn>(va::GetEntityHandle)(ent, eh);
+  if (checkPlank && eh[0] == MpWorldSync::kPlankEntity) {
+    ObserveWorldFact({eh[0], eh[1], 0, MpWorldSync::PlankFall});
+    return;
+  }
   double delay = 0;
   memcpy(&delay, &inv.arg[3], sizeof delay);
   const WTrig w{ eh[0], eh[1], output, float(delay) };
+  if (checkDoorMotion && ObserveDoorMotion(ent, w)) return;
+  if (nested || (!host && !sup && !tap)) return;
   const ms_t now = NowMs();
   if (sup) {
     bool kill;
@@ -1045,7 +1326,7 @@ void OnTrigEnter(Invocation& inv) {
   if (host && !noisy && s_sendQ.size() < kSendCap) s_sendQ.push_back({ w, now });
 }
 void OnTrigLeave(Invocation& inv) {
-  if (s_mpDisabled || !s_localActorReady || s_replayN.load() <= 0 ||
+  if (s_mpDisabled || !s_localActorReady || (!s_worldWork && s_replayN.load() <= 0) ||
       Interceptor::ActiveDepth(VA(va::CallTriggers)) > 0) return;
   // The caller still owns this context until it resumes after the native call.
   // A recent pointer retained from another callback can already be in the pool.
@@ -1053,6 +1334,8 @@ void OnTrigLeave(Invocation& inv) {
   if (!SafeRead(inv.arg[2], ti) || !ti) return;
   static thread_local ms_t nextReplay = 0;
   const ms_t now = NowMs();
+  ApplyPendingWorldFact(ti, now);
+  if (s_replayN.load() <= 0) return;
   if (now < nextReplay) return;
   const addr manager = rp(VA(va::EntityManagerPtr));
   if (!manager) return;
@@ -1117,8 +1400,10 @@ void AvatarTick() {
   const bool inGame = s_role == MP_CLIENT ? s_state == MPS_CONNECTED : s_role == MP_HOST && s_lobbyOpen;
   if (!inGame || !s_started || s_avatarDone || !player) return;
   const ms_t now = NowMs();
-  if (now - s_avatarTryAt < 1500) return;
-  s_avatarTryAt = now;
+  const bool alien = s_avatar == AV_ALIEN;
+  if (alien ? now < s_alienAvatarRetryAt : now - s_avatarTryAt < 1500) return;
+  if (alien) s_alienAvatarRetryAt = now + 100;
+  else s_avatarTryAt = now;
   int av;
   {
     Lk l;
@@ -1141,12 +1426,12 @@ void AvatarTick() {
     return;
   }
   if (av == AV_ALIEN) {
-    if (camMode != 0 && !hugger) {
+    if (CamAlienFrameReady()) {
       s_avatarDone = true;
       MpLog("%s: playing as the Alien", RoleStr(s_role));
       return;
     }
-    if (npc) {
+    if (npc && !camWant && camMode == 0 && !CamCutsceneActive()) {
       if (hugger) ActHugger(0, true);
       ActSetAi(0, true);
       ActCamera(2, true);
@@ -1184,6 +1469,7 @@ void OnGameTick(Invocation&) {  // LocoUpdate: поток игры — перс�
   } else {
     s_localActorReady = false;
   }
+  SampleHostDoors(NowMs());
 }
 
 // ---------------- сеть: приём ----------------
@@ -1234,6 +1520,7 @@ void HostHandle(uint64_t from, uint8_t type, const uint8_t* body, uint32_t bn, m
       const auto change = MpWorldUpdateReady(m->world, s_hostWorld, link);
       if (change != MpReadyChange::ignored) {
         if (wasReady) PupForget(from);
+        if (change == MpReadyChange::ready) s_worldSendAt = 0;
         MpLog("world readiness: %s %s", m->name.c_str(), change == MpReadyChange::ready ? "ready" : "loading");
       }
     }
@@ -1423,6 +1710,7 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
   uint64_t me = 0;
   uint64_t stateSender = 0;
   int stateAvatar = -1;
+  int stateSkin = -1;
   std::vector<WorldPeer> relay;
   WRetreat retreat{};
   WorldPeer retreatRelay{};
@@ -1454,7 +1742,43 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
     }
     if (s_seenFrom.insert(from).second)
       MpLog("first packet from %llu: type %d, %u bytes", static_cast<unsigned long long>(from), int(h.type), unsigned(n));
-    if (h.type == W_MISSION_REQUEST) {
+    if (h.type == W_WORLD_STATE) {
+      using namespace MpWorldSync;
+      if (!bn || bn != h.n || bn % sizeof(Fact) || bn / sizeof(Fact) > kBatch || !s_started) return;
+      if (s_role == MP_HOST && s_lobbyOpen) {
+        const Member* member = MemberLocked(from);
+        if (!member || member->avatar != AV_HUMAN || BannedLocked(from)) return;
+        for (size_t i = 0; i < bn / sizeof(Fact); ++i) {
+          Fact fact{};
+          std::memcpy(&fact, body + i * sizeof(Fact), sizeof fact);
+          if (!Valid(fact) || fact.revision || s_worldRequests.size() >= kBatch) continue;
+          const bool plank = fact.kind == PlankFall && _stricmp(s_myLevel.c_str(), "HAB_Airport") == 0;
+          if (!plank && (fact.kind != DoorUnlocked || !s_nativeDoorSync)) continue;
+          const auto* known = s_worldFacts.Find(fact);
+          if ((known && known->fact.kind == fact.kind) ||
+              std::any_of(s_worldRequests.begin(), s_worldRequests.end(),
+                          [&](const Entry& entry) { return SameTarget(entry.fact, fact); })) continue;
+          if (plank && s_worldFacts.Record(fact)) s_worldSendAt = 0;
+          if (!plank || s_avatar == AV_HUMAN) {
+            s_worldRequests.push_back({fact});
+            s_worldWork = true;
+          }
+        }
+      } else if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED) {
+        for (size_t i = 0; i < bn / sizeof(Fact); ++i) {
+          Fact fact{};
+          std::memcpy(&fact, body + i * sizeof(Fact), sizeof fact);
+          if (!Valid(fact) || (Door(fact.kind) && !s_nativeDoorSync) ||
+              (fact.kind == PlankFall && _stricmp(s_myLevel.c_str(), "HAB_Airport") != 0) ||
+              !s_worldFacts.Receive(fact)) continue;
+          auto* entry = s_worldFacts.Find(fact);
+          entry->applied = !DoorLock(fact.kind) && std::any_of(s_localFacts.begin(), s_localFacts.end(), [&](const Fact& local) {
+            return SameTarget(fact, local) && local.kind == fact.kind;
+          });
+          if (!entry->applied) s_worldWork = true;
+        }
+      }
+    } else if (h.type == W_MISSION_REQUEST) {
       MpCheckpoint::Request request{};
       if (s_role == MP_HOST && s_lobbyOpen && s_started && s_lobbyMode == MPM_MISSION &&
           bn == sizeof request && h.n == bn && !BannedLocked(from)) {
@@ -1512,21 +1836,32 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
       return;
     } else if (h.type == W_STATE) {
       if (!s_started || s_myLevel.empty() || h.n != bn) return;
+      const auto campaignSkin = [&](int skin) {
+        return MpCampaignMode(s_lobbyMode) && MpNamedCampaignSkin(skin) ? skin : int(MP_SKIN_AMANDA);
+      };
       if (s_role == MP_HOST && s_lobbyOpen && !BannedLocked(from)) {
         if (Member* m = MemberLocked(from)) {
           m->lastRecv = now;
           state = true;
           stateSender = from;
           stateAvatar = m->avatar;
+          stateSkin = campaignSkin(m->skin);
           for (const Member& o : s_members)
             if (o.id != from && o.world && o.world.world == s_hostWorld) relay.push_back({ o.id, o.world });
         }
       } else if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED) {
         s_lastRecv = now;
         state = true;
+        if (bn >= sizeof(uint64_t)) {
+          uint64_t owner = 0;
+          std::memcpy(&owner, body, sizeof owner);
+          const auto member = std::find_if(s_lobbyView.begin(), s_lobbyView.end(),
+                                           [&](const MpMember& peer) { return peer.id == owner; });
+          if (member != s_lobbyView.end()) stateSkin = campaignSkin(member->skin);
+        }
       }
       lvl = PupLevelHash(s_myLevel), me = s_me;
-      if (state) state = PupOnState(body, bn, me, lvl, stateSender, stateAvatar);
+      if (state) state = PupOnState(body, bn, me, lvl, stateSender, stateAvatar, stateSkin);
     } else if (s_role == MP_HOST) {
       HostHandle(from, h.type, body, bn, now, pongT, replyPong);
     } else if (s_role == MP_CLIENT && from == s_peer && s_state != MPS_IDLE) {
@@ -1788,6 +2123,7 @@ void NetTick() {
   int myAvatar = AV_HUMAN;
   uint16_t lvl = 0;
   std::vector<WTrig> trig, forget;
+  std::vector<MpWorldSync::Fact> worldSnapshot, worldReports;
   {
     Lk l;
     accept.swap(s_acceptQ);
@@ -1873,6 +2209,17 @@ void NetTick() {
     for (uint64_t id : to) {
       if (const MpWorldLink link = LinkForPeerLocked(id)) readyPeers.push_back({ id, link });
     }
+    static ms_t lastWorldSnapshot = 0;
+    if (!readyPeers.empty() && role == MP_HOST && !s_worldFacts.entries.empty() && now >= s_worldSendAt &&
+        now - lastWorldSnapshot >= 150) {
+      worldSnapshot.reserve(s_worldFacts.entries.size());
+      for (const auto& entry : s_worldFacts.entries) worldSnapshot.push_back(entry.fact);
+      s_worldSendAt = now + 2000;
+      lastWorldSnapshot = now;
+    } else if (!readyPeers.empty() && role == MP_CLIENT && !s_worldReports.empty() && now >= s_clientWorldReportAt) {
+      worldReports.swap(s_worldReports);
+      s_clientWorldReportAt = now + 250;
+    }
     if (role == MP_CLIENT && s_state == MPS_CONNECTED && s_peer && s_started && s_hostWorld) {
       const MpWorldLink link{ s_hostWorld, ClientWorldLocked().clientLoad };
       if (s_readySent.world != link.world || s_readySent.clientLoad != link.clientLoad || now - s_readySentAt >= 2000) {
@@ -1903,11 +2250,14 @@ void NetTick() {
     if (bodies && s_avatar == AV_ALIEN && atk != s_atkSeen) act = true;
     s_atkSeen = atk;
     actRelay.swap(s_actRelay);
-    // кем играю (для куклы у других): кампания — Аманда, «Последний выживший» — Эллен, выживание — выбранный персонаж;
+    // кем играю (для куклы у других): кампания и выживание — выбранный персонаж, «Последний выживший» — Эллен;
     // «Экипаж» — по своей модели (JACKET_DALLAS...), не узнали — Эллен
     ident = s_lobbyMode == MPM_SURVIVOR                                     ? kCharIdent[std::clamp(s_myChar, 1, kMpCharCount) - 1]
-            : s_lobbyMode == MPM_CAMPAIGN || s_lobbyMode == MPM_MISSION ? "AMANDA"
+            : MpCampaignMode(s_lobbyMode) ? "AMANDA"
                                                                         : "RIPLEY";
+    const bool namedCampaign = myAvatar == AV_HUMAN && MpCampaignMode(s_lobbyMode) && MpNamedCampaignSkin(s_skin);
+    if (namedCampaign) ident = s_skin == MP_SKIN_SAMUELS ? "SAMUELS" : "TAYLOR";
+    PupPreferSamuels(namedCampaign && s_skin == MP_SKIN_SAMUELS);
     identWeak = s_lobbyMode == MPM_TWOTEAMS;
     if (ident + (identWeak ? "?" : "") == s_identSent) ident.clear();
     else s_identSent = ident + (identWeak ? "?" : "");
@@ -1944,6 +2294,21 @@ void NetTick() {
     if (ping) Send(id, W_PING, &t, 4, P2P_UNRELIABLE);
   }
   for (const WorldPeer& peer : readyPeers) {
+    for (size_t i = 0; i < worldSnapshot.size(); i += MpWorldSync::kBatch) {
+      const size_t count = std::min(MpWorldSync::kBatch, worldSnapshot.size() - i);
+      Send(peer.id, W_WORLD_STATE, worldSnapshot.data() + i, count * sizeof(worldSnapshot[0]),
+           P2P_RELIABLE, kChan, peer.link);
+    }
+    if (!worldReports.empty() && !Send(peer.id, W_WORLD_STATE, worldReports.data(),
+                                    worldReports.size() * sizeof(worldReports[0]), P2P_RELIABLE, kChan, peer.link)) {
+      Lk lock;
+      if (lock.owned && MpWorldAccepts(LinkForPeerLocked(peer.id), peer.link))
+        for (const auto& fact : worldReports)
+          if (s_worldReports.size() < MpWorldSync::kBatch &&
+              std::none_of(s_worldReports.begin(), s_worldReports.end(),
+                           [&](const auto& pending) { return MpWorldSync::SameTarget(fact, pending); }))
+            s_worldReports.push_back(fact);
+    }
     for (size_t i = 0; i < forget.size(); i += kTrigPerPacket)
       Send(peer.id, W_FORGET, forget.data() + i, std::min(kTrigPerPacket, forget.size() - i) * sizeof(WTrig), P2P_RELIABLE, kChan, peer.link);
     for (size_t i = 0; i < trig.size(); i += kTrigPerPacket) {
@@ -2186,13 +2551,7 @@ bool MpSetDisabled(bool off) {
     s_acceptQ.clear();
     s_actRelay.clear();
     s_selfReq = false;
-    s_replayQ.clear();
-    s_replayN = 0;
-    s_sendQ.clear();
-    s_forgetQ.clear();
-    s_hostKeys.clear();
-    s_sentKeys.clear();
-    s_rate.clear();
+    ResetWorldTrafficLocked();
     g_forceRetreatRequested = false;
     PupSetActive(false, s_avatar);
     PupClear("multiplayer disabled");
@@ -2209,6 +2568,22 @@ bool MpSessionInProgress() {
   if (s_mpDisabled.load() || !s_started) return false;
   const int role = s_role;
   return role == MP_HOST ? s_lobbyOpen.load() : role == MP_CLIENT && s_state != MPS_IDLE;
+}
+bool MpAtCampaignPlank() {
+  if (!MpSessionInProgress() || !AtAirportPlank(5.f)) return false;
+  Lk lock;
+  return lock.owned && MpCampaignMode(s_lobbyMode) && _stricmp(s_myLevel.c_str(), "HAB_Airport") == 0;
+}
+int MpLocalCampaignSkin() {
+  if (!s_started || !s_avatarDone || s_mpDisabled.load()) return MP_SKIN_AMANDA;
+  Lk lock;
+  if (!lock.owned || !s_started || !s_avatarDone || s_mpDisabled.load() ||
+      s_avatar != AV_HUMAN || !MpCampaignMode(s_lobbyMode) || !MpNamedCampaignSkin(s_skin) ||
+      s_myLevel.empty()) return MP_SKIN_AMANDA;
+  if (s_role == MP_HOST && s_lobbyOpen) return s_skin;
+  if (s_role == MP_CLIENT && s_state == MPS_CONNECTED &&
+      _stricmp(s_myLevel.c_str(), s_lobbyLevel.c_str()) == 0) return s_skin;
+  return MP_SKIN_AMANDA;
 }
 bool MpSpectating() { return MpSessionInProgress() && s_avatar == AV_SPECTATOR; }
 bool MpCanChangeCameraView() { return MpSessionInProgress() && s_avatar == AV_ALIEN && s_avatarDone; }
@@ -2243,6 +2618,29 @@ bool MpAlienGameplay() {
   Lk l;
   return s_avatarDone && s_started && s_avatar == AV_ALIEN && !s_myLevel.empty() &&
       (s_role == MP_HOST ? s_lobbyOpen.load() : s_role == MP_CLIENT && s_state == MPS_CONNECTED);
+}
+size_t MpSearchHumanPeers(uint64_t* ids, size_t capacity) {
+  Lk lock;
+  size_t count = 0;
+  const auto collect = [&](const auto& members) {
+    for (const auto& member : members) {
+      if (count == capacity) break;
+      if (member.id && member.id != s_me && member.avatar == AV_HUMAN &&
+          (!s_proxy.load() || member.id != s_proxyHost)) ids[count++] = member.id;
+    }
+  };
+  if (s_role == MP_HOST && s_lobbyOpen) collect(s_members);
+  if (s_role == MP_CLIENT && s_state == MPS_CONNECTED) collect(s_lobbyView);
+  return count;
+}
+bool MpAlienHandoffPending() {
+  if (s_avatarDone || s_avatar != AV_ALIEN || !MpSessionInProgress()) return false;
+  int state = 0;
+  Safe([&] {
+    const addr globals = rp(VA(va::GameGlobals)), game = globals ? rp(globals + 0x48) : 0;
+    if (game) state = rd<int>(game + 8);
+  });
+  return state == 4 || state == 5;
 }
 bool MpAvatarLocked() {
   if (s_mpDisabled.load()) return false;
@@ -2370,12 +2768,9 @@ void MpCmd(int action, int arg, uint64_t id) {
       break;
     }
     case MPA_LOBBY_CLOSE: {
-      PupClear("lobby closed");
       Lk l;
-      for (const Member& m : s_members) s_kickQ.push_back({ m.id, KICK_CLOSED });
-      s_members.clear(), s_memberCount = 0;
-      s_lobbyOpen = false, s_started = false;
-      s_inviteTo = 0;
+      if (!l.owned || s_role != MP_HOST) break;
+      LeaveLobbyLocked("lobby closed");
       MpLog("LOBBY CLOSED");
       Status("лобби закрыто", "the lobby is closed");
       break;
@@ -2400,6 +2795,7 @@ void MpCmd(int action, int arg, uint64_t id) {
         }
       }
       s_started = true;
+      s_roundEnteredLevel = false;
       s_startGen++;
       InvalidateLocalWorldLocked();
       s_startReq = s_lobbyMode, s_startDiff = s_lobbyDiff, s_startMap = s_lobbyMap, s_startChar = s_myChar;
@@ -2483,16 +2879,10 @@ void MpCmd(int action, int arg, uint64_t id) {
       break;
     }
     case MPA_DISCONNECT: {
-      PupClear("left the lobby");
       Lk l;
+      if (!l.owned || s_role != MP_CLIENT) break;
       MpLog("left the lobby");
-      if (s_state != MPS_IDLE) s_byeTo = s_peer;
-      s_state = MPS_IDLE;
-      s_started = false;
-      s_lobbyView.clear();
-      s_pingMs = -1;
-      s_replayQ.clear();
-      s_replayN = 0;
+      LeaveLobbyLocked("left the lobby");
       Status("вышел из лобби", "left the lobby");
       break;
     }
@@ -2592,6 +2982,7 @@ void MpLevelReset() {
   s_localActorReady = false;
   PupResetWorld();
   s_avatarTryAt = NowMs() + 3000;  // уровень грузится — персонажей ищем чуть позже
+  s_alienAvatarRetryAt = 0;
   Lk l;
   if (l.owned) {
     if (s_role == MP_CLIENT) s_clientBoundWorld = {};
@@ -2761,6 +3152,20 @@ void InstallMp() {
     if (const addr rc = addr(GetProcAddress(dll, "SteamAPI_RunCallbacks"))) Attach(rc, OnRunCallbacks, nullptr, false);
   // горячий (все выходы всех сущностей): без общего замка — только атомики и s_mx
   Attach(VA(va::CallTriggers), OnTrigEnter, OnTrigLeave, false);
+  addr lockMethod = 0, unlockMethod = 0, openMethod = 0, closeMethod = 0;
+  s_nativeDoorSync = ResolveSteam() && SafeRead(VA(kDoorInterface + 0x3a0), lockMethod) &&
+      SafeRead(VA(kDoorInterface + 0x3a4), unlockMethod) && lockMethod == VA(kDoorLock) &&
+      unlockMethod == VA(kDoorUnlock) && SafeRead(VA(kDoorInterface + 0x398), openMethod) &&
+      SafeRead(VA(kDoorInterface + 0x39c), closeMethod) && openMethod == VA(kDoorOpen) && closeMethod == VA(kDoorClose);
+  if (s_nativeDoorSync) {
+    const bool lockHook = Attach(lockMethod, nullptr, [](Invocation& inv) {
+      ObserveDoor(inv, MpWorldSync::DoorLocked);
+    }, false);
+    const bool unlockHook = Attach(unlockMethod, nullptr, [](Invocation& inv) {
+      ObserveDoor(inv, MpWorldSync::DoorUnlocked);
+    }, false);
+    s_nativeDoorSync = lockHook && unlockHook;
+  }
   Attach(VA(va::LocoUpdate), OnGameTick, nullptr);
   if (ResolveNeed("MP save load", {{"LoadSave", va::LoadSave}}))
     Attach(VA(va::LoadSave), [](Invocation&) {

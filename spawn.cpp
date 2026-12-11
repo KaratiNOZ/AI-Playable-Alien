@@ -75,6 +75,11 @@ struct MpHumanSpawn {
   bool spawned = false;
   bool retiring = false;
   bool bound = false;
+  bool missingReported = false;
+  bool clearPassage = false;
+  bool parked = false;
+  addr parkedActor = 0;
+  V3 parkingPosition{};
   ms_t retryAt = 0;
 };
 static std::array<MpHumanSpawn, kMpHumanAvatarIds.size()> s_mpHumans;
@@ -224,7 +229,8 @@ static bool IsSpawnLevel(const char* expected) {
 #ifdef ALIENMOD_DEV_TOOLS
 const char* MpHumanPeerProbeLevel() {
   if (s_mpProbeWanted || s_mpProbeOwnsSlot) return nullptr;
-  for (const char* level : {"BSP_Torrens", "SCI_Hub", "SCI_HospitalLower", "HAB_ShoppingCentre", "SCI_AndroidLab", "SOLACE", "ENG_TowPlatform", "ENG_ALIEN_NEST"}) {
+  for (const char* level : {"BSP_Torrens", "HAB_Airport", "SCI_Hub", "SCI_HospitalLower", "HAB_ShoppingCentre",
+                            "SCI_AndroidLab", "SOLACE", "ENG_TowPlatform", "ENG_ALIEN_NEST", "BSP_LV426_PT01", "BSP_LV426_PT02"}) {
     if (IsSpawnLevel(level)) return level;
   }
   return nullptr;
@@ -249,11 +255,10 @@ static bool MpHumanEntity(size_t slot, SpawnObj& result, uint32_t& instance) {
 
 bool MpHumanAvatarMap() {
   const auto level = SpawnLevelName();
-  for (const char* native : {"BSP_Torrens", "HAB_ShoppingCentre", "SCI_AndroidLab", "SCI_Hub", "SOLACE"})
+  for (const char* native : {"BSP_Torrens", "HAB_Airport", "HAB_ShoppingCentre", "SCI_AndroidLab", "SCI_Hub", "SOLACE"})
     if (_stricmp(level.c_str(), native) == 0) return true;
   if (s_mpHumansEnabled && _stricmp(level.c_str(), "SCI_HospitalLower") == 0) return true;
-  if (level.empty() || _stricmp(level.c_str(), "Frontend") == 0 ||
-      _stricmp(level.c_str(), "BSP_LV426_PT01") == 0 || _stricmp(level.c_str(), "BSP_LV426_PT02") == 0) return false;
+  if (level.empty() || _stricmp(level.c_str(), "Frontend") == 0) return false;
   // Give authored placements a chance to register before selecting a nearby NPC.
   if (s_scanPct >= 0 || _stricmp(level.c_str(), s_scannedLevel.c_str()) != 0) return true;
   if (!s_scanDone) return false;
@@ -327,7 +332,7 @@ static bool RequestMpHumanAction(const SpawnObj& object, size_t slot, uint32_t i
   return ok && accepted != 0;
 }
 
-addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels, bool* hasDedicated) {
+addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels, bool* hasDedicated, bool requireExactSkin) {
   if (hasDedicated) *hasDedicated = false;
   if (slot >= kMpHumanSlots) return 0;
   const auto level = SpawnLevelName();
@@ -345,7 +350,19 @@ addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels, bool* hasDedicated) {
   SpawnObj object{};
   uint32_t instance = 0;
   const size_t samuels = slot + kMpHumanSlots;
-  if (preferSamuels && MpHumanEntity(samuels, object, instance)) slot = samuels;
+  if (requireExactSkin) {
+    if (preferSamuels) slot = samuels;
+    if (hasDedicated) *hasDedicated = true;
+    if (!MpHumanEntity(slot, object, instance)) {
+      auto& request = s_mpHumans[slot];
+      if (s_scanDone && !request.missingReported) {
+        request.missingReported = true;
+        Log("mp avatar: missing %s Character %08X on %s", preferSamuels ? "Samuels" : "Taylor",
+            unsigned(kMpHumanAvatarIds[slot]), level.c_str());
+      }
+      return 0;
+    }
+  } else if (preferSamuels && MpHumanEntity(samuels, object, instance)) slot = samuels;
   else if (!MpHumanEntity(slot, object, instance)) {
     if (preferSamuels || !MpHumanEntity(samuels, object, instance)) return 0;
     slot = samuels;
@@ -360,6 +377,9 @@ addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels, bool* hasDedicated) {
   }
   if (request.spawned && !request.wanted) return 0;
   request.wanted = true;
+  request.clearPassage = false;
+  request.parked = false;
+  request.parkedActor = 0;
   if (const addr existing = FindMpHumanActor(slot, instance, active)) {
     request.spawned = true;
     request.bound = true;
@@ -377,13 +397,36 @@ addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels, bool* hasDedicated) {
   return 0;
 }
 
-void ReleaseMpHuman(size_t slot) {
+static bool ParkMpHuman(size_t slot, MpHumanSpawn& request) {
+  if (!request.clearPassage || (!request.spawned && !request.retiring)) return false;
+  SpawnObj object{};
+  uint32_t instance = 0;
+  if (!MpHumanEntity(slot, object, instance)) return false;
+  const addr actor = FindMpHumanActor(slot, instance, ActiveChars());
+  if (!actor || actor == player || actor == npc) return false;
+  if (actor != request.parkedActor) {
+    V3 at{};
+    if (!Safe([&] { at = rv3(actor + 0x70); })) return true;
+    request.parkedActor = actor;
+    request.parkingPosition = {at.x, at.y - 120.f, at.z};
+    request.parked = false;
+  }
+  // Move the actor and its Havok body now. Despawn can wait for TriggerInfo.
+  const V3& at = request.parkingPosition;
+  if (!request.parked) request.parked = TpMove(actor, at.x, at.y, at.z);
+  return true;
+}
+
+void ReleaseMpHuman(size_t slot, bool clearPassage) {
 #ifdef ALIENMOD_DEV_TOOLS
   if (slot == 0 && s_mpProbeOwnsSlot) return;
 #endif
-  if (slot < kMpHumanSlots) {
-    s_mpHumans[slot].wanted = false;
-    s_mpHumans[slot + kMpHumanSlots].wanted = false;
+  if (slot >= kMpHumanSlots) return;
+  for (const size_t index : {slot, slot + kMpHumanSlots}) {
+    auto& request = s_mpHumans[index];
+    request.wanted = false;
+    request.clearPassage |= clearPassage;
+    if (clearPassage) ParkMpHuman(index, request);
   }
 }
 
@@ -391,7 +434,9 @@ static void MpHumanDespawnTick() {
   const ms_t now = NowMs();
   for (size_t slot = 0; slot < s_mpHumans.size(); ++slot) {
     auto& request = s_mpHumans[slot];
-    if (request.wanted || !request.spawned || now < request.retryAt ||
+    if (request.wanted) continue;
+    const bool actorPresent = ParkMpHuman(slot, request);
+    if ((!request.spawned && !actorPresent) || now < request.retryAt ||
         !s_lastTI || now - s_lastTriggerAt > 500) continue;
     if (_stricmp(SpawnLevelName().c_str(), s_scannedLevel.c_str()) != 0) return;
     SpawnObj object{};

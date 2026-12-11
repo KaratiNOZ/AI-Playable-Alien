@@ -463,16 +463,26 @@ bool LoadHumanoidFace(bool samuels, FaceClips& out) {
     const int bone = eyelids[i];
     blinkChange += difference(neutral[bone], i < 2 ? left[bone] : right[bone], out.blink[i]);
   }
-  const auto loadExpression = [&](FaceExpression expression, const Packfile& source, uint32_t binding) {
+  const auto loadExpressionPose = [&](const Packfile& source, uint32_t binding, ExpressionPose& deltas) {
     FaceSample pose{};
-    if (!samplePose(source, binding, pose)) return;
-    const size_t index = size_t(expression);
+    if (!samplePose(source, binding, pose)) return false;
     float change = 0.f;
     for (size_t i = 0; i < FaceJoints.size(); ++i) {
       const int bone = FaceJoints[i].source;
-      change += difference(neutral[bone], pose[bone], out.expressions[index][i]);
+      change += difference(neutral[bone], pose[bone], deltas[i]);
     }
-    out.expressionReady[index] = change > 0.0001f;
+    return change > 0.0001f;
+  };
+  const auto loadExpression = [&](FaceExpression expression, const Packfile& source, uint32_t binding) {
+    const size_t index = size_t(expression);
+    out.expressionReady[index] = loadExpressionPose(source, binding, out.expressions[index]);
+  };
+  const auto loadStreamed = [&](const char* section, ExpressionPose& deltas) {
+    const auto streamed = directory.find(std::string(StreamedPrefix) + section);
+    if (streamed == directory.end()) return false;
+    const auto bytes = ReadRange(file, streamed->second);
+    Packfile streamedPack;
+    return streamedPack.Open(AsView(bytes)) && loadExpressionPose(streamedPack, 0, deltas);
   };
   loadExpression(FaceExpression::Curious, pack, samuels ? 9 : 19);
   loadExpression(FaceExpression::Friendly, pack, 8);
@@ -490,17 +500,27 @@ bool LoadHumanoidFace(bool samuels, FaceClips& out) {
     }
     out.expressionReady[index] = change > 0.0001f;
   }
-  if (samuels) {
-    const auto streamed = directory.find(std::string(StreamedPrefix) + "2890961941.BIN");
-    if (streamed != directory.end()) {
-      const auto expression = ReadRange(file, streamed->second);
-      Packfile streamedPack;
-      if (streamedPack.Open(AsView(expression))) loadExpression(FaceExpression::Startled, streamedPack, 0);
-    }
-    if (!out.expressionReady[size_t(FaceExpression::Startled)]) loadExpression(FaceExpression::Startled, pack, 20);
-  } else {
-    loadExpression(FaceExpression::Startled, pack, 0);
-  }
+  loadExpression(FaceExpression::Startled, pack, samuels ? 20 : 0);
+  const size_t impact = size_t(FaceExpression::Impact);
+  out.expressionReady[impact] = loadStreamed(samuels ? "745607311.BIN" : "892367576.BIN", out.expressions[impact]);
+#ifdef ALIENMOD_DEV_TOOLS
+  const auto loadPreview = [&](FacePreview expression, uint32_t binding) {
+    const size_t index = size_t(expression);
+    out.previewReady[index] = loadExpressionPose(pack, binding, out.preview[index]);
+  };
+  out.previewReady[size_t(FacePreview::Automatic)] = out.previewReady[size_t(FacePreview::Neutral)] = true;
+  loadPreview(FacePreview::Normal, samuels ? 10 : 1);
+  loadPreview(FacePreview::Happy, 8);
+  loadPreview(FacePreview::Sad, samuels ? 2 : 14);
+  loadPreview(FacePreview::Angry, samuels ? 14 : 10);
+  loadPreview(FacePreview::Scared, samuels ? 20 : 0);
+  loadPreview(FacePreview::Suspect, samuels ? 9 : 19);
+  loadPreview(FacePreview::Injured, samuels ? 0 : 15);
+  const size_t wide = size_t(FacePreview::WideEyed), previewImpact = size_t(FacePreview::Impact);
+  out.previewReady[wide] = loadStreamed(samuels ? "2890961941.BIN" : "1158691162.BIN", out.preview[wide]);
+  out.preview[previewImpact] = out.expressions[impact];
+  out.previewReady[previewImpact] = out.expressionReady[impact];
+#endif
   return blinkChange > 0.0001f;
 }
 

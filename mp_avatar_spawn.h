@@ -13,8 +13,8 @@ inline constexpr uint32_t kMpAvatarSpawnOut = 0xBE083A2Fu;
 inline constexpr uint32_t kMpAvatarDespawnOut = 0xF25495B1u;
 
 bool MpHumanAvatarMap();
-addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels = false, bool* hasDedicated = nullptr);
-void ReleaseMpHuman(size_t slot);
+addr SpawnOrFindMpHuman(size_t slot, bool preferSamuels = false, bool* hasDedicated = nullptr, bool requireExactSkin = false);
+void ReleaseMpHuman(size_t slot, bool clearPassage = false);
 #ifdef ALIENMOD_DEV_TOOLS
 void RequestMpHumanSpawnProbe(bool enabled, bool referencePose = false);
 void SetMpHumanProbeReferencePose(addr actor);
