@@ -330,6 +330,7 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
     }
   }
   std::vector<bool> installed(files.size());
+  std::vector<bool> refreshBackup(files.size());
   for (size_t i = 0; i < files.size(); ++i) {
     const auto& file = files[i];
     if (verify) progress(Text::Checking, int(i * 95 / files.size()));
@@ -349,8 +350,9 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
                            (!file.deltaSize && commands && MatchesPackageBase(file.target, file.source));
         const bool previousCommands = commands && validBackup &&
                                       (SameFile(file.backup, file.target) || MatchesPackageBase(file.backup, file.target));
+        refreshBackup[i] = !restore && file.deltaSize && stock && backedUp && !validBackup;
         if ((!stock && !(restore && installed[i]) && !previousCommands) ||
-            (backedUp && !validBackup))
+            (backedUp && !validBackup && !refreshBackup[i]))
           report.Add(RES_FAIL, text(Text::NoBackup) + L"\r\n" + file.target + L"\r\n" + file.backup);
       }
       continue;
@@ -390,6 +392,18 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
     progress(Text::Backup, 8);
     for (size_t i = 0; i < files.size(); ++i) {
       const auto& file = files[i];
+      if (refreshBackup[i]) {
+        // Steam has already restored the exact stock file. Keep the stale backup
+        // in a separate file before using the verified original as the new base.
+        PreviousFile stale;
+        if (!GetTempFileNameW(Parent(file.backup).c_str(), L"AMB", 0, stale.temporary)) {
+          reportCopy(GetLastError(), file.backup, Parent(file.backup));
+          return report;
+        }
+        if (!copy(file.backup, stale.temporary) || !copy(file.target, file.backup)) return report;
+        stale.temporary[0] = L'\0';
+        continue;
+      }
       if (!installed[i] && !Exists(file.backup)) {
         const auto& original = Exists(file.original) && !SameFile(file.target, file.original) ? file.original : file.target;
         if (!copy(original, file.backup)) return report;
