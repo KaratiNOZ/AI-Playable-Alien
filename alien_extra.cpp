@@ -10,6 +10,7 @@
 #include "puppet.h"
 #include "state.h"
 #include "mp.h"
+#include "mp.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -381,6 +382,21 @@ const char* VoiceName(int i) { return i >= 0 && i < VOICE_COUNT ? TR(kVoices[i].
 static std::atomic<int> s_voiceReq{ -1 };  // тип, который сыграть в ближайшем кадре потока игры
 static ms_t s_voiceAt = 0, s_autoNext = 0;
 static int s_lastType = -1;
+static thread_local bool s_replayingAlienVoice = false;
+static thread_local ms_t s_nativeVoiceAt[12]{};
+static void OnNativeAlienVoice(Invocation& inv) {
+  const unsigned type = inv.arg[0];
+  if (!npc || inv.ecx != npc + 0x11a0 || type >= std::size(s_nativeVoiceAt)) return;
+  s_nativeVoiceAt[type] = NowMs();
+  if (!s_replayingAlienVoice && !photo.on) MpSendAlienVoice(int(type));
+}
+void PlayRemoteAlienVoice(addr alien, int type) {
+  if (!alien || type < 0 || size_t(type) >= std::size(s_nativeVoiceAt) || NowMs() - s_nativeVoiceAt[type] < 180) return;
+  s_replayingAlienVoice = true;
+  const bool played = Safe([&] { Fn<AlienVocalFn>(va::AlienVocal)(alien + 0x11a0, type); });
+  s_replayingAlienVoice = false;
+  if (played) Log("mp voice: remote Alien type %d", type);
+}
 void ActAlienVoice(int type) {
   if (!npc || type < 0) return;
   s_voiceReq = type;
@@ -594,6 +610,7 @@ void InstallAlienExtra() {
   s_pdRet = VA(va::PosDistRhsRet);
   Attach(VA(va::PosDistRhs), OnPdRhsEnter, OnPdRhsLeave, false);  // горячий геттер: без замка, только чтение глобалов
   Attach(VA(va::LocoUpdate), nullptr, OnVoiceGameTick);
+  Attach(VA(va::AlienVocal), OnNativeAlienVoice, nullptr, false, true);
   Attach(VA(va::LookSyncFromChar), OnLookSyncEnter, nullptr, false);  // горячий (все объекты взгляда): без замка
   Attach(VA(va::LookPhase), nullptr, OnLookPhaseLeave, false);           // тоже горячий
   Attach(VA(va::OverlayUpdate), nullptr, OnOverlayUpdateLeave);

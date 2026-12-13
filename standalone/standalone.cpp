@@ -193,6 +193,78 @@ static PresentFn s_present = nullptr;
 static IDXGISwapChain* s_sc = nullptr;
 static ID3D11Device* s_dev = nullptr;
 static ID3D11DeviceContext* s_ctx = nullptr;
+using HuntDrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+static HuntDrawIndexedFn s_huntDrawIndexed = nullptr;
+static ID3D11RasterizerState* s_huntScissor = nullptr;
+static D3D11_RASTERIZER_DESC s_huntRasterDesc{};
+
+static void STDMETHODCALLTYPE DrawHuntIndexed(ID3D11DeviceContext* ctx, UINT indices, UINT first, INT base) {
+  const float opacity = CamHuntDrawOpacity();
+  if (opacity >= 1.f || ctx != s_ctx || !s_dev) {
+    s_huntDrawIndexed(ctx, indices, first, base);
+    return;
+  }
+  // Keep the original material, depth and lighting. Reveal distributed strips of its real geometry.
+  D3D11_VIEWPORT viewport[2]{};
+  UINT viewCount = 2;
+  ctx->RSGetViewports(&viewCount, viewport);
+  if (viewCount != 1 || viewport[0].Height < 16.f) {
+    s_huntDrawIndexed(ctx, indices, first, base);
+    return;
+  }
+  ID3D11RasterizerState* original = nullptr;
+  ctx->RSGetState(&original);
+  D3D11_RASTERIZER_DESC desc{};
+  if (original) original->GetDesc(&desc);
+  else {
+    desc.FillMode = D3D11_FILL_SOLID;
+    desc.CullMode = D3D11_CULL_BACK;
+    desc.DepthClipEnable = TRUE;
+  }
+  const bool hadScissor = desc.ScissorEnable != FALSE;
+  D3D11_RECT saved[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+  UINT savedCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  ctx->RSGetScissorRects(&savedCount, saved);
+  desc.ScissorEnable = TRUE;
+  if (!s_huntScissor || memcmp(&desc, &s_huntRasterDesc, sizeof desc) != 0) {
+    if (s_huntScissor) s_huntScissor->Release();
+    s_huntScissor = nullptr;
+    if (SUCCEEDED(s_dev->CreateRasterizerState(&desc, &s_huntScissor))) s_huntRasterDesc = desc;
+  }
+  if (s_huntScissor) {
+    const LONG left = LONG(viewport[0].TopLeftX), top = LONG(viewport[0].TopLeftY);
+    const LONG right = left + LONG(viewport[0].Width), bottom = top + LONG(viewport[0].Height);
+    const LONG band = std::max<LONG>(6, (bottom - top + 55) / 56);
+    ctx->RSSetState(s_huntScissor);
+    for (LONG row = top, i = 0; row < bottom; row += band, ++i) {
+      const LONG height = std::min(band, bottom - row);
+      const LONG covered = std::clamp(LONG(opacity * height + .5f), 0L, height);
+      if (!covered) continue;
+      const LONG phase = LONG((UINT(i)*37u ^ UINT(i)*11u >> 1) % UINT(height));
+      const auto drawBand = [&](LONG y0, LONG y1) {
+        D3D11_RECT clip{left, row + y0, right, row + y1};
+        if (hadScissor) {
+          if (!savedCount) return;
+          clip.left = std::max(clip.left, saved[0].left);
+          clip.top = std::max(clip.top, saved[0].top);
+          clip.right = std::min(clip.right, saved[0].right);
+          clip.bottom = std::min(clip.bottom, saved[0].bottom);
+        }
+        if (clip.left >= clip.right || clip.top >= clip.bottom) return;
+        ctx->RSSetScissorRects(1, &clip);
+        s_huntDrawIndexed(ctx, indices, first, base);
+      };
+      drawBand(phase, std::min(height, phase + covered));
+      if (phase + covered > height) drawBand(0, phase + covered - height);
+    }
+    ctx->RSSetScissorRects(savedCount, savedCount ? saved : nullptr);
+    ctx->RSSetState(original);
+  } else {
+    s_huntDrawIndexed(ctx, indices, first, base);
+  }
+  if (original) original->Release();
+}
+
 static ID3D11Texture2D* s_fogDepthCopy = nullptr;
 static ID3D11ShaderResourceView* s_fogDepthView = nullptr;
 static D3D11_TEXTURE2D_DESC s_fogDepthDesc{};
@@ -687,6 +759,7 @@ static void UiShutdown() {
   if (s_hwnd && s_origWndProc && GetWindowLongPtrW(s_hwnd, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&WndProc))
     SetWindowLongPtrW(s_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(s_origWndProc));
   SharpenRelease();
+  if (s_huntScissor) s_huntScissor->Release(), s_huntScissor = nullptr;
   if (ImGui::GetCurrentContext()) {
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
@@ -1235,7 +1308,9 @@ static bool InstallPresentHook() {
   HRESULT hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
   if (FAILED(hr)) hr = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
   void* present = nullptr;
+  void* drawIndexed = nullptr;
   if (SUCCEEDED(hr) && sc) present = (*reinterpret_cast<void***>(sc))[8];
+  if (SUCCEEDED(hr) && ctx) drawIndexed = (*reinterpret_cast<void***>(ctx))[12];
   if (sc) sc->Release();
   if (ctx) ctx->Release();
   if (dev) dev->Release();
@@ -1245,6 +1320,10 @@ static bool InstallPresentHook() {
   s_presentTarget = present;
   MH_STATUS s = MH_CreateHook(present, reinterpret_cast<void*>(&HookPresent), reinterpret_cast<void**>(&s_present));
   if (s != MH_OK) return Log("ImGui: MH_CreateHook(Present): %s", MH_StatusToString(s)), false;
+  if (drawIndexed) {
+    s = MH_CreateHook(drawIndexed, reinterpret_cast<void*>(&DrawHuntIndexed), reinterpret_cast<void**>(&s_huntDrawIndexed));
+    if (s != MH_OK) Log("mp hunt: DrawIndexed fade hook unavailable (%s)", MH_StatusToString(s));
+  }
   return true;  // включится вместе со всеми хуками мода (Interceptor::Commit)
 }
 

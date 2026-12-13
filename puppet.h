@@ -44,7 +44,11 @@ void PupCaptureNpcs(bool enabled);
 bool PupEncodeNpcs(uint16_t level, std::vector<std::vector<uint8_t>>& batches);
 bool PupOnNpcBatch(const uint8_t* body, size_t n, uint16_t level);
 void PupForget(uint64_t who);  // игрок вышел
-void PupRemoteAttack(uint64_t who);  // хост: его Чужой ударил (нажал кнопку) — наш Чужой-кукла бьёт здесь
+void PupRemoteAttack(uint64_t who, uint64_t victim, bool localVictim);
+void PupRemoteAlienVoice(uint64_t who, int type);
+void PupRequestLocalCapture();
+bool PupCaptureInProgress();
+void PupNativeCaptureStarted(addr attacker, addr victim);
 // кем играю я (подсказка от лобби: кампания — AMANDA, выживание — выбранный персонаж; пусто — узнать по своей модели)
 void PupSetMyIdentity(const char* ident, bool weak);  // weak — только если по своей модели не узнать
 void PupClear(const char* why);  // отход от лобби: отпустить тела в текущем мире
@@ -59,6 +63,13 @@ std::vector<PupRow> PupSnapshot();
 void PupMapPositions(V3* positions, bool* present, float* yaws, int* floors, size_t count);
 MpSearchHint PupAlienSearchHint();
 void PupRevealAlienSearchHint();
+struct MpHuntFloorSegment { V3 from, to; };
+struct MpAlienRoute {
+  std::vector<MpHuntFloorSegment> segments;
+  float opacity = 0.f;
+};
+MpAlienRoute PupAlienRoute();
+bool PupAlienSightCandidate(addr actor);
 void PupSetHumanBody(int mode);
 void PupPreferSamuels(bool enabled);
 int PupHumanBody();
@@ -66,6 +77,7 @@ void PupGhost(bool on);  // «зеркало»: своё тело -> кукла 
 bool PupGhostOn();
 struct Invocation;
 bool PupLocalAppearanceHidesAmanda(addr actor);
+void CamSetHuntBodyOpacity(addr actor, float opacity, bool present = true);
 addr PupLocalAppearanceShadowBody();
 bool PupLocalAppearancePalette(Invocation& inv);
 #ifdef ALIENMOD_DEV_TOOLS
@@ -91,6 +103,4 @@ uint64_t PupAlienOwner(addr ch);
 bool PupOwnsPlayer();      // своя Аманда отдана под куклу (alien_extra.cpp не прячет её, camera.cpp прячет только FP-руки)
 // camera.cpp: правка палитры «из головы» (шея Чужого в позе слоя 7 на время вызова) — нечётное значение, пока правит
 inline std::atomic<uint32_t> g_palEditSeq{ 0 };
-// actors.cpp: удар Чужого по кнопке (ActAttack) — счётчик; mp.cpp шлёт хосту, если я клиент за Чужого
-inline std::atomic<uint32_t> g_localAttackSeq{ 0 };
 void InstallPuppet();

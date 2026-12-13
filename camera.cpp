@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <queue>
 #include <string>
 #include <unordered_map>
 
@@ -293,6 +295,75 @@ static void ApplyParts(int mode) {  // поток игры
     }
   });
   if (mode == 0) s_partOrig.clear();  // чего в модели уже нет — того и не вернуть
+}
+static std::unordered_map<addr, std::unordered_map<std::string, uint8_t>> s_huntBodyParts;
+struct HuntRenderParts { float opacity; std::vector<addr> submodels; };
+static SRWLOCK s_huntRenderLock = SRWLOCK_INIT;
+static std::unordered_map<addr, HuntRenderParts> s_huntRenderParts;
+static std::atomic<bool> s_huntRenderFading{false};
+static thread_local float s_huntDrawOpacity = 1.f;
+
+float CamHuntDrawOpacity() { return s_huntDrawOpacity; }
+
+static void HuntRenderPacketEnter(Invocation& inv) {
+  memcpy(inv.text, &s_huntDrawOpacity, sizeof s_huntDrawOpacity);
+  s_huntDrawOpacity = 1.f;
+  if (!s_huntRenderFading || !inv.arg[0]) return;
+  addr submodel = 0;
+  if (!SafeRead(inv.arg[0], submodel)) return;
+  AcquireSRWLockShared(&s_huntRenderLock);
+  for (const auto& entry : s_huntRenderParts) {
+    const auto& parts = entry.second;
+    if (std::find(parts.submodels.begin(), parts.submodels.end(), submodel) != parts.submodels.end()) {
+      s_huntDrawOpacity = parts.opacity;
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&s_huntRenderLock);
+}
+
+static void HuntRenderPacketLeave(Invocation& inv) {
+  memcpy(&s_huntDrawOpacity, inv.text, sizeof s_huntDrawOpacity);
+}
+
+void CamSetHuntBodyOpacity(addr actor, float opacity, bool present) {
+  if (!actor) return;
+  const bool hide = opacity <= 0.f;
+  const bool fade = present && !hide && opacity < 1.f;
+  auto entry = s_huntBodyParts.find(actor);
+  if (hide && entry == s_huntBodyParts.end())
+    entry = s_huntBodyParts.try_emplace(actor).first;
+  if (fade) {
+    HuntRenderParts render{opacity, {}};
+    Safe([&] { ForSubmodels(actor, [&](addr sub) { render.submodels.push_back(sub); }); });
+    AcquireSRWLockExclusive(&s_huntRenderLock);
+    s_huntRenderParts.insert_or_assign(actor, std::move(render));
+    s_huntRenderFading = true;
+    ReleaseSRWLockExclusive(&s_huntRenderLock);
+  }
+  if (present && entry != s_huntBodyParts.end()) Safe([&] {
+    ForSubmodels(actor, [&](addr sub) {
+      const addr flags = Fn<SubFlagsFn>(va::SubFlags)(sub);
+      if (!flags) return;
+      const uint8_t current = rd<uint8_t>(flags + 7);
+      const char* name = SubName(sub);
+      if (hide) {
+        if (current) {
+          entry->second.insert_or_assign(name, current);
+          wr<uint8_t>(flags + 7, 0);
+        }
+      } else if (const auto saved = entry->second.find(name); !current && saved != entry->second.end()) {
+        wr<uint8_t>(flags + 7, saved->second);
+      }
+    });
+  });
+  if (!hide && entry != s_huntBodyParts.end()) s_huntBodyParts.erase(entry);
+  if (!fade && s_huntRenderFading) {
+    AcquireSRWLockExclusive(&s_huntRenderLock);
+    s_huntRenderParts.erase(actor);
+    s_huntRenderFading = !s_huntRenderParts.empty();
+    ReleaseSRWLockExclusive(&s_huntRenderLock);
+  }
 }
 // ---- голова Чужого в виде из головы: череп (SKULL01), купол (SHELL01) и crusher — отдельные части модели, их прячем так
 // же, как части Аманды (флаг +7, прежние флаги — по имени). Шея и пасть — в общей модели ALIEN, отдельно их не спрятать:
@@ -686,6 +757,22 @@ bool ViewDir(V3& from, V3& dir) {
   });
   return ok;
 }
+bool CamReadHuntView(HuntCamera& view) {
+  bool valid = false;
+  Safe([&] {
+    const addr camera = rp(CamG() + 0x1d8);
+    if (!camera) return;
+    const addr block = camera + 0x28;
+    const float x = rf(block + 4), y = rf(block + 8), z = rf(block + 12), w = rf(block + 16);
+    const float fov = rf(block + 0x20);
+    if (!(fov > 5.f && fov < 140.f) || !((x*x + y*y + z*z + w*w) > .5f)) return;
+    view = {rv3(block + 0x14), {1 - 2*(y*y + z*z), 2*(x*y + w*z), 2*(x*z - w*y)},
+            {2*(x*y - w*z), 1 - 2*(x*x + z*z), 2*(y*z + w*x)},
+            {2*(x*z + w*y), 2*(y*z - w*x), 1 - 2*(x*x + y*y)}, fov};
+    valid = true;
+  });
+  return valid;
+}
 static void FpFreeTrack() {  // вышли из вида из головы — в следующий раз начать заново; за спиной — туда же, куда смотрели
   const int c = camMode;
   if (s_fpWasCam == 1 && c != 1 && fpHave && fpFree && player) Safe([] { wf(player + 0x174, fpYaw); });
@@ -1074,6 +1161,13 @@ void CameraShutdown(bool mayCallGame) {
   if (mayCallGame && player && s_partsOf == player && !s_partOrig.empty()) Safe([] { ApplyParts(0); });  // части Аманде
   if (mayCallGame && npc && s_headOf == npc && !s_headOrig.empty()) Safe([] { ApplyAlienHead(npc, false); });  // голова Чужому
   if (mayCallGame) SetAppearanceShadowBody(0);
+  if (mayCallGame && !s_huntBodyParts.empty()) {
+    const auto activeActors = ActiveChars();
+    while (!s_huntBodyParts.empty()) {
+      const addr actor = s_huntBodyParts.begin()->first;
+      CamSetHuntBodyOpacity(actor, 1.f, std::find(activeActors.begin(), activeActors.end(), actor) != activeActors.end());
+    }
+  }
   if (s_nearCam) Safe([] { wf(s_nearCam + 0x4c, s_nearOrig); }), s_nearCam = 0;  // ближняя плоскость камеры — как была
   if (camMode != 0 || camWant) {
     camWant = 0;
@@ -1456,6 +1550,115 @@ bool NavClear(const V3& from, const V3& to) {
   return Fn<NavRayFn>(va::NavRay)(nav, addr(s_nFrom), addr(s_nTo), addr(s_nHit), filt, 0) != 0;
 }
 
+std::vector<V3> CamBuildHuntRoute(V3 start, V3 target) {
+  const float range = std::hypot(start.x - target.x, start.y - target.y, start.z - target.z);
+  if (!hkWorld || !player || !std::isfinite(range) || range < .20f || range > 32.f) return {};
+  std::vector<V3> result;
+  if (!Safe([&] {
+    const auto floor = [](V3& at, float tolerance) {
+      float y;
+      if (!RayDown(at.x, at.y + .40f, at.z, .40f + tolerance, y) ||
+          s_rNrm[1] < .52f || std::abs(y - at.y) > tolerance) return false;
+      at.y = y;
+      return true;
+    };
+    const auto anchor = [&](V3& at) {
+      if (floor(at, .65f)) return true;
+      constexpr float offsets[][2]{{1,0}, {-1,0}, {0,1}, {0,-1}, {.707f,.707f}, {-.707f,.707f}, {.707f,-.707f}, {-.707f,-.707f}};
+      for (float radius : {.28f, .56f}) for (const auto& offset : offsets) {
+        V3 nearby{at.x + offset[0]*radius, at.y, at.z + offset[1]*radius};
+        if (floor(nearby, .65f)) { at = nearby; return true; }
+      }
+      return false;
+    };
+    if (!anchor(start) || !anchor(target)) return;
+    const auto distance = [](V3 a, V3 b) { return std::hypot(a.x - b.x, a.z - b.z); };
+    const auto walk = [&](V3 a, V3 b) {
+      if (std::abs(a.y - b.y) > .40f) return false;
+      V3 middle{(a.x + b.x)*.5f, (a.y + b.y)*.5f, (a.z + b.z)*.5f};
+      if (!floor(middle, .27f) || std::abs(middle.y-a.y) > .35f || std::abs(middle.y-b.y) > .35f) return false;
+      a.y += .30f;
+      b.y += .30f;
+      V3 hit;
+      if (RayHit(a, b, hit)) return false;
+      if (NavClear(a, b)) return true;
+      // Manual Alien movement can reach floor outside Amanda's navigation mesh.
+      const float len = distance(a, b);
+      if (len < .01f) return true;
+      const float sideX = (b.z-a.z)*.12f/len, sideZ = (a.x-b.x)*.12f/len;
+      for (float side : {-1.f, 1.f}) {
+        if (RayHit({a.x + side*sideX, a.y + .40f, a.z + side*sideZ},
+                   {b.x + side*sideX, b.y + .40f, b.z + side*sideZ}, hit)) return false;
+      }
+      return true;
+    };
+    const auto append = [&](V3 a, V3 b, std::vector<V3>& line) {
+      const int count = std::max(1, int(std::ceil(distance(a, b) / .48f)));
+      V3 previous = a;
+      const size_t restore = line.size();
+      for (int i = 1; i <= count; ++i) {
+        const float u = float(i) / count;
+        V3 point{a.x + (b.x - a.x)*u, a.y + (b.y - a.y)*u, a.z + (b.z - a.z)*u};
+        if (!floor(point, .36f) || !walk(previous, point)) {
+          line.resize(restore);
+          return false;
+        }
+        line.push_back(point);
+        previous = point;
+      }
+      return true;
+    };
+    result.push_back(start);
+    if (append(start, target, result)) return;
+    result.clear();
+
+    constexpr float step = .65f;
+    constexpr int radius = 62, width = 2*radius + 1;
+    struct Node { V3 at{}; float cost = std::numeric_limits<float>::infinity(); int parent = -1; };
+    std::unordered_map<int, Node> nodes;
+    using OpenEntry = std::pair<float, int>;
+    std::priority_queue<OpenEntry, std::vector<OpenEntry>, std::greater<OpenEntry>> open;
+    const int first = radius*width + radius;
+    nodes.emplace(first, Node{start, 0.f, -1});
+    open.emplace(distance(start, target), first);
+    for (int iterations = 0; iterations < 200 && !open.empty();) {
+      const auto [estimate, index] = open.top();
+      open.pop();
+      const Node node = nodes.at(index);
+      const float remaining = distance(node.at, target);
+      if (estimate > node.cost + remaining + .001f) continue;
+      ++iterations;
+      std::vector<V3> tail;
+      if (remaining < 1.8f && append(node.at, target, tail)) {
+        std::vector<V3> turns;
+        for (int at = index; at >= 0; at = nodes.at(at).parent) turns.push_back(nodes.at(at).at);
+        result.push_back(start);
+        for (size_t i = turns.size() - 1; i > 0; --i) {
+          if (!append(turns[i], turns[i - 1], result)) {
+            result.clear();
+            return;
+          }
+        }
+        result.insert(result.end(), tail.begin(), tail.end());
+        return;
+      }
+      const int x = index % width, z = index / width;
+      for (int dz = -1; dz <= 1; ++dz) for (int dx = -1; dx <= 1; ++dx) {
+        if ((dx == 0 && dz == 0) || x + dx < 0 || x + dx >= width || z + dz < 0 || z + dz >= width) continue;
+        const int next = index + dz*width + dx;
+        const float cost = node.cost + (dx && dz ? step*1.414214f : step);
+        const auto seen = nodes.find(next);
+        if (seen != nodes.end() && seen->second.cost <= cost) continue;
+        V3 at{start.x + (x + dx - radius)*step, node.at.y, start.z + (z + dz - radius)*step};
+        if (!floor(at, .36f) || !walk(node.at, at)) continue;
+        nodes[next] = {at, cost, index};
+        open.emplace(cost + distance(at, target), next);
+      }
+    }
+  })) return {};
+  return result;
+}
+
 // Мир Havok пересоздаётся с каждым уровнем (старый — освобождён: лучи в него падали, «err duct / err col»), а миров
 // бывает два, и игра пускает лучи то в один, то в другой (прошлая версия переключалась туда-сюда 60 раз в секунду).
 // 0xb48890 — внутренний луч самой HkRay: мир виден, только когда игра (или мод) пускает лучи. Поэтому хук лишь
@@ -1600,6 +1803,11 @@ void InstallCamera() {
   if (!ResolveNeed("Camera", {{"AnimInputUpdate", va::AnimInputUpdate}, {"LocoUpdate", va::LocoUpdate}, {"FollowUpdate", va::FollowUpdate}, {"FollowCalculate", va::FollowCalculate}, {"HkWorldUse", va::HkWorldUse}, {"SoundRoomQuery", va::SoundRoomQuery}, {"SoundCameraSubmit", va::SoundCameraSubmit}, {"CamVelocity", va::CamVelocity}, {"CamSubmit", va::CamSubmit}, {"SkinPalette", va::SkinPalette}, {"CamSetEntity", va::CamSetEntity}, {"CamActivate", va::CamActivate}, {"RenderRoom", va::RenderRoom}, {"PovManager", va::PovManager}, {"CamOrbitConst", va::CamOrbitConst}, {"CamDegConst", va::CamDegConst}})) return;
 
   using Interceptor::Attach;
+  uint32_t packetSignature = 0;
+  if (SafeRead(VA(0x0098fcc0), packetSignature) && packetSignature == 0x5310ec83)
+    Attach(VA(0x0098fcc0), HuntRenderPacketEnter, HuntRenderPacketLeave, false, true);
+  if (SafeRead(VA(0x0098fdb0), packetSignature) && packetSignature == 0x83ec8b55)
+    Attach(VA(0x0098fdb0), HuntRenderPacketEnter, HuntRenderPacketLeave, false, true);
   Attach(VA(va::AnimInputUpdate), OnCamTick, nullptr);
   Attach(VA(va::LocoUpdate), OnCamTick, HoldAmandaBodyYaw);
   Attach(VA(va::FollowUpdate), OnFollowUpdateEnter, OnFollowUpdateLeave);

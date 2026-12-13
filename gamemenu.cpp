@@ -237,6 +237,9 @@ std::atomic<DWORD> s_uiTid{ 0 };            // поток интерфейса �
 std::atomic<bool> s_releaseReq{ false };   // загрузка началась не в потоке интерфейса — тик отпустит объекты меню
 std::atomic<bool> s_pauseBackRequested{ false };
 std::atomic<bool> s_mapBackRequested{ false };
+std::atomic<int> s_mapWheel{ 0 };
+std::atomic<uint64_t> s_mapWheelLast[2]{};
+bool s_mapCursorUnlocked = false;
 std::atomic<ms_t> s_mapSeenAt{ 0 };
 std::atomic<addr> s_mapScreen{ 0 };
 std::atomic<int> s_alienMapFloor{ -1 };
@@ -339,7 +342,7 @@ void UpdateMapMarker(addr movie, const GValue& pan, size_t slot, bool visible, d
         VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &marker, "flash.display.Shape", nullptr, 0);
         GValue graphics{};
         if (Get(marker, "graphics", graphics)) {
-          const GValue edge[]{ Int(0x10232a), Number(0.95) }, fill[]{ Int(0x71ecff), Number(1.0) };
+          const GValue edge[]{Int(0x10232a), Number(.95)}, fill[]{Int(0x71ecff), Number(1.0)};
           const GValue outer[]{ Int(0), Int(0), Int(7) }, inner[]{ Int(0), Int(0), Int(4) };
           Call(graphics, "beginFill", edge, 2);
           Call(graphics, "drawCircle", outer, 3);
@@ -386,13 +389,21 @@ void UpdateSearchArea(addr movie, const GValue& pan, bool visible, double x, dou
         VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &marker, "flash.display.Shape", nullptr, 0);
         GValue graphics{};
         if (Get(marker, "graphics", graphics)) {
-          const GValue edge[]{Number(1.5), Int(0xf5c45d), Number(.9)};
-          const GValue fill[]{Int(0xf5c45d), Number(.12)};
-          const GValue circle[]{Int(0), Int(0), Int(50)};
-          Call(graphics, "lineStyle", edge, 3);
-          Call(graphics, "beginFill", fill, 2);
+          const GValue inner[]{Number(1), Int(0xe4e9e9), Number(.58)};
+          const GValue outer[]{Number(1), Int(0xe4e9e9), Number(.72)};
+          const GValue circle[]{Int(0), Int(0), Int(44)};
+          Call(graphics, "lineStyle", inner, 3);
           Call(graphics, "drawCircle", circle, 3);
-          Call(graphics, "endFill");
+          Call(graphics, "lineStyle", outer, 3);
+          constexpr int dashes = 32;
+          constexpr double step = 6.283185307179586 / dashes;
+          for (int i = 0; i < dashes; ++i) {
+            const double start = i * step;
+            const GValue from[]{Number(50.0 * std::cos(start)), Number(50.0 * std::sin(start))};
+            const GValue to[]{Number(50.0 * std::cos(start + .56 * step)), Number(50.0 * std::sin(start + .56 * step))};
+            Call(graphics, "moveTo", from, 2);
+            Call(graphics, "lineTo", to, 2);
+          }
         }
         Rel(graphics);
       }
@@ -407,8 +418,8 @@ void UpdateSearchArea(addr movie, const GValue& pan, bool visible, double x, dou
   if (visible && IsObj(marker)) {
     Set(marker, "x", Number(x));
     Set(marker, "y", Number(y));
-    Set(marker, "width", Number(w));
-    Set(marker, "height", Number(h));
+    Set(marker, "width", Number(std::min(w, h)));
+    Set(marker, "height", Number(std::min(w, h)));
   }
   Set(marker, "visible", Bool(visible));
   Rel(marker);
@@ -570,21 +581,101 @@ void OnMapOpened(Invocation& inv) {
   if (restore.field) Safe([&] { wr<int>(restore.field, restore.original); });
 }
 
-void OnMapPlayerPosition(Invocation& inv) {
+void OnMapProjectPlayer(Invocation& inv) {
+  if (inv.ra != VA(0x0082760d) || !(inv.retval() & 0xff) || !npc || !MpAlienGameplay()) return;
+  Safe([&] {
+    const addr game = rp(VA(va::GameGlobals)), actor = npc;
+    const MapProjection map = ReadMapProjection(game ? rp(game + 0x44) : 0);
+    if (!map.Valid()) return;
+    const V3 at = rv3(actor + 0x70);
+    double u = 0, v = 0;
+    map.Normalize(at, u, v);
+    if (!std::isfinite(u) || !std::isfinite(v)) return;
+    wf(inv.arg[0], float(u));
+    wf(inv.arg[1], float(v));
+    wv3(inv.ecx + 0x1cd0, at.x, at.y, at.z);
+  });
+}
+
+void OnMapPlayerAngle(Invocation& inv) {
   if (!npc || !MpAlienGameplay()) return;
   Safe([&] {
     const addr game = rp(VA(va::GameGlobals)), actor = npc;
     const MapProjection map = ReadMapProjection(game ? rp(game + 0x44) : 0);
-    if (!actor || !map.Valid()) return;
-    double u = 0, v = 0;
-    map.Normalize(rv3(actor + 0x70), u, v);
+    if (!map.Valid()) return;
     const float yaw = rf(actor + 0x174);
     const V3 facing{std::sin(yaw), 0.f, std::cos(yaw)};
-    const float values[]{float(u), float(v),
-        float(std::atan2(MapProjection::Dot(facing, map.horizontal), MapProjection::Dot(facing, map.vertical)))};
-    if (std::isfinite(values[0]) && std::isfinite(values[1]) && std::isfinite(values[2]))
-      std::memcpy(inv.args, values, sizeof values);
+    const float angle = float(std::atan2(MapProjection::Dot(facing, map.horizontal),
+                                        MapProjection::Dot(facing, map.vertical)));
+    if (std::isfinite(angle)) std::memcpy(inv.args + 2, &angle, sizeof angle);
   });
+}
+
+void OnMapPopulateObjectives(Invocation& inv) {
+  if (!MpAlienGameplay()) return;
+  const MpSnap session = MpSnapshot();
+  const auto survivor = std::find_if(session.members.begin(), session.members.end(), [&](const MpMember& member) {
+    return member.id && member.id != session.me && member.avatar == AV_HUMAN && !member.name.empty();
+  });
+  std::string title = L("Найти выживших", "Find the survivors");
+  if (survivor != session.members.end()) title = std::string(L("Найти ", "Find ")) + survivor->name;
+#ifdef ALIENMOD_DEV_TOOLS
+  else if (PupLocalSearchHintPreview()) title = L("Найти Тейлор", "Find Taylor");
+#endif
+  Safe([&] {
+    const addr screen = inv.ecx;
+    const addr movie = rp(screen + 8), rootAt = rp(screen + 0xc8);
+    if (!movie || !rootAt) return;
+    const GValue root = *reinterpret_cast<const GValue*>(rootAt);
+    if (!IsObj(root)) return;
+    MovieLock lock(movie);
+    if (!lock.ok) return;
+    const GValue heading = Str(title.c_str());
+    const GValue description = Str(L("Надо найти и поймать выживших.", "Find and catch the survivors."));
+    const bool main = Call(root, "cache_primary_text", &heading, 1);
+    const bool info = Call(root, "cache_primary_info_text", &description, 1);
+    const GValue exit[]{Str(""), Bool(false)};
+    Call(root, "set_exit_objective", exit, std::size(exit));
+    bool secondary = false;
+    for (int i = 0; i < 5; ++i) {
+      const GValue row[]{Str(i == 0 ? L("Выследить и поймать", "Track and catch") : ""), Number(i), Bool(false)};
+      const bool cached = Call(root, "cache_secondary_objective_visual", row, std::size(row));
+      if (i == 0) secondary = cached;
+    }
+#ifdef ALIENMOD_DEV_TOOLS
+    Log("mp map: hunt objective heading=%d description=%d right=%d", int(main), int(info), int(secondary));
+#else
+    (void)main;
+    (void)info;
+    (void)secondary;
+#endif
+  });
+}
+
+void ApplyMapWheel(addr movie, const GValue& root, int direction) {
+  const addr asRoot = AsRoot(movie);
+  if (!asRoot) return;
+  GValue nullValue{}, event{};
+  nullValue.type = 1;  // Scaleform Value::VT_Null
+  const GValue args[]{Str("mouseWheel"), Bool(true), Bool(false), Number(0), Number(0), nullValue,
+                      Bool(false), Bool(false), Bool(false), Bool(false), Int(direction)};
+  VSlot<CreateObjectFn>(asRoot, 0xb8)(asRoot, &event, "flash.events.MouseEvent", args, std::size(args));
+  // The authored mouseWheelHandler is private. Dispatch the public event so the
+  // movie's existing listener uses MOUSE_WHEEL_ZOOM_SPEED with its own limits.
+  const bool created = IsObj(event);
+  const bool zoomed = created && Call(root, "dispatchEvent", &event, 1);
+  Rel(event);
+#ifdef ALIENMOD_DEV_TOOLS
+  Log("mp map: stock scroll %s event=%d dispatched=%d", direction > 0 ? "in" : "out", int(created), int(zoomed));
+#else
+  (void)zoomed;
+#endif
+}
+
+void ResetMapCursor() {
+  if (!s_mapCursorUnlocked) return;
+  s_mapCursorUnlocked = false;
+  if (!g_uiMenuShown) MenuCursor(false);
 }
 
 void OnMapFrame(Invocation& inv) {
@@ -592,23 +683,38 @@ void OnMapFrame(Invocation& inv) {
   const bool active = MpSessionInProgress() && !alien;
   const bool wanted = active || alien;
   static bool markersDrawn = false;
-  static addr alienMapRoot = 0, alienMapAsset = 0;
+  static addr alienMapRoot = 0;
+  static bool alienMarkerVisible = false;
+  static int wheelRemainder = 0;
   Safe([&] {
     const addr screen = inv.ecx;
     if (!screen || !rd<uint8_t>(screen + 0x28) || !rd<uint8_t>(screen + 0x1cc0)) {
-      if (s_mapScreen == screen) s_mapScreen = 0, s_mapSeenAt = 0, s_mapBackRequested = false;
+      if (s_mapScreen == screen) {
+        s_mapScreen = 0, s_mapSeenAt = 0, s_mapBackRequested = false;
+        ResetMapCursor();
+      }
       return;
     }
     const addr rootAddress = rp(screen + 0xc8), movie = rp(screen + 8);
     const GValue root = rootAddress ? *reinterpret_cast<const GValue*>(rootAddress) : GValue{};
     if (!movie || !IsObj(root)) return;
     const ms_t now = NowMs();
-    const bool opening = s_mapScreen != screen || now - s_mapSeenAt.load() > 250;
+    const bool newScreen = s_mapScreen != screen;
+    if (newScreen || !alien) {
+      s_mapWheel = 0;
+      s_mapWheelLast[0] = s_mapWheelLast[1] = 0;
+      wheelRemainder = 0;
+    }
+    const bool opening = newScreen || now - s_mapSeenAt.load() > 250;
     s_mapScreen = screen;
     s_mapSeenAt = now;
+    if (alien && !s_mapCursorUnlocked) {
+      MenuCursor(true);
+      s_mapCursorUnlocked = true;
+    } else if (!alien) ResetMapCursor();
     static ms_t lastDraw = 0;
     const bool backRequested = s_mapBackRequested.load();
-    if (!backRequested && (!wanted ? !markersDrawn : !opening && now - lastDraw < 80)) return;
+    if (!backRequested && (!wanted ? !markersDrawn : !opening && !s_mapWheel.load() && now - lastDraw < 80)) return;
     V3 peers[kMpMaxClients]{};
     bool present[kMpMaxClients]{};
     float yaws[kMpMaxClients]{};
@@ -624,28 +730,26 @@ void OnMapFrame(Invocation& inv) {
     if (!wanted && !markersDrawn) return;
     markersDrawn = wanted;
     lastDraw = now;
+    if (alien) {
+      wheelRemainder += std::clamp(s_mapWheel.exchange(0), -6 * WHEEL_DELTA, 6 * WHEEL_DELTA);
+      const int steps = wheelRemainder / WHEEL_DELTA;
+      wheelRemainder %= WHEEL_DELTA;
+      for (int step = 0; step < std::abs(steps); ++step) ApplyMapWheel(movie, root, steps > 0 ? 1 : -1);
+    }
     if (alien) PupRevealAlienSearchHint();
     GValue pan{}, asset{}, anchor{};
     if (Get(root, "mapParentyo", pan) && IsObj(pan)) {
       double ax = 0, ay = 0, mx = 0, my = 0;
       const bool hasAsset = InvokeResult(pan, "getChildAt", asset, Int(0)) && IsObj(asset);
       if (alien) {
-        Call(root, "hide_player");
-        if (opening || alienMapRoot != root.v[0] || alienMapAsset != asset.v[0]) {
-          const GValue current = Bool(false);
-          Call(root, "SetIsCurrentArea", &current, 1);
-          alienMapAsset = asset.v[0];
+        if (newScreen || alienMapRoot != root.v[0]) {
+          Call(root, "hide_player");
+          alienMarkerVisible = false;
         }
         alienMapRoot = root.v[0];
-        double frame = 0, last = 0;
-        if (hasAsset && GetNumber(asset, "currentFrame", frame) &&
-            GetNumber(asset, "totalFrames", last) && last > frame) {
-          const GValue full = Int(int(last));
-          Call(asset, "gotoAndStop", &full, 1);
-        }
       } else {
         if (alienMapRoot == root.v[0]) Call(root, "show_player");
-        alienMapRoot = alienMapAsset = 0;
+        alienMapRoot = 0;
       }
       const bool ready = hasAsset &&
           Get(asset, "startmarker_mc", anchor) && GetNumber(anchor, "x", ax) && GetNumber(anchor, "y", ay) &&
@@ -688,9 +792,23 @@ void OnMapFrame(Invocation& inv) {
       const int alienFloor = s_alienMapFloor.load();
       // Some layouts extend past the normalized rectangle. The native player
       // projection accepts those coordinates and pans to them on opening.
-      const bool showAlien = actor && (alienFloor < 0 || selected == alienFloor) &&
-          project(rv3(actor + 0x70), x, y);
-      UpdateMapMarker(movie, pan, kMpMaxClients, showAlien, x, y, showAlien ? rotationFor(rf(actor + 0x174)) : 0.0);
+      const V3 alienPosition = actor ? rv3(actor + 0x70) : V3{};
+      const bool showAlien = actor && (alienFloor < 0 || selected == alienFloor) && project(alienPosition, x, y);
+      if (alien && showAlien != alienMarkerVisible) {
+        if (Call(root, showAlien ? "show_player" : "hide_player")) {
+          alienMarkerVisible = showAlien;
+          if (showAlien) {
+            Set(root, "disable_objective_markers", Bool(true));
+#ifdef ALIENMOD_DEV_TOOLS
+            Log("mp map: native marker floor=%d world=%.2f %.2f %.2f", selected,
+                double(alienPosition.x), double(alienPosition.y), double(alienPosition.z));
+#endif
+          }
+        }
+      }
+#ifdef ALIENMOD_DEV_TOOLS
+      if (newScreen) UpdateMapMarker(movie, pan, kMpMaxClients, false, 0, 0, 0);
+#endif
       const MpSearchHint hint = alien ? PupAlienSearchHint() : MpSearchHint{};
       const bool sameFloor = mapSystem && (hint.floor < 0 || hint.floor == selected);
       const bool showArea = hint.phase == MpSearchPhase::Revealed && sameFloor && project(hint.center, x, y);
@@ -1548,7 +1666,10 @@ void OnRunCallbacks(Invocation&) {
 void OnScreenClose(Invocation& inv) {
   const addr screen = inv.ecx;
   if (!screen) return;
-  if (s_mapScreen == screen) s_mapScreen = 0, s_mapSeenAt = 0, s_mapBackRequested = false;
+  if (s_mapScreen == screen) {
+    s_mapScreen = 0, s_mapSeenAt = 0, s_mapBackRequested = false;
+    ResetMapCursor();
+  }
   Busy busy;
   if (!busy.ok) return;
   for (MenuKind& k : s_menus) {
@@ -1643,6 +1764,14 @@ bool GameMenuMapBack() {
   s_mapBackRequested = true;
   return true;
 }
+void GameMenuMapWheel(int delta, bool raw) {
+  if (!delta) return;
+  const uint64_t now = NowMs();
+  const uint64_t other = s_mapWheelLast[!raw].exchange(0);
+  if (int16_t(other) == delta && now - (other >> 16) <= 16) return;
+  s_mapWheelLast[raw] = (now << 16) | uint16_t(delta);
+  s_mapWheel.fetch_add(delta);
+}
 
 // мультиплеер запускает режим (mp.cpp, StartMode — поток интерфейса, секция интерфейса взята): свои объекты меню отпустить
 // до закрытия экрана. Изнутри слушателя SteamAPI_RunCallbacks перехват FUN_00804f30 не срабатывает (вложенные хуки в
@@ -1676,6 +1805,8 @@ void InstallGameMenu() {
   else Log("game menu: steam_api.dll / SteamAPI_RunCallbacks not found — no buttons in the game menu");
   Attach(VA(gva::ScreenClose), OnScreenClose, nullptr, false);       // экран закрывают — свои объекты отпустить сразу
   constexpr addr mapFrame = 0x008275e0, mapDisabled = 0x00826560, mapPlayerPosition = 0x00827400;
+  constexpr addr mapProjectPlayer = 0x0080bc70;
+  constexpr addr mapPopulateObjectives = 0x0080b9d0;
   constexpr addr mapEnter = 0x00835430, mapOpen = 0x008358f0;
   uint32_t mapSignature = 0;
   if (ResolveSteam() && SafeRead(VA(mapFrame), mapSignature) && mapSignature == 0x83EC8B55u) {
@@ -1683,8 +1814,14 @@ void InstallGameMenu() {
     addr setterName = 0;
     if (SafeRead(VA(mapDisabled + 0x89), setterName) && setterName == VA(0x012fd0cc))
       Attach(VA(mapDisabled), nullptr, OnMapDisabled, false);
-    if (SafeRead(VA(mapPlayerPosition + 0xb8), setterName) && setterName == VA(0x012fd230))
-      Attach(VA(mapPlayerPosition), OnMapPlayerPosition, nullptr, false);
+    uint32_t projectSignature = 0;
+    if (SafeRead(VA(mapProjectPlayer), projectSignature) && projectSignature == 0x6f0c88a1u &&
+        SafeRead(VA(mapPlayerPosition + 0xb8), setterName) && setterName == VA(0x012fd230)) {
+      Attach(VA(mapProjectPlayer), nullptr, OnMapProjectPlayer, false);
+      Attach(VA(mapPlayerPosition), OnMapPlayerAngle, nullptr, false);
+    }
+    if (SafeRead(VA(mapPopulateObjectives + 0x8e), setterName) && setterName == VA(0x012fb610))
+      Attach(VA(mapPopulateObjectives), OnMapPopulateObjectives, nullptr, false);
     uint32_t openSignature = 0;
     if (SafeRead(VA(mapEnter), openSignature) && openSignature == 0x4868FF6Au)
       Attach(VA(mapEnter), OnMapOpen, OnMapOpened, false);

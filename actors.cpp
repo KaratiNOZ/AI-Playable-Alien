@@ -3,7 +3,9 @@
 // Источник: hot.js §4, §6, §7, ai6 + ai10 (+ исправления, см. README), panic, tp, cname, em5, §11.
 #include "game.h"
 #include "interceptor.h"
+#include "mp.h"
 #include "puppet.h"
+#include "resolve.h"
 #include "state.h"
 #include <algorithm>
 #include <cmath>
@@ -87,10 +89,11 @@ static void OnMeleeStartLeave(Invocation& inv) {
   Log("melee start -> state %u (8 = refused)", st);
 }
 static void OnVictimActLeave(Invocation& inv) {  // диагностика: половина жертвы
-  if (!s_classPatched) return;
   addr victim = 0, attacker = 0;
   uint8_t flags = 0;
   Safe([&] { victim = rp(inv.ecx + 4), attacker = rp(inv.ecx + 0xd0), flags = rd<uint8_t>(inv.ecx + 8); });
+  if (!(flags & 0x40)) PupNativeCaptureStarted(attacker, victim);
+  if (!s_classPatched) return;
   Log("victim act: victim %08X attacker %08X flags %02X%s", unsigned(victim), unsigned(attacker), flags,
       (flags & 0x40) ? " (refused)" : "");
 }
@@ -119,10 +122,18 @@ void QueueKill(addr victim, addr attacker, ms_t delayMs) {
 
 void ActAttack() {
   if (ForcedRetreatActive() || InspectionActive()) return;
+  if (MpAlienGameplay()) {
+    attack.keyAt = NowMs();
+    PupRequestLocalCapture();
+    return;
+  }
+  ActAttackUntargeted();
+}
+void ActAttackUntargeted() {
+  if (ForcedRetreatActive() || InspectionActive()) return;
   ms_t t = NowMs();
   Attack& A = attack;
   A.keyAt = t;
-  g_localAttackSeq.fetch_add(1);  // мультиплеер: клиент за Чужого — хост повторит удар (mp.cpp)
   if (alienKillsAndroids && npc) {  // андроид рядом — бьём его (цель подставит хук теста рубильника атаки)
     const addr an = AndroidInReach();
     if (an && androidKillMode == 1) {  // как человека: обычная атака Чужого, андроид на время — «гражданский»
@@ -164,6 +175,24 @@ void ActAttack() {
 // мультиплеер (puppet.cpp): Чужой-кукла бьёт выбранную цель — Аманду хоста, когда другой игрок нажал удар рядом с ней.
 // Как удар по андроиду: цель подставляет хук теста рубильника атаки (forceTarget), обычная проверка «цель — Аманда» молчит
 static ms_t s_remoteUntil = 0;
+bool ActNativeCapture(addr attacker, addr victim) {
+  // The explicit paired branch of Steam ActionMeleeAttack queues the victim's
+  // animation and enters the attacker's primary action using the same variant.
+  constexpr addr startPair = 0x006dc310;
+  uint32_t signature = 0;
+  if (!ResolveSteam() || !attacker || !victim || !SafeRead(VA(startPair), signature) || signature != 0x5324ec83u) return false;
+  using StartPairFn = void(__stdcall*)(addr, addr, uint32_t*, int);
+  bool started = false;
+  Safe([&] {
+    const addr action = rp(attacker + 0x36c);
+    if (!action || !rp(attacker + 0x34b4) || DeathState(victim) != 0) return;
+    if (const auto primary = rd<uint8_t>(action + 0x1a); primary == 0x41 || primary == 0x42) return;
+    uint32_t result[4]{};
+    Fn<StartPairFn>(startPair)(attacker, victim, result, 1);
+    started = result[1] != 8 && rd<uint8_t>(action + 0x1a) == 0x42;
+  });
+  return started;
+}
 void ActAttackTarget(addr target) {
   if (ForcedRetreatActive() || InspectionActive()) return;
   ms_t t = NowMs();
@@ -187,7 +216,8 @@ static void AttackTick() {
   ms_t t = NowMs();
   Attack& A = attack;
   if (photo.on && PhotoTakeAttack(PA_ALIEN) && t - A.keyAt > 900) ActAttack();  // фоторежим: Enter
-  if (camMode != 0 && !photo.on && !hugger && t - A.keyAt > 900) {  // за лицехвата мышь — его (hugger.cpp)
+  if (camMode != 0 && !photo.on && !hugger && !GameMenuMapActive() && !g_mpPauseMenuOpen &&
+      !PupCaptureInProgress() && t - A.keyAt > 900) {
     if (Down(VK_LBUTTON)) ActAttack();
     else if (Down(VK_RBUTTON)) ActNextTarget();  // ПКМ — сменить цель
   }
@@ -316,12 +346,14 @@ static void AiApply() {
 static ms_t s_aiKeyAt = 0;
 bool AlienIgnoresAmanda(addr actor) { return aiMode == 3 && actor && actor == npc && player; }
 
-static void OnAmandaVisualCandidate(Invocation& inv) {
+static void OnAlienVisualCandidate(Invocation& inv) {
   // The same hostility predicate also serves hearing. Intercept only the
   // candidate test in the visual scan before it allocates a sight ray.
-  if (inv.ra != VA(va::SightCandidateRet) || !AlienIgnoresAmanda(npc) ||
-      inv.ecx != npc + 0x280 || inv.arg[0] != player) return;
-  inv.replaceRet(0);
+  const addr alien = npc;
+  if (!alien || inv.ra != VA(va::SightCandidateRet) || inv.ecx != alien + 0x280) return;
+  if (PupAlienSightCandidate(inv.arg[0])) inv.replaceRet(1);
+  else if (AlienIgnoresAmanda(alien) && inv.arg[0] == player) inv.replaceRet(0);
+  else return;
   inv.skip = true;
   inv.skipPop = 4;
 }
@@ -628,7 +660,7 @@ void InstallActors() {
   Attach(VA(va::MeleeStart), OnMeleeStartEnter, OnMeleeStartLeave);
   Attach(VA(va::CharKill), OnAmandaKill, nullptr);
   Attach(VA(va::KilltrapCheckVictim), OnAmandaKilltrap, nullptr);
-  Attach(VA(va::CharacterHostility), OnAmandaVisualCandidate, nullptr);
+  Attach(VA(va::CharacterHostility), OnAlienVisualCandidate, nullptr);
   Attach(VA(va::LogicFlagTest), nullptr, OnAmandaAttackFlag);
   Attach(VA(va::HasMotivation), nullptr, OnAmandaAttackMotivation);
   Attach(VA(va::TriggerSound), OnAlienChargeSound, nullptr);
@@ -638,7 +670,7 @@ void InstallActors() {
   // вылеты «abort»: кто вызвал — в лог, пока процесс ещё жив
   Attach(VA(va::CrtPurecall), [](Invocation& inv) { LogStackChain("PURE VIRTUAL CALL (a destroyed object)", inv.cpu->esp); }, nullptr, false);
   Attach(VA(va::CrtTerminate), [](Invocation& inv) { LogStackChain("TERMINATE (unhandled C++ exception)", inv.cpu->esp); }, nullptr, false);
-  Attach(VA(va::VictimActStart), nullptr, OnVictimActLeave);
+  Attach(VA(va::VictimActStart), nullptr, OnVictimActLeave, false, true);
   Every(8, "amanda", AmandaTick);
   Every(40, "ai", AiTick);
   Every(200, "panic", PanicTick);

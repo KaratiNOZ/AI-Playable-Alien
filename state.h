@@ -352,6 +352,9 @@ void ActVentExitNearAmanda();    // Q: выйти у Аманды (вентил�
 void ExitReset();
 bool ExitBusy();                 // идёт выход из вентиляции (с повторами через другие вентиляции)
 void ActAttack();                // ЛКМ
+void ActAttackUntargeted();
+bool ActNativeCapture(addr attacker, addr victim);
+void PlayRemoteAlienVoice(addr alien, int type);
 void ActAttackTarget(addr target);  // мультиплеер: Чужой-кукла бьёт эту цель (Аманду хоста), как удар по андроиду
 void ActNextTarget();            // ПКМ
 void ActSetAi(int mode, bool replication = false); // 0 ручное, 3 охотится не на Аманду, 2 полный ИИ
@@ -414,6 +417,13 @@ bool VentAmbushPending();
 bool RayDown(float x, float y, float z, float len, float& hitY);  // Havok-луч вниз: высота пола
 bool NavClear(const V3& from, const V3& to);                      // по навмешу Аманды путь свободен
 bool RayHit(const V3& from, const V3& to, V3& hit);                // Havok-луч: первая точка попадания (поток игры)
+struct HuntCamera {
+  V3 origin, right, up, forward;
+  float verticalFov;
+};
+bool CamReadHuntView(HuntCamera& view);
+float CamHuntDrawOpacity();
+std::vector<V3> CamBuildHuntRoute(V3 start, V3 target);
 // ---------- actors.cpp ----------
 bool TpMove(addr e, float x, float y, float z);
 bool HoldActorHorizontal(addr actor, float x, float z);
@@ -488,6 +498,7 @@ void ResetPauseMenuMouse();
 void GameMenuPauseBack();
 bool GameMenuMapActive();
 bool GameMenuMapBack();
+void GameMenuMapWheel(int delta, bool raw);
 void InstallGameMenu();
 void GameMenuPrepareUnload();
 void MenuCursor(bool menuShown);

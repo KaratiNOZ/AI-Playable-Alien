@@ -165,14 +165,16 @@ HMODULE s_steamDll = nullptr;
 struct WHdr { uint32_t magic; uint8_t ver, type; uint16_t n; };
 struct WTrig { uint32_t ent, inst, out; float delay; };
 struct WRetreat { uint64_t target; uint16_t level; };
+struct WAlienAct { uint64_t owner, victim; uint8_t kind, value; };
 #pragma pack(pop)
+static_assert(sizeof(WAlienAct) == 18);
 enum { W_HELLO = 1, W_PING = 2, W_PONG = 3, W_TRIG = 4, W_BYE = 5, W_SELF = 6, W_FORGET = 7, W_LOBBY = 8,
        W_KICK = 9, W_STATE = 10, W_ACT = 11, W_RETREAT = 12, W_READY = 13, W_AI_ALIEN = 14,
        W_MISSION_REQUEST = 15, W_MISSION_PART = 16, W_NPC = 17, W_WORLD_STATE = 18 };
-enum { ACT_ATTACK = 1 };  // W_ACT клиент -> хост: [что]; удар Чужого по кнопке — Чужой-кукла хоста бьёт (puppet.cpp)
+enum { ACT_CAPTURE = 1, ACT_VOICE = 2 };
 enum { KICK_KICKED = 0, KICK_BANNED = 1, KICK_CLOSED = 2, KICK_FULL = 3 };
 constexpr uint32_t kMagic = 0x504D4941;  // "AIMP"
-constexpr uint8_t kVer = 17;  // camera gaze in human STATE
+constexpr uint8_t kVer = 18;  // targeted captures and Alien voice events
 constexpr int kChan = 3, kSelfChan = 7;
 constexpr size_t kTrigPerPacket = 300;
 constexpr uint32_t kOutOnThink = 0x8FECEA29u, kOutRefreshed = 0xAAB30B8Fu;  // ShortGuid("on_think"), ShortGuid("refreshed")
@@ -288,7 +290,7 @@ bool s_lobbyDirty = false;                       // разослать LOBBY с�
 ms_t s_lobbySentAt = 0, s_pingAt = 0;
 std::vector<std::pair<uint64_t, int>> s_kickQ;   // кого выгнать (и почему) — шлёт сетевой поток
 std::vector<uint64_t> s_acceptQ;                 // чьи сессии принять (главный поток просит, сеть принимает)
-std::vector<uint64_t> s_actRelay;                // хост: чей удар Чужого переслать остальным клиентам
+std::vector<WAlienAct> s_localAlienEvents;
 // клиент
 uint64_t s_peer = 0;                             // хост
 std::string s_hostName;
@@ -308,7 +310,6 @@ ms_t s_avatarTryAt = 0, s_alienAvatarRetryAt = 0, s_avatarSaidAt = 0;
 int s_selfTest = 0;
 uint32_t s_selfNonce = 0;
 ms_t s_selfAt = 0, s_lastStateLog = 0, s_lastFriends = 0, s_bodyAt = 0;
-uint32_t s_atkSeen = 0;                          // клиент: удары Чужого, о которых хост уже знает (g_localAttackSeq)
 std::string s_identSent;                         // какое «кем играю» уже отдали puppet.cpp
 // персонажи выживания (Character1..9) — как их зовут модели и сущности игры (puppet.cpp ищет того же в третьем лице)
 const char* const kCharIdent[kMpCharCount] = { "AMANDA", "AXEL", "DALLAS", "RIPLEY", "HUGHES", "LINGARD", "PARKER", "RANSOME", "RICARDO" };
@@ -432,7 +433,7 @@ void ResetWorldTrafficLocked() {
   s_hostKeys.clear();
   s_sentKeys.clear();
   s_rate.clear();
-  s_actRelay.clear();
+  s_localAlienEvents.clear();
 }
 
 void InvalidateLocalWorldLocked() {
@@ -1532,11 +1533,6 @@ void HostHandle(uint64_t from, uint8_t type, const uint8_t* body, uint32_t bn, m
     memcpy(&t, body, 4);
     m->pingMs = int(uint32_t(now) - t);
   }
-  if (type == W_ACT && bn >= 1 && body[0] == ACT_ATTACK && m->avatar == AV_ALIEN) {
-    MpLog("ATTACK by %s's Alien", m->name.c_str());
-    PupRemoteAttack(from);
-    s_actRelay.push_back(from);  // остальным клиентам: его Чужой у них — тоже кукла
-  }
   if (type == W_BYE) {
     PupForget(from);
     MpLog("LEFT: %s (%llu)", m->name.c_str(), static_cast<unsigned long long>(from));
@@ -1672,16 +1668,6 @@ void ClientHandle(uint8_t type, const uint8_t* body, uint32_t bn, uint32_t n, ms
       }
       break;
     }
-    case W_ACT: {  // удар Чужого другого игрока: [что][чей u64]
-      if (bn < 9 || body[0] != ACT_ATTACK) break;
-      uint64_t who = 0;
-      memcpy(&who, body + 1, 8);
-      if (who && who != s_me) {
-        MpLog("ATTACK by the Alien of %llu", static_cast<unsigned long long>(who));
-        PupRemoteAttack(who);
-      }
-      break;
-    }
     case W_FORGET: {  // хост понял, что этот ключ шумный: снова считаем его сами
       const size_t k = std::min<size_t>(n, bn / sizeof(WTrig));
       for (size_t i = 0; i < k; i++) {
@@ -1714,6 +1700,8 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
   std::vector<WorldPeer> relay;
   WRetreat retreat{};
   WorldPeer retreatRelay{};
+  WAlienAct alienAct{};
+  std::vector<WorldPeer> alienRelay;
   MpCheckpoint::Request missionToSend{};
   {
     Lk l;
@@ -1742,7 +1730,32 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
     }
     if (s_seenFrom.insert(from).second)
       MpLog("first packet from %llu: type %d, %u bytes", static_cast<unsigned long long>(from), int(h.type), unsigned(n));
-    if (h.type == W_WORLD_STATE) {
+    if (h.type == W_ACT) {
+      if (bn != sizeof alienAct || h.n != bn || !s_started) return;
+      memcpy(&alienAct, body, sizeof alienAct);
+      const bool capture = alienAct.kind == ACT_CAPTURE && alienAct.victim &&
+          alienAct.victim != alienAct.owner && !alienAct.value;
+      const bool voice = alienAct.kind == ACT_VOICE && !alienAct.victim && alienAct.value < 12;
+      if (!alienAct.owner || alienAct.owner == s_me || (!capture && !voice)) return;
+      if (s_role == MP_HOST && s_lobbyOpen) {
+        const Member* owner = MemberLocked(from);
+        if (alienAct.owner != from || !owner || owner->avatar != AV_ALIEN || BannedLocked(from)) return;
+        if (capture) {
+          const Member* victim = MemberLocked(alienAct.victim);
+          if (alienAct.victim == s_me ? s_avatar != AV_HUMAN :
+              (!victim || victim->avatar != AV_HUMAN || !LinkForPeerLocked(victim->id))) return;
+        }
+        for (const Member& member : s_members)
+          if (member.id != from && member.world && member.world.world == s_hostWorld) alienRelay.push_back({member.id, member.world});
+      } else if (s_role == MP_CLIENT && from == s_peer && s_state == MPS_CONNECTED) {
+        const auto owner = std::find_if(s_lobbyView.begin(), s_lobbyView.end(), [&](const MpMember& p) {
+          return p.id == alienAct.owner && p.avatar == AV_ALIEN;
+        });
+        if (owner == s_lobbyView.end() || (capture && alienAct.victim == s_me && s_avatar != AV_HUMAN)) return;
+      } else return;
+      if (capture) PupRemoteAttack(alienAct.owner, alienAct.victim, alienAct.victim == s_me);
+      else PupRemoteAlienVoice(alienAct.owner, alienAct.value);
+    } else if (h.type == W_WORLD_STATE) {
       using namespace MpWorldSync;
       if (!bn || bn != h.n || bn % sizeof(Fact) || bn / sizeof(Fact) > kBatch || !s_started) return;
       if (s_role == MP_HOST && s_lobbyOpen) {
@@ -1872,6 +1885,7 @@ void Handle(uint64_t from, const uint8_t* d, uint32_t n, int chan) {  // сет�
   if (state && !s_mpDisabled.load()) {
     for (const WorldPeer& peer : relay) Send(peer.id, W_STATE, body, bn, P2P_UNRELIABLE, kChan, peer.link);
   }
+  for (const WorldPeer& peer : alienRelay) Send(peer.id, W_ACT, &alienAct, sizeof alienAct, P2P_RELIABLE, kChan, peer.link);
   if (replyPong) Send(from, W_PONG, &pongT, 4, P2P_UNRELIABLE);
   if (retreatRelay.link) Send(retreatRelay.id, W_RETREAT, &retreat, sizeof retreat, P2P_RELIABLE, kChan, retreatRelay.link);
 }
@@ -2115,9 +2129,9 @@ void NetTick() {
   std::vector<std::pair<uint64_t, int>> kicks;
   std::vector<uint8_t> lobby;
   uint64_t bye = 0, stateLog = 0, me = 0;
-  bool hello = false, ping = false, bodies = false, body = false, act = false;
+  bool hello = false, ping = false, bodies = false, body = false;
   bool sendHostAlien = false, npcBody = false;
-  std::vector<uint64_t> actRelay;
+  std::vector<WAlienAct> alienEvents;
   std::string ident;
   bool identWeak = false;
   int myAvatar = AV_HUMAN;
@@ -2245,11 +2259,8 @@ void NetTick() {
     PupSetActive(bodies || ghost, myAvatar);
     if ((bodies || ghost) && now - s_bodyAt >= kStateEvery) body = true, s_bodyAt = now;
     lvl = PupLevelHash(s_myLevel), me = s_me;
-    // я за Чужого нажал удар — всем (клиент — хосту, хост — клиентам): мой Чужой у них — кукла, она ударит там
-    const uint32_t atk = g_localAttackSeq.load();
-    if (bodies && s_avatar == AV_ALIEN && atk != s_atkSeen) act = true;
-    s_atkSeen = atk;
-    actRelay.swap(s_actRelay);
+    if (bodies && myAvatar == AV_ALIEN) alienEvents.swap(s_localAlienEvents);
+    else s_localAlienEvents.clear();
     // кем играю (для куклы у других): кампания и выживание — выбранный персонаж, «Последний выживший» — Эллен;
     // «Экипаж» — по своей модели (JACKET_DALLAS...), не узнали — Эллен
     ident = s_lobbyMode == MPM_SURVIVOR                                     ? kCharIdent[std::clamp(s_myChar, 1, kMpCharCount) - 1]
@@ -2321,23 +2332,9 @@ void NetTick() {
     s_sent += sent;
   }
   if (!ident.empty()) PupSetMyIdentity(ident.c_str(), identWeak);
-  // удар Чужого: [что][чей u64]. Свой — всем, кому шлём; чужой (хост получил от клиента) — остальным клиентам
-  auto actBody = [](uint64_t who) {
-    std::vector<uint8_t> b{ ACT_ATTACK };
-    for (int i = 0; i < 8; i++) b.push_back(uint8_t(who >> (8 * i)));
-    return b;
-  };
-  if (act && !readyPeers.empty()) {
-    const std::vector<uint8_t> b = actBody(me);
-    int ok = 0;
-    for (const WorldPeer& peer : readyPeers) ok += Send(peer.id, W_ACT, b.data(), b.size(), P2P_RELIABLE, kChan, peer.link) ? 1 : 0;
-    MpLog("my Alien attacks -> %d of %d players", ok, int(readyPeers.size()));
-  }
-  for (uint64_t who : actRelay) {
-    const std::vector<uint8_t> b = actBody(who);
+  for (const auto& event : alienEvents)
     for (const WorldPeer& peer : readyPeers)
-      if (peer.id != who) Send(peer.id, W_ACT, b.data(), b.size(), P2P_RELIABLE, kChan, peer.link);
-  }
+      Send(peer.id, W_ACT, &event, sizeof event, P2P_RELIABLE, kChan, peer.link);
   {  // хост: какие роли есть в выбранном режиме (миссии, карте) — по моделям уровней, когда выбор сменился
     int mode = 0, mission = 1;
     std::string map, key;
@@ -2549,7 +2546,7 @@ bool MpSetDisabled(bool off) {
     s_startReq = -1;
     s_startAt = 0;
     s_acceptQ.clear();
-    s_actRelay.clear();
+    s_localAlienEvents.clear();
     s_selfReq = false;
     ResetWorldTrafficLocked();
     g_forceRetreatRequested = false;
@@ -2612,6 +2609,22 @@ void MpRequestRetreat(uint64_t target) {
   if (world && Send(to, W_RETREAT, &packet, sizeof packet, P2P_RELIABLE, kChan, world)) {
     MpLog("native fire retreat -> Alien owner %llu", static_cast<unsigned long long>(target));
   }
+}
+static void QueueAlienEvent(uint8_t kind, uint8_t value, uint64_t victim) {
+  Lk lock;
+  if (!lock.owned || s_mpDisabled || !s_avatarDone || s_avatar != AV_ALIEN || !LocalWorldReadyLocked() ||
+      (s_role == MP_HOST ? !s_lobbyOpen : s_role != MP_CLIENT || s_state != MPS_CONNECTED)) return;
+  if (victim && s_role == MP_HOST) {
+    const Member* member = MemberLocked(victim);
+    if (!member || member->avatar != AV_HUMAN || !LinkForPeerLocked(victim)) return;
+  }
+  if (s_localAlienEvents.size() < 24) s_localAlienEvents.push_back({s_me, victim, kind, value});
+}
+void MpSendAlienVoice(int type) {
+  if (type >= 0 && type < 12) QueueAlienEvent(ACT_VOICE, uint8_t(type), 0);
+}
+void MpSendAlienCapture(uint64_t victim) {
+  if (victim) QueueAlienEvent(ACT_CAPTURE, 0, victim);
 }
 bool MpAlienGameplay() {
   if (s_mpDisabled.load()) return false;

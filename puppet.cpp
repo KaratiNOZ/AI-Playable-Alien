@@ -59,7 +59,7 @@ constexpr uint64_t kGhostId = 1;
 constexpr float kGhostAhead = 2.5f;  // «зеркало» — на столько метров впереди своего тела
 inline addr& kPoseSync = va::PoseSync;      // hkaPose::getSyncedPoseModelSpace: thiscall(поза) -> {массив, число}
 inline addr& kAnimWorldUpd = va::AnimWorldUpd;  // thiscall(анимация, 7): мир модели этого кадра (из FUN_006a5040)
-// старт ActionMeleeAttack: thiscall(узел, персонаж, состояние), RET 8; отказ игры — состояние+4 = 8
+// Steam ActionMeleeAttack pops five stack arguments; native refusal writes state+4 = 8.
 inline addr& kMeleeStart = va::MeleeStart;
 typedef addr(__thiscall* PoseSyncFn)(addr pose);
 
@@ -500,12 +500,43 @@ struct Slot {
   int moves = 0;
   bool same = false;                 // тот же персонаж в третьем лице
   bool attacking = false;            // его Чужой бьёт: кукла отпущена (поток игры пишет под s_lock)
-  ms_t attackReqAt = 0, attackStart = 0, attackUntil = 0;
   ms_t sameCheckAt = 0;              // изображает не «он же» — раз в 5 с: не появился ли тот же персонаж на уровне
   ms_t reportAt = 0;                 // отчёт в mp.log раз в 10 с: подмены позы, где на самом деле его тело
   uint32_t appliedWas = 0;
 };
 Slot s_slot[kSlots];
+struct AlienEvent { uint64_t owner, victim; ms_t expires; int voice; bool localVictim; };
+std::vector<AlienEvent> s_alienEvents;
+std::atomic<ms_t> s_localCaptureRequested{0};
+std::atomic<bool> s_captureInProgress{false};
+struct AlienCapture {
+  addr attacker = 0, victim = 0;
+  uint64_t victimPeer = 0;
+  ms_t began = 0;
+  bool confirmed = false;
+};
+AlienCapture s_capture;
+constexpr ms_t kHuntModelHold = 1800, kHuntRouteHold = 12000;
+constexpr ms_t kHuntMovingRebuild = 40;
+struct HuntSighting {
+  addr body = 0;
+  uint64_t who = 0;
+  ms_t started = 0, last = 0;
+  V3 position{};
+  ms_t appearanceAt = 0;
+};
+std::array<HuntSighting, kMpHumanSlots> s_huntSightings{};
+struct HuntRoute {
+  std::vector<V3> points;
+  std::vector<MpHuntFloorSegment> visible;
+  V3 origin{}, target{};
+  ms_t built = 0, nextMovingBuild = 0, sampled = 0, started = 0, last = 0;
+};
+HuntRoute s_huntRoute;
+std::array<std::atomic<addr>, kMpHumanSlots> s_huntCandidates{};
+std::atomic<bool> s_huntEnabled{false};
+bool s_nativeHuntSight = false;
+bool s_huntRoarPending = false;
 std::atomic<bool> s_humanTransition{false};
 ms_t s_humanTransitionUntil = 0;
 struct HumanHeightSample {
@@ -1531,7 +1562,7 @@ void RestoreAvatarIkWeights(Invocation& inv) {
 
 // ---------------- удар только по кнопке ----------------
 // Чужой-кукла: старт удара — только пока другой игрок нажал удар (s_meleeAllowUntil). Свой Чужой клиента в «ручном» ИИ —
-// только после своей кнопки (attack.keyAt). Иначе — отказ, как у самой игры (нет цели): состояние+4 = 8, RET 8
+// только после своей кнопки (attack.keyAt). Иначе — штатный отказ (состояние+4 = 8).
 void OnMeleeStartEnter(Invocation& inv) {  // поток игры, без замка
   const addr ch = inv.arg[0];
   if (!ch || ch != npc || !s_active.load(std::memory_order_relaxed)) return;
@@ -1546,7 +1577,7 @@ void OnMeleeStartEnter(Invocation& inv) {  // поток игры, без зам
   uint32_t st = 0;
   if (!SafeRead(inv.arg[1] + 4, st)) return;
   wr<uint32_t>(inv.arg[1] + 4, 8);
-  inv.skip = true, inv.skipPop = 8;
+  inv.skip = true, inv.skipPop = 0x14;
   static ms_t saidAt = 0;
   if (now - saidAt > 3000) saidAt = now, Log("puppet: melee refused — %s", who);
 }
@@ -2331,6 +2362,105 @@ void StopRemoteDrive(size_t index, bool restorePose) {
   drive = {};
 }
 
+bool BeginAlienCapture(addr alien, addr victim, uint64_t victimPeer, int alienSlot, int victimSlot, ms_t now) {
+  if (!alien || !victim || s_capture.attacker || DeathState(victim) != 0 || ForcedRetreatActive() || InspectionActive()) return false;
+  if (!Safe([&] { SetTargetOf(alien, victim); })) return false;
+  s_capture = {alien, victim, victimPeer, now, false};
+  s_captureInProgress = true;
+  if (victimSlot >= 0 && size_t(victimSlot) < s_remoteDrive.size()) StopRemoteDrive(size_t(victimSlot), false);
+  {
+    Excl lock;
+    if (alienSlot >= 0) s_slot[alienSlot].attacking = true;
+    if (victimSlot >= 0) s_slot[victimSlot].attacking = true;
+  }
+  s_meleeAllowUntil = now + 2000;
+  if (ActNativeCapture(alien, victim)) PupNativeCaptureStarted(alien, victim);
+  else ActAttackTarget(victim);
+  MpNote("capture: native pair requested alien=%08X victim=%08X", unsigned(alien), unsigned(victim));
+  return true;
+}
+
+void UpdateAlienCapture(ms_t now, const std::vector<addr>& active) {
+  if (s_capture.attacker) {
+    const auto& pair = s_capture;
+    const bool present = npc == pair.attacker &&
+        (pair.victim == player || std::find(active.begin(), active.end(), pair.victim) != active.end());
+    const ms_t age = now - pair.began;
+    uint8_t action = 1;
+    if (present) Safe([&] { if (const addr primary = rp(npc + 0x36c)) action = rd<uint8_t>(primary + 0x1a); });
+    const bool idle = action == 1 || (action >= 55 && action <= 57) || action == 59;
+    if (!present || age >= 8000 || (!pair.confirmed && age >= 1550) || (pair.confirmed && age >= 1750 && idle)) {
+      Excl lock;
+      for (Slot& slot : s_slot) if (slot.body == pair.attacker || slot.body == pair.victim) slot.attacking = false;
+      s_capture = {};
+      s_captureInProgress = false;
+    }
+  }
+  const ms_t request = s_localCaptureRequested.exchange(0);
+  if (!request || NowMs() - request > 500 || !npc || s_capture.attacker || !MpAlienGameplay() ||
+      GameMenuMapActive() || g_mpPauseMenuOpen || alienBackstage || g_alienVentView || VentBusy()) return;
+  V3 origin{};
+  float yaw = 0.f;
+  if (!Safe([&] { origin = rv3(npc + 0x70); yaw = rf(npc + 0x174); })) return;
+  struct Target { uint64_t peer; addr actor; int slot; };
+  std::vector<Target> targets;
+  {
+    Shared lock;
+    for (int i = 0; i < int(kMpHumanSlots); ++i) {
+      const auto& slot = s_slot[i];
+      if (!slot.used || slot.forget || slot.ghost || !slot.body || slot.avatar != AV_HUMAN || !slot.count ||
+          now - slot.lastRecv > 500 || (slot.fr[slot.head].flags & (F_HIDDEN | F_NOBODY | F_DEAD))) continue;
+      targets.push_back({slot.who, slot.body, i});
+    }
+  }
+  Target best{};
+  float nearest = 4.f;
+  for (const Target& target : targets) {
+    if (std::find(active.begin(), active.end(), target.actor) == active.end() || DeathState(target.actor) != 0) continue;
+    V3 at{};
+    if (!Safe([&] { at = rv3(target.actor + 0x70); })) continue;
+    const float dx = at.x - origin.x, dz = at.z - origin.z;
+    const float distance = std::hypot(dx, dz);
+    if (distance >= nearest || std::abs(at.y - origin.y) >= 1.5f ||
+        (distance >= 1.5f && std::abs(WrapPi(std::atan2(dx, dz) - yaw)) >= 1.3f)) continue;
+    V3 hit;
+    bool clear = false;
+    Safe([&] { clear = hkWorld && (!RayHit({origin.x, origin.y + 1.f, origin.z}, {at.x, at.y + .9f, at.z}, hit) ||
+                              std::hypot(hit.x - at.x, hit.z - at.z) < .20f); });
+    if (clear) { best = target; nearest = distance; }
+  }
+  if (!best.actor || !BeginAlienCapture(npc, best.actor, best.peer, -1, best.slot, now)) ActAttackUntargeted();
+}
+
+void ApplyAlienEvents(ms_t now) {
+  std::vector<AlienEvent> pending;
+  {
+    Excl lock;
+    pending.swap(s_alienEvents);
+  }
+  for (const auto& event : pending) {
+    if (now >= event.expires) continue;
+    addr alien = 0, victim = event.localVictim ? player : 0;
+    int alienSlot = -1, victimSlot = -1;
+    {
+      Shared lock;
+      for (int i = 0; i < kMpMaxClients; ++i) {
+        const auto& slot = s_slot[i];
+        if (!slot.used || slot.forget || slot.ghost || !slot.body) continue;
+        if (slot.who == event.owner && slot.kind == BK_ALIEN) alien = slot.body, alienSlot = i;
+        if (!event.localVictim && event.victim == slot.who && slot.avatar == AV_HUMAN) victim = slot.body, victimSlot = i;
+      }
+    }
+    if (alien == npc && alien) {
+      if (event.voice >= 0) { PlayRemoteAlienVoice(alien, event.voice); continue; }
+      if (victim && DeathState(victim) != 0) continue;
+      if (victim && !alienBackstage && BeginAlienCapture(alien, victim, 0, alienSlot, victimSlot, now)) continue;
+    }
+    Excl lock;
+    if (s_alienEvents.size() < 24) s_alienEvents.push_back(event);
+  }
+}
+
 void DriveRemoteHuman(size_t index, addr body, ms_t now, const V3& target, const V3& velocity, float latestPace, float yaw,
                       bool crouched, bool fresh, PuppetGaze gaze) {
   auto& drive = s_remoteDrive[index];
@@ -2380,12 +2510,17 @@ void Release(Slot& s, const char* why, bool present) {  // поток игры, 
   if (!s.body) return;
   const addr b = s.body;
   const auto index = size_t(&s - s_slot);
+  if (index < s_huntSightings.size()) {
+    s_huntCandidates[index] = 0;
+    CamSetHuntBodyOpacity(b, 1.f, present);
+  }
   if (index < s_remoteDrive.size()) {
     StopRemoteDrive(index, false);
     s_avatarEyes[index] = {};
   }
   {
     Excl l;
+    if (index < s_huntSightings.size()) s_huntSightings[index] = {};
     s_animKey[index] = 0;
     s_ventPoseFrame[index] = 0;
     s.nativeVisual = false;
@@ -2400,6 +2535,144 @@ void Release(Slot& s, const char* why, bool present) {  // поток игры, 
   }
   if (b == player) s_ownsPlayer = false;
   MpNote("puppet of %llu: body %08X released (%s)", static_cast<unsigned long long>(s.who), unsigned(b), why);
+}
+
+void OnHuntVisualStimulus(Invocation& inv) {
+  constexpr addr visualCallbackReturn = 0x0071f80a, visualStimulusVtable = 0x011e74c8;
+  const addr actor = npc;
+  if (!s_huntEnabled || !actor || g_alienVentView || alienBackstage ||
+      inv.ra != VA(visualCallbackReturn) || inv.ecx != actor + 0x3ba8 || !inv.arg[0]) return;
+  uint32_t entity = 0, instance = 0;
+  V3 at{};
+  if (!Safe([&] {
+    const addr stimulus = inv.arg[0];
+    if (rp(stimulus) != VA(visualStimulusVtable) || rd<uint32_t>(stimulus + 8) != 4 ||
+        !(rf(stimulus + 0x28) > 0.f)) return;
+    at = rv3(stimulus + 0x14);
+    if (!std::isfinite(at.x) || !std::isfinite(at.y) || !std::isfinite(at.z)) return;
+    entity = rd<uint32_t>(stimulus + 0x20), instance = rd<uint32_t>(stimulus + 0x24);
+  }) || !entity || !instance) return;
+  const ms_t now = NowMs();
+  Excl lock;
+  if (!s_huntEnabled) return;
+  for (size_t i = 0; i < s_huntSightings.size(); ++i) {
+    const Slot& slot = s_slot[i];
+    if (!slot.used || slot.ghost || slot.forget || !slot.body || slot.kind != BK_MP_HUMAN ||
+        slot.avatar != AV_HUMAN || !slot.count || now - slot.lastRecv > 500) continue;
+    const Frame& frame = slot.fr[slot.head];
+    if (frame.flags & (F_HIDDEN | F_NOBODY | F_DEAD)) continue;
+    uint32_t localEntity = 0, localInstance = 0;
+    if (!SafeRead(slot.body + 0x54, localEntity) || !SafeRead(slot.body + 0x58, localInstance) ||
+        entity != localEntity || instance != localInstance) continue;
+    auto& sight = s_huntSightings[i];
+    if (sight.who != slot.who || sight.body != slot.body || now - sight.last >= kHuntRouteHold) {
+      sight = {slot.body, slot.who, now, now, at, now};
+      s_huntRoarPending = true;
+      Log("mp hunt: native vision confirmed %08X:%08X", entity, instance);
+    } else {
+      if (now - sight.last >= kHuntModelHold) sight.appearanceAt = now;
+      sight.last = now;
+      sight.position = at;
+    }
+    return;
+  }
+}
+
+void UpdateAlienHuntRoute(ms_t now, const HuntSighting& sight) {
+  auto& route = s_huntRoute;
+  if (!sight.last) {
+    if (!route.last) return;
+    Excl lock;
+    route = {};
+    return;
+  }
+  V3 origin{};
+  if (!Safe([&] { origin = rv3(npc + 0x70); })) return;
+  const bool newSighting = sight.started != route.started;
+  const ms_t age = now - route.built;
+  const bool moved = std::hypot(origin.x - route.origin.x, origin.z - route.origin.z) > .01f;
+  const bool movingRebuild = moved && now >= route.nextMovingBuild;
+  const bool targetMoved = std::hypot(sight.position.x - route.target.x, sight.position.y - route.target.y,
+                                      sight.position.z - route.target.z) > .42f;
+  if (newSighting || movingRebuild || age >= 1100 || (age >= 240 && targetMoved)) {
+    // Keep the 40 ms cadence even when a game tick lands a little after the deadline.
+    const ms_t scheduled = movingRebuild && now - route.nextMovingBuild < kHuntMovingRebuild ? route.nextMovingBuild : now;
+    route.points = CamBuildHuntRoute(origin, sight.position);
+    route.origin = origin;
+    route.target = sight.position;
+    route.built = now;
+    route.nextMovingBuild = scheduled + kHuntMovingRebuild;
+    route.sampled = 0;
+  }
+  if (now - route.sampled < 70) return;
+  route.sampled = now;
+  HuntCamera view{};
+  std::vector<MpHuntFloorSegment> visible;
+  if (CamReadHuntView(view)) {
+    const auto visibleFromCamera = [&](V3 at) {
+      const V3 d{at.x-view.origin.x, at.y-view.origin.y, at.z-view.origin.z};
+      const float depth = d.x*view.forward.x + d.y*view.forward.y + d.z*view.forward.z;
+      if (depth < .08f) return false;
+      V3 hit;
+      return !RayHit(view.origin, at, hit) || std::hypot(hit.x-at.x, hit.y-at.y, hit.z-at.z) < .035f;
+    };
+    const auto split = [](V3 a, V3 b, float t) {
+      return V3{a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t + .035f, a.z + (b.z-a.z)*t};
+    };
+    Safe([&] {
+      for (size_t i = 1; i < route.points.size(); ++i) {
+        const V3 a = route.points[i - 1], b = route.points[i];
+        if (std::hypot(b.x-a.x, b.z-a.z) < .09f) continue;
+        const V3 from = split(a, b, .12f), to = split(a, b, .88f);
+        if (visibleFromCamera(from) && visibleFromCamera(to)) visible.push_back({from, to});
+      }
+    });
+  }
+  Excl lock;
+  if (newSighting) Log("mp hunt: floor route %u points, %u visible segments", unsigned(route.points.size()), unsigned(visible.size()));
+  route.visible = std::move(visible);
+  route.started = sight.started;
+  route.last = sight.last;
+}
+
+void UpdateAlienHunt(ms_t now) {
+  static ms_t lastVoice = 0;
+  const bool enabled = s_nativeHuntSight && npc && camMode != 0 && !g_amandaInput && MpAlienGameplay();
+  const bool wasEnabled = s_huntEnabled.exchange(enabled);
+  if (!enabled && !wasEnabled) return;
+  struct Visibility { addr body; float opacity; };
+  std::array<Visibility, kMpHumanSlots> bodies{};
+  bool roar = false;
+  HuntSighting latest;
+  {
+    Excl lock;
+    for (size_t i = 0; i < bodies.size(); ++i) {
+      const Slot& slot = s_slot[i];
+      auto& sight = s_huntSightings[i];
+      if (!enabled || sight.who != slot.who || sight.body != slot.body) sight = {};
+      const bool human = slot.body && slot.avatar == AV_HUMAN && slot.kind == BK_MP_HUMAN && !slot.ghost;
+      const bool target = enabled && human && slot.used && !slot.forget && slot.count && now - slot.lastRecv <= 500 &&
+          !(slot.fr[slot.head].flags & (F_HIDDEN | F_NOBODY | F_DEAD));
+      s_huntCandidates[i] = target ? slot.body : 0;
+      if (human) {
+        float opacity = enabled ? 0.f : 1.f;
+        if (enabled && sight.last && now - sight.last < kHuntModelHold) {
+          const float in = std::min(float(now - sight.appearanceAt) / 620.f, 1.f);
+          opacity = in * (2.f - in);
+        }
+        bodies[i] = {slot.body, slot.body == s_capture.victim ? 1.f : opacity};
+      }
+      if (target && sight.last > latest.last && now - sight.last < kHuntRouteHold) latest = sight;
+    }
+    roar = enabled && s_huntRoarPending && !g_alienVentView && (!lastVoice || now - lastVoice >= 900);
+    s_huntRoarPending = false;
+  }
+  for (const auto& body : bodies) CamSetHuntBodyOpacity(body.body, body.opacity);
+  if (roar) {
+    lastVoice = now;
+    ActAlienVoice(3);
+  }
+  UpdateAlienHuntRoute(now, !g_alienVentView && !alienBackstage ? latest : HuntSighting{});
 }
 
 addr MyBody() {
@@ -3465,18 +3738,19 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       continue;
     }
     const bool localAppearanceSlot = size_t(i) == s_localAppearance.slot;
-    if (!localAppearanceSlot && (drop || in.nobody || in.clearPassage || in.avatar != AV_HUMAN))
+    const bool paired = s.attacking && (in.body == s_capture.attacker || in.body == s_capture.victim);
+    if (!localAppearanceSlot && (drop || (!paired && (in.nobody || in.clearPassage)) || in.avatar != AV_HUMAN))
       ReleaseMpHuman(size_t(i), in.clearPassage);
     if (in.body) {
       const addr b = in.body;
       const bool present = b == npc || b == player || std::find(act.begin(), act.end(), b) != act.end();
-      const bool alive = present && (b == npc || DeathState(b) == 0);
+      const bool alive = present && (paired || b == npc || DeathState(b) == 0);
       const bool named = !s.ghost && in.avatar == AV_HUMAN && MpNamedCampaignSkin(in.last.campaignSkin);
       const bool wrongSkin = named && (s.kind != BK_MP_HUMAN ||
           s.sk.relaxHands != (in.last.campaignSkin == MP_SKIN_SAMUELS));
       const char* why = drop                                              ? "player gone"
-                        : in.clearPassage                                 ? "scripted or narrow passage"
-                        : in.nobody                                       ? "no body over there"
+                        : !paired && in.clearPassage                      ? "scripted or narrow passage"
+                        : !paired && in.nobody                            ? "no body over there"
                         : b == mine                                       ? "it's my body now"
                         : !alive                                          ? "body gone or dead"
                         : wrongSkin                                       ? "campaign skin changed"
@@ -3592,51 +3866,8 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       MpNote("NPC sync: bound %08X (%s, ent %08X inst %08X), skeleton %d bones, %d by name",
              unsigned(b), KindName(kind), in.last.ent, in.last.inst, sk.n, sk.found);
     }
-  // удар Чужого другого игрока (он нажал кнопку): Аманда рядом и впереди — бьём её, иначе обычный удар мода
-  for (int i = 0; i < kSlots; i++) {
-    Slot& s = s_slot[i];
-    if (s.kind != BK_ALIEN || s.body != npc || !npc) continue;
-    ms_t req;
-    {
-      Shared l;
-      req = s.attackReqAt;
-    }
-    if (req && !s.attacking && now - req < 800 && !alienBackstage) {
-      bool amanda = false;
-      float dist = -1;
-      Safe([&] {
-        if (!player || DeathState(player) != 0) return;
-        const V3 a = rv3(npc + 0x70), p = rv3(player + 0x70);
-        dist = std::hypot(p.x - a.x, p.z - a.z);
-        const float ang = std::fabs(WrapPi(std::atan2(p.x - a.x, p.z - a.z) - rf(npc + 0x174)));
-        amanda = std::fabs(p.y - a.y) < 2.f && (dist < 1.5f || (dist < 4.f && ang < 1.75f));
-      });
-      s_meleeAllowUntil = now + 2000;
-      {
-        Excl l;
-        s.attackReqAt = 0;
-        s.attacking = true;
-        s.attackStart = now, s.attackUntil = now + 1500;
-      }
-      if (amanda) ActAttackTarget(player);
-      else ActAttack();
-      MpNote("puppet: %llu's Alien attacks — %s (Amanda %.1f m)", static_cast<unsigned long long>(s.who), amanda ? "Amanda" : "nearest target",
-             double(dist));
-    } else if (req && now - req >= 800) {
-      Excl l;
-      s.attackReqAt = 0;
-    }
-    if (s.attacking) {  // пока идёт удар (действие не «стоит/идёт») или Аманда умирает — кукла отпущена, не дольше 8 с
-      uint8_t prim = 1;
-      Safe([&] { if (const addr a = rp(npc + 0x36c)) prim = rd<uint8_t>(a + 0x1a); });
-      const bool busy = prim != 1 && prim != 55 && prim != 56 && prim != 57 && prim != 59;
-      if ((busy || (player && DeathState(player) != 0)) && now - s.attackStart < 8000) s.attackUntil = std::max(s.attackUntil, now + 300);
-      if (now >= s.attackUntil) {
-        Excl l;
-        s.attacking = false;
-      }
-    }
-  }
+  UpdateAlienCapture(now, act);
+  ApplyAlienEvents(now);
   // перенос физического тела
 #ifdef ALIENMOD_DEV_TOOLS
   const bool nativeDrive = localPeer && s_localPeer.nativeDrive && NativePeerMovementAvailable();
@@ -3869,6 +4100,7 @@ void OnGameTick(Invocation&) {  // LocoUpdate (поток игры, общий �
       s.reportAt = now, s.appliedWas = ap;
     }
   }
+  UpdateAlienHunt(now);
 }
 
 }  // namespace
@@ -4122,10 +4354,21 @@ uint64_t PupAlienOwner(addr ch) {
     if (i != kHostAlienSlot && s_slot[i].body == ch && s_slot[i].kind == BK_ALIEN && !s_slot[i].ghost) return s_slot[i].who;
   return 0;
 }
-void PupRemoteAttack(uint64_t who) {
-  Excl l;
-  const int i = SlotOf(who, false);
-  if (i >= 0 && s_slot[i].body && s_slot[i].kind == BK_ALIEN) s_slot[i].attackReqAt = NowMs();
+void PupRemoteAttack(uint64_t who, uint64_t victim, bool localVictim) {
+  Excl lock;
+  if (s_alienEvents.size() < 24) s_alienEvents.push_back({who, victim, NowMs() + 1800, -1, localVictim});
+}
+void PupRemoteAlienVoice(uint64_t who, int type) {
+  Excl lock;
+  if (s_alienEvents.size() < 24) s_alienEvents.push_back({who, 0, NowMs() + 900, type, false});
+}
+void PupRequestLocalCapture() { s_localCaptureRequested = NowMs(); }
+bool PupCaptureInProgress() { return s_captureInProgress; }
+void PupNativeCaptureStarted(addr attacker, addr victim) {
+  if (!attacker || !victim || attacker != s_capture.attacker || victim != s_capture.victim || s_capture.confirmed) return;
+  s_capture.confirmed = true;
+  MpNote("capture: native pair began alien=%08X victim=%08X", unsigned(attacker), unsigned(victim));
+  if (s_capture.victimPeer) MpSendAlienCapture(s_capture.victimPeer);
 }
 void PupSetMyIdentity(const char* id, bool weak) {
   Excl l;
@@ -4146,6 +4389,16 @@ void PupClear(const char* why) {
 }
 
 void PupResetWorld() {
+  s_capture = {};
+  s_captureInProgress = false;
+  s_localCaptureRequested = 0;
+  s_huntEnabled = false;
+  for (auto& actor : s_huntCandidates) actor = 0;
+  const auto activeActors = ActiveChars();
+  for (size_t i = 0; i < s_huntSightings.size(); ++i) {
+    const addr actor = s_slot[i].body;
+    CamSetHuntBodyOpacity(actor, 1.f, std::find(activeActors.begin(), activeActors.end(), actor) != activeActors.end());
+  }
   for (size_t i = 0; i < s_remoteDrive.size(); ++i) StopRemoteDrive(i, false);
   s_avatarEyes = {};
   s_humanTransition = false;
@@ -4167,6 +4420,10 @@ void PupResetWorld() {
 #endif
   Excl l;
   int bodies = 0;
+  s_huntSightings = {};
+  s_alienEvents.clear();
+  s_huntRoute = {};
+  s_huntRoarPending = false;
   for (int i = 0; i < kSlots; ++i) {
     bodies += s_slot[i].body != 0;
     s_animKey[i] = 0;
@@ -4503,6 +4760,24 @@ MpSearchHint PupAlienSearchHint() {
   return hint.phase == MpSearchPhase::Revealed && NowMs() >= s_searchHint.expires ? MpSearchHint{} : hint;
 }
 
+bool PupAlienSightCandidate(addr actor) {
+  if (!actor || !s_huntEnabled || g_alienVentView || alienBackstage) return false;
+  for (const auto& candidate : s_huntCandidates)
+    if (candidate == actor) return true;
+  return false;
+}
+
+MpAlienRoute PupAlienRoute() {
+  if (!s_huntEnabled || g_alienVentView) return {};
+  const ms_t now = NowMs();
+  Shared lock;
+  const auto& route = s_huntRoute;
+  if (route.visible.empty() || !route.last || now - route.last >= kHuntRouteHold) return {};
+  const float in = std::min(float(now - route.started) / 420.f, 1.f);
+  const float out = std::min(float(kHuntRouteHold - (now - route.last)) / 1300.f, 1.f);
+  return {route.visible, in * (2.f - in) * out};
+}
+
 void PupRevealAlienSearchHint() {
   if (!g_alienVentView.load()) return;
   const ms_t now = NowMs();
@@ -4517,6 +4792,14 @@ void InstallPuppet() {
   if (!ResolveNeed("Puppet", {{"PoseSync", va::PoseSync}, {"AnimWorldUpd", va::AnimWorldUpd}, {"MeleeStart", va::MeleeStart}, {"LocoUpdate", va::LocoUpdate}})) return;
 
   using Interceptor::Attach;
+  constexpr addr visualStimulus = 0x004e1c20;
+  addr visionSlot = 0;
+  uint32_t sightSignature = 0, sightReturn = 0;
+  s_nativeHuntSight = ResolveSteam() && SafeRead(VA(0x012eda2c), visionSlot) && visionSlot == VA(0x0071f620) &&
+      SafeRead(VA(visualStimulus), sightSignature) && sightSignature == 0x2868ff6au &&
+      SafeRead(VA(0x0071f805), sightReturn) && sightReturn == 0xdc2416e8u &&
+      Attach(VA(visualStimulus), OnHuntVisualStimulus, nullptr, false, true);
+  Log("mp hunt: native vision %s", s_nativeHuntSight ? "hooked" : "unavailable");
   Attach(VA(kAnimWorldUpd), nullptr, OnAnimWorldLeave, false);  // горячий (все персонажи, рабочие потоки): без замка
   Attach(VA(va::LocoUpdate), nullptr, OnGameTick);               // поток игры, общий замок
   Attach(VA(kMeleeStart), OnMeleeStartEnter, nullptr, false);     // удар только по кнопке

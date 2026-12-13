@@ -322,7 +322,7 @@ static void OnLocoGetLeave(Invocation& inv) {
 // ---------------- ввод ----------------
 Input ReadInput() {
   Input r{};
-  if (GameMenuMapActive() && MpAlienGameplay()) return r;
+  if ((GameMenuMapActive() && MpAlienGameplay()) || PupCaptureInProgress()) return r;
   const bool cam = camMode != 0;
   bool u = Down(cam ? 'W' : VK_UP), dn = Down(cam ? 'S' : VK_DOWN);
   bool l = Down(cam ? 'A' : VK_LEFT), rt = Down(cam ? 'D' : VK_RIGHT);

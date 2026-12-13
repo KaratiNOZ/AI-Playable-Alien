@@ -131,6 +131,8 @@ bool MpGameMenuOn();   // gamemenu.cpp: вставлять ли пункт в м
 bool MpAvatarLocked();
 bool MpAlienGameplay();  // active network match, local player controls the Alien
 size_t MpSearchHumanPeers(uint64_t* ids, size_t capacity);
+void MpSendAlienVoice(int type);
+void MpSendAlienCapture(uint64_t victim);
 bool MpAlienHandoffPending();
 bool MpMatchActive();
 bool MpSessionInProgress();

@@ -1290,6 +1290,34 @@ void DrawLobbyIdInput() {
   ImGui::EndPopup();
 }
 
+static void DrawAlienRoute() {
+  const MpAlienRoute route = PupAlienRoute();
+  HuntCamera view{};
+  if (route.opacity <= 0.f || !CamReadHuntView(view)) return;
+  const ImVec2 display = ImGui::GetIO().DisplaySize;
+  const float focal = display.y * .5f / std::tan(view.verticalFov * kPi / 360.f);
+  const auto project = [&](V3 at, ImVec2& pixel) {
+    const V3 d{at.x-view.origin.x, at.y-view.origin.y, at.z-view.origin.z};
+    const auto dot = [&](V3 v) { return d.x*v.x + d.y*v.y + d.z*v.z; };
+    const float depth = dot(view.forward);
+    if (depth < .08f) return false;
+    pixel = {display.x*.5f + dot(view.right)*focal/depth, display.y*.5f - dot(view.up)*focal/depth};
+    return std::isfinite(pixel.x) && std::isfinite(pixel.y);
+  };
+  ImDrawList* draw = ImGui::GetForegroundDrawList();
+  const ImU32 color = IM_COL32(216, 245, 204, int(235 * route.opacity));
+  for (const auto& segment : route.segments) {
+    const V3 a = segment.from, b = segment.to;
+    const float dx = b.x-a.x, dz = b.z-a.z;
+    const float scale = .095f / std::hypot(dx, dz);
+    const float x = dz * scale, z = -dx * scale;
+    ImVec2 corners[4];
+    if (project({a.x+x, a.y, a.z+z}, corners[0]) && project({a.x-x, a.y, a.z-z}, corners[1]) &&
+        project({b.x-x, b.y, b.z-z}, corners[2]) && project({b.x+x, b.y, b.z+z}, corners[3]))
+      draw->AddQuadFilled(corners[0], corners[1], corners[2], corners[3], color);
+  }
+}
+
 bool DrawHud() {
   CaptureTick();
   HudKeys();
@@ -1329,7 +1357,10 @@ bool DrawHud() {
                 PupAlienSearchHint());
     return true;
   }
-  if (networkAlien) return false;
+  if (networkAlien) {
+    if (!g_mpPauseMenuOpen && !GameMenuMapActive()) DrawAlienRoute();
+    return false;
+  }
   const bool network = MpSessionInProgress();
   DrawPhotoFrame(s);  // каше / сетка / отметка фокуса — и при скрытом HUD мода
   if (GameStalled()) return false;
