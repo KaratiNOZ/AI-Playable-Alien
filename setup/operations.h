@@ -134,7 +134,7 @@ static std::vector<FileEntry> AvatarFiles(const std::wstring& game, Operation op
     if (!seen.insert(key).second) return invalid(line);
     const auto target = game + kLevels + relative;
     const auto backup = target + L".alienmod.bak";
-    if (operation == Operation::Restore && !Exists(backup)) continue;
+    if (operation == Operation::Restore && !Exists(backup) && !Exists(backup + L".zst")) continue;
     if (entry[1].str().compare(0, 4, "DLC/") == 0) {
       std::error_code error;
       if (fs::status(game + kLevels + L"\\" + level, error).type() == fs::file_type::not_found) continue;
@@ -254,8 +254,10 @@ static DWORD DecodeAvatarDelta(const FileEntry& entry, const std::wstring& tempo
   MappedFile base, patch, output;
   if (DWORD error = base.Open(entry.backup)) return error;
   if (DWORD error = patch.Open(entry.source)) return error;
-  if (ZSTD_getFrameContentSize(patch.bytes, patch.size) != entry.deltaSize) return ERROR_INVALID_DATA;
-  if (DWORD error = output.Open(temporary, size_t(entry.deltaSize))) return error;
+  const auto sizeHint = ZSTD_getFrameContentSize(patch.bytes, patch.size);
+  if (!sizeHint || sizeHint > 1024ull * 1024 * 1024 || (entry.deltaSize && sizeHint != entry.deltaSize))
+    return ERROR_INVALID_DATA;
+  if (DWORD error = output.Open(temporary, size_t(sizeHint))) return error;
   std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(ZSTD_createDCtx(), &ZSTD_freeDCtx);
   if (!context) return ERROR_NOT_ENOUGH_MEMORY;
   if (ZSTD_isError(ZSTD_DCtx_refPrefix(context.get(), base.bytes, base.size))) return ERROR_INVALID_DATA;
@@ -280,14 +282,132 @@ struct PreviousFile {
   ~PreviousFile() { if (*temporary) DeleteFileW(temporary); }
 };
 
-static DWORD InstallAvatarDelta(const FileEntry& entry) {
-  PreviousFile temporary;
-  if (!GetTempFileNameW(Parent(entry.target).c_str(), L"AMD", 0, temporary.temporary)) return GetLastError();
-  const DWORD error = DecodeAvatarDelta(entry, temporary.temporary);
-  if (error) return error;
-  if (Sha256(temporary.temporary) != entry.avatarHash) return ERROR_CRC;
-  return MoveFileExW(temporary.temporary, entry.target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-      ? ERROR_SUCCESS : GetLastError();
+// A reverse patch reconstructs the exact original using the installed file as its dictionary.
+static DWORD EncodeUndo(const std::wstring& original, const std::wstring& installed, const std::wstring& path) {
+  MappedFile base, input;
+  if (DWORD error = base.Open(installed)) return error;
+  if (DWORD error = input.Open(original)) return error;
+  std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(ZSTD_createCCtx(), &ZSTD_freeCCtx);
+  if (!context) return ERROR_NOT_ENOUGH_MEMORY;
+  auto* ctx = context.get();
+  if (ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, 1)) ||
+      ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_windowLog, 30)) ||
+      ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_enableLongDistanceMatching, 1)) ||
+      ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(ctx, input.size)) ||
+      ZSTD_isError(ZSTD_CCtx_refPrefix(ctx, base.bytes, base.size))) return ERROR_INVALID_DATA;
+  std::ofstream out(fs::path(path), std::ios::binary | std::ios::trunc);
+  if (!out) return ERROR_ACCESS_DENIED;
+  ZSTD_inBuffer in{input.bytes, input.size, 0};
+  std::vector<char> buffer(ZSTD_CStreamOutSize());
+  size_t remaining;
+  do {
+    ZSTD_outBuffer chunk{buffer.data(), buffer.size(), 0};
+    remaining = ZSTD_compressStream2(ctx, &chunk, &in, ZSTD_e_end);
+    if (ZSTD_isError(remaining)) return ERROR_INVALID_DATA;
+    if (!out.write(buffer.data(), chunk.pos)) return ERROR_DISK_FULL;
+  } while (remaining);
+  out.close();
+  return out ? ERROR_SUCCESS : ERROR_DISK_FULL;
+}
+
+// Compare the reverse patch with the still-live original before replacing it.
+// Only the new game file needs disk space for a full-sized output.
+static DWORD VerifyUndo(const FileEntry& undo, const std::wstring& original) {
+  MappedFile base, patch;
+  if (DWORD error = base.Open(undo.backup)) return error;
+  if (DWORD error = patch.Open(undo.source)) return error;
+  std::ifstream input(fs::path(original), std::ios::binary | std::ios::ate);
+  if (!input) return ERROR_ACCESS_DENIED;
+  const auto size = ZSTD_getFrameContentSize(patch.bytes, patch.size);
+  if (!size || size > 1024ull * 1024 * 1024 || input.tellg() != std::streamoff(size)) return ERROR_INVALID_DATA;
+  input.seekg(0);
+  std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+  if (!context) return ERROR_NOT_ENOUGH_MEMORY;
+  if (ZSTD_isError(ZSTD_DCtx_setParameter(context.get(), ZSTD_d_windowLogMax, 30)) ||
+      ZSTD_isError(ZSTD_DCtx_refPrefix(context.get(), base.bytes, base.size))) return ERROR_INVALID_DATA;
+  ZSTD_inBuffer compressed{patch.bytes, patch.size, 0};
+  std::vector<char> decoded(ZSTD_DStreamOutSize()), expected(decoded.size());
+  size_t total = 0;
+  for (;;) {
+    ZSTD_outBuffer chunk{decoded.data(), decoded.size(), 0};
+    const auto remaining = ZSTD_decompressStream(context.get(), &chunk, &compressed);
+    if (ZSTD_isError(remaining) || (remaining && !chunk.pos && compressed.pos == compressed.size))
+      return ERROR_INVALID_DATA;
+    if (!input.read(expected.data(), chunk.pos) || std::memcmp(expected.data(), decoded.data(), chunk.pos))
+      return ERROR_CRC;
+    total += chunk.pos;
+    if (!remaining) break;
+  }
+  return total == size && compressed.pos == compressed.size ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+static DWORD DecodeChecked(const FileEntry& entry, PreviousFile& output) {
+  if (!GetTempFileNameW(Parent(entry.target).c_str(), L"AMD", 0, output.temporary)) return GetLastError();
+  if (DWORD error = DecodeAvatarDelta(entry, output.temporary)) return error;
+  return Sha256(output.temporary) == entry.avatarHash ? ERROR_SUCCESS : ERROR_CRC;
+}
+
+// A scanner may still have the freshly written file open for a few milliseconds.
+static DWORD CommitStagedFile(const wchar_t* staged, const std::wstring& target) {
+  for (int attempt = 0; ; ++attempt) {
+    if (MoveFileExW(staged, target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+      return ERROR_SUCCESS;
+    const DWORD error = GetLastError();
+    if (attempt >= 5 || (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED)) return error;
+    Sleep(25u << attempt);
+  }
+}
+
+static DWORD ReplaceChecked(const FileEntry& entry) {
+  PreviousFile output;
+  if (DWORD error = DecodeChecked(entry, output)) return error;
+  return CommitStagedFile(output.temporary, entry.target);
+}
+
+struct Change : PreviousFile {
+  FileEntry undo;
+  std::wstring originalBackup;
+};
+
+static DWORD SaveUndo(const FileEntry& file, const std::wstring& original, const std::wstring& installed,
+                      bool restore, Change& change) {
+  const auto compact = file.backup + L".zst";
+  if (!GetTempFileNameW(Parent(file.target).c_str(), L"AMU", 0, change.temporary)) return GetLastError();
+  if (DWORD error = EncodeUndo(original, installed, change.temporary)) return error;
+  auto& undo = change.undo;
+  undo.target = file.target;
+  undo.source = change.temporary;
+  undo.backup = installed;
+  undo.avatarHash = restore ? file.avatarHash : file.stockHash;
+  if (DWORD error = VerifyUndo(undo, original)) return error;
+  undo.backup = file.target;
+  if (!restore) {
+    if (DWORD error = CommitStagedFile(change.temporary, compact)) return error;
+    change.temporary[0] = 0;
+    undo.source = compact;
+  }
+  return ERROR_SUCCESS;
+}
+
+static DWORD ReplaceCompact(const FileEntry& file, bool restore, Change& change) {
+  const auto compact = file.backup + L".zst";
+  FileEntry next = file;
+  next.backup = file.target;
+  if (restore) {
+    next.source = compact;
+    next.avatarHash = file.stockHash;
+    next.deltaSize = 0;
+  }
+  PreviousFile output;
+  if (restore || file.deltaSize) {
+    if (DWORD error = DecodeChecked(next, output)) return error;
+  } else {
+    if (!GetTempFileNameW(Parent(file.target).c_str(), L"AMD", 0, output.temporary) ||
+        !CopyFileW(file.source.c_str(), output.temporary, FALSE)) return GetLastError();
+    if (Sha256(output.temporary) != file.avatarHash) return ERROR_CRC;
+  }
+  if (DWORD error = SaveUndo(file, file.target, output.temporary, restore, change)) return error;
+  return CommitStagedFile(output.temporary, file.target);
 }
 
 static Report Perform(const std::wstring& game, Operation operation, unsigned components, int language,
@@ -330,28 +450,41 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
     }
   }
   std::vector<bool> installed(files.size());
-  std::vector<bool> refreshBackup(files.size());
+  std::vector<bool> refreshBackup(files.size()), compact(files.size()), migrate(files.size());
   for (size_t i = 0; i < files.size(); ++i) {
     const auto& file = files[i];
     if (verify) progress(Text::Checking, int(i * 95 / files.size()));
     if (!file.avatarHash.empty()) {
       const auto targetHash = Sha256(file.target);
-      installed[i] = targetHash == file.avatarHash;
+      installed[i] = targetHash == (restore ? file.stockHash : file.avatarHash);
       if (!restore && (file.deltaSize ? !Exists(file.source) : Sha256(file.source) != file.avatarHash))
         report.Add(RES_NO_SOURCE, text(Text::Mismatch) + L"\r\n" + file.source);
       if (verify) {
         if (!installed[i]) report.Add(RES_FAIL, text(Text::Mismatch) + L"\r\n" + file.target);
-      } else if (restore || !installed[i]) {
+      } else if (!restore && installed[i]) {
+        migrate[i] = Exists(file.backup) && Sha256(file.backup) == file.stockHash;
+      } else {
         const bool commands = fs::path(file.target).filename() == L"COMMANDS.PAK";
         const bool backedUp = Exists(file.backup);
         const bool validBackup = backedUp && (Sha256(file.backup) == file.stockHash ||
                                               (!file.deltaSize && commands && MatchesPackageBase(file.backup, file.source)));
         const bool stock = targetHash == file.stockHash ||
                            (!file.deltaSize && commands && MatchesPackageBase(file.target, file.source));
+        const bool undoAvailable = Exists(file.backup + L".zst");
+        if (restore && targetHash == file.stockHash) {
+          continue;
+        }
+        compact[i] = restore ? (undoAvailable && targetHash == file.avatarHash && !backedUp)
+                             : (targetHash == file.stockHash && (!backedUp || validBackup));
+        migrate[i] = !restore && compact[i] && backedUp && Sha256(file.backup) == file.stockHash;
+        if (restore && !validBackup && !compact[i]) {
+          report.Add(RES_FAIL, text(Text::NoBackup) + L"\r\n" + file.target);
+          continue;
+        }
         const bool previousCommands = commands && validBackup &&
                                       (SameFile(file.backup, file.target) || MatchesPackageBase(file.backup, file.target));
         refreshBackup[i] = !restore && file.deltaSize && stock && backedUp && !validBackup;
-        if ((!stock && !(restore && installed[i]) && !previousCommands) ||
+        if ((!stock && !(restore && targetHash == file.avatarHash) && !previousCommands) ||
             (backedUp && !validBackup && !refreshBackup[i]))
           report.Add(RES_FAIL, text(Text::NoBackup) + L"\r\n" + file.target + L"\r\n" + file.backup);
       }
@@ -392,6 +525,7 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
     progress(Text::Backup, 8);
     for (size_t i = 0; i < files.size(); ++i) {
       const auto& file = files[i];
+      if (compact[i]) continue;
       if (refreshBackup[i]) {
         // Steam has already restored the exact stock file. Keep the stale backup
         // in a separate file before using the verified original as the new base.
@@ -411,11 +545,23 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
     }
   }
   const Text phase = verify ? Text::Checking : restore ? Text::Restoring : Text::Writing;
-  std::vector<std::unique_ptr<PreviousFile>> changes;
+  std::vector<std::unique_ptr<Change>> changes;
   changes.reserve(files.size());
   auto rollback = [&] {
     for (auto i = changes.rbegin(); i != changes.rend(); ++i) {
-      const auto& previous = **i;
+      auto& previous = **i;
+      if (!previous.originalBackup.empty()) {
+        reportCopy(CommitStagedFile(previous.originalBackup.c_str(), previous.target),
+                   previous.originalBackup, previous.target);
+        continue;
+      }
+      if (!previous.undo.source.empty()) {
+        if (DWORD error = ReplaceChecked(previous.undo)) {
+          reportCopy(error, previous.undo.source, previous.target);
+          previous.temporary[0] = 0;
+        }
+        continue;
+      }
       if (!MoveFileExW(previous.temporary, previous.target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD error = GetLastError();
         // Keep the previous file available if Windows refuses to replace it.
@@ -429,22 +575,56 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
   for (size_t i = 0; i < files.size(); ++i) {
     if (!verify) progress(phase, 20 + int(i * 65 / files.size()));
     const auto& file = files[i];
-    if (!restore && installed[i]) continue;
+    if (installed[i]) {
+      if (migrate[i]) {
+        Change converted;
+        if (!reportCopy(SaveUndo(file, file.backup, file.target, false, converted), file.backup, file.target)) {
+          rollback();
+          return report;
+        }
+      }
+      continue;
+    }
+    if (compact[i]) {
+      auto change = std::make_unique<Change>();
+      change->target = file.target;
+      const auto source = restore ? file.backup + L".zst" : file.source;
+      if (!reportCopy(ReplaceCompact(file, restore, *change), source, file.target)) {
+        rollback();
+        return report;
+      }
+      changes.push_back(std::move(change));
+      continue;
+    }
     const auto& source = restore ? (Exists(file.backup) ? file.backup : file.original) : file.source;
     const bool delta = !restore && file.deltaSize;
     if (!delta && SameFile(source, file.target)) continue;
     if (!verify) {
-      auto previous = std::make_unique<PreviousFile>();
+      auto previous = std::make_unique<Change>();
       previous->target = file.target;
-      if (!GetTempFileNameW(Parent(file.target).c_str(), L"AMB", 0, previous->temporary) ||
-          !CopyFileW(file.target.c_str(), previous->temporary, FALSE)) {
-        const DWORD error = GetLastError();
-        report.Add(error == ERROR_ACCESS_DENIED ? RES_ACCESS : RES_FAIL,
-            text(Text::FileOperation) + L"\r\n" + file.target + L"\r\n" + SystemError(error, language));
+      PreviousFile decoded;
+      if (delta && !reportCopy(DecodeChecked(file, decoded), source, file.target)) {
         rollback();
         return report;
       }
-      if (!(delta ? reportCopy(InstallAvatarDelta(file), source, file.target) : copy(source, file.target))) {
+      const std::wstring replacement = delta ? decoded.temporary : source;
+      if (!restore && SameFile(file.backup, file.target)) {
+        previous->originalBackup = file.backup;
+      } else {
+        // An older mod or an uninstall needs the current version for rollback.
+        // Keep only its differences from the replacement, even on non-NTFS volumes.
+        auto current = file;
+        current.avatarHash = Sha256(file.target);
+        if (current.avatarHash.empty() ||
+            !reportCopy(SaveUndo(current, file.target, replacement, true, *previous), file.target, replacement)) {
+          if (current.avatarHash.empty()) reportCopy(ERROR_READ_FAULT, file.target, replacement);
+          rollback();
+          return report;
+        }
+      }
+      const DWORD error = delta ? CommitStagedFile(decoded.temporary, file.target)
+                                : ReplaceFileFrom(source, file.target);
+      if (!reportCopy(error, source, file.target)) {
         rollback();
         return report;
       }
@@ -456,6 +636,14 @@ static Report Perform(const std::wstring& game, Operation operation, unsigned co
       rollback();
       return report;
     }
+  }
+  // Only retire known backups after the whole operation succeeded. A failed
+  // cleanup leaves the full backup usable on the next run.
+  for (size_t i = 0; i < files.size(); ++i) {
+    const auto& file = files[i];
+    if (restore && compact[i]) DeleteFileW((file.backup + L".zst").c_str());
+    if (migrate[i] && Exists(file.backup + L".zst") && Sha256(file.backup) == file.stockHash)
+      DeleteFileW(file.backup.c_str());
   }
   progress(Text::Checking, 95);
   return report;

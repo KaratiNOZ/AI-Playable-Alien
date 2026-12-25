@@ -405,7 +405,8 @@ static std::wstring StatusReport(const std::wstring& path) {
   const auto directory = ExeDir();
   const bool installed = valid && SameFile(path + kBmlRel, directory + kBmlRel);
   const bool backup = valid && (Exists(path + kBmlRel + L".bak") ||
-      !LevelFiles(path + kLevels, L"COMMANDS.PAK.alienmod.bak").empty());
+      !LevelFiles(path + kLevels, L"COMMANDS.PAK.alienmod.bak").empty() ||
+      !LevelFiles(path + kLevels, L"COMMANDS.PAK.alienmod.bak.zst").empty());
   const bool canRestore = valid && (installed || backup ||
       Exists(directory + L"\\data\\BINARY_BEHAVIOR\\_DIRECTORY_CONTENTS.original.BML"));
   const bool levels = Exists(directory + kAvatarManifest) || !LevelFiles(directory + kLevels, L"COMMANDS.PAK").empty();
